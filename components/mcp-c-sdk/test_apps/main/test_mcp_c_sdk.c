@@ -96,7 +96,7 @@ static esp_mcp_value_t test_tool_callback_multi(const esp_mcp_property_list_t *p
 static SemaphoreHandle_t thread_test_mutex;
 static int thread_test_counter = 0;
 static const int THREAD_TEST_ITERATIONS = 100;
-static const int THREAD_TEST_THREADS = 4;
+#define THREAD_TEST_THREADS 4
 static bool relax_memory_check;
 static char s_last_emit_message[1024];
 static char s_last_emit_session_id[64];
