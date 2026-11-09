@@ -5,10 +5,7 @@
 
 :link_to_translation:`en:[English]`
 
-.. toctree::
-    :maxdepth: 1
-
-    ESP32-P4 备用电池供电方案 <esp32p4_vbat>
+最新低功耗开发指南请参考 `ESP-IDF 低功耗模式指南 <https://docs.espressif.com/projects/esp-idf/zh_CN/latest/esp32p4/api-guides/low-power-mode/index.html>`_。
 
 ..
     deepsleep 电流测试 <deep-sleep_current_test>
