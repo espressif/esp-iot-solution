@@ -115,8 +115,8 @@ Host prerequisites and validation boundaries are in [TESTING.md](../docs/TESTING
 
 ## Continuous all-mode conformance
 
-The optional core configuration checks all codec IDs 0x00..0x06 and EAF4 frame
-modes 0..11 using 49 procedural cases. It compares every decoded pixel against
+The optional core configuration checks all codec IDs 0x00..0x08 and EAF4 frame
+modes 0..11 using 80 procedural cases. It compares every decoded pixel against
 source references, checks bounded error at 0/4/8, interleaves two players, seeks
 forward/backward, checks cache release, and exercises invalid codecs and CRCs.
 JPEG references allow a 16-level RGB tolerance for backend rounding; unsupported
@@ -145,7 +145,11 @@ list and use separate build and sdkconfig paths. JPEG rejection cases are expect
 in that configuration, including all JPEG inputs on S3.
 
 The firmware prints each case on the first sweep, followed by
-`ROUND PASS ... cases=49`. It repeats continuously, checking heap stability after
-each sweep. A failed comparison asserts/aborts. Keep several successful rounds;
+`ROUND PASS ... cases=80`. It repeats continuously, checking heap stability after
+each sweep, including heap integrity, internal/external free space and the largest
+free block. Heatshrink cases include overlapping matches, initial zero history
+and the maximum 256-byte distance. RAW/Heatshrink cases also cover odd-sized
+alpha palettes, mixed strips, unchanged tails and malformed payload lengths.
+A failed comparison asserts/aborts. Keep several successful rounds;
 there must be no restart, panic or growing heap loss. These are serial pixel
 checks; this configuration does not drive an LCD.

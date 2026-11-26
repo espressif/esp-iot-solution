@@ -85,6 +85,11 @@ def huff(data):
     dictionary=b'\0'+b''.join(bytes([v,8,v]) for v in sorted(set(data)))
     return struct.pack('<H',len(dictionary))+dictionary+data
 
+def heatshrink_literals(data):
+    bits = ''.join(f'1{v:08b}' for v in data)
+    bits += '0' * (-len(bits) % 8)
+    return bytes(int(bits[i:i+8], 2) for i in range(0, len(bits), 8))
+
 def to565(bgra):
     v=bgra.astype(np.uint16)
     return (((v[...,2]>>3)<<11)|((v[...,1]>>2)<<5)|(v[...,0]>>3)).astype('<u2')
@@ -210,12 +215,12 @@ class HostCoreTests(unittest.TestCase):
         for depth in (4,8):
             palette=b''.join(bytes([i*7%256,i*13%256,i*23%256,i*17%256]) for i in range(1<<depth))
             indices=(np.arange(16*7)%(1<<depth)).astype(np.uint8)
-            for mode in (0,1,3):
+            for mode in (0,1,3,4,5):
                 with self.subTest(depth=depth,mode=mode):
                     blocks=[]
                     for idx in (indices[:64],indices[64:]):
                         raw=idx.tobytes() if depth==8 else bytes((int(idx[i])<<4)|int(idx[i+1]) for i in range(0,len(idx),2))
-                        blocks.append(bytes([mode])+(rle(raw) if mode==0 else huff(rle(raw)) if mode==1 else huff(raw)))
+                        blocks.append(bytes([mode])+(rle(raw) if mode==0 else huff(rle(raw)) if mode==1 else huff(raw) if mode==3 else heatshrink_literals(raw) if mode==4 else raw))
                     blob=classic_file([classic_frame(blocks,depth,palette,height=7)]*2)
                     pal=np.frombuffer(palette,np.uint8).reshape(-1,4);colors=to565(pal[indices].reshape(7,16,4));colors[pal[indices,3].reshape(7,16)==0]=0
                     expected=colors.tobytes()+pal[indices,3].tobytes()
@@ -223,6 +228,18 @@ class HostCoreTests(unittest.TestCase):
                     swapped=colors.byteswap().tobytes()+pal[indices,3].tobytes()
                     self.check_sequence(blob,[swapped]*2,Config(True,-1,0))
                     if depth==8:self.check_sequence(blob,[pal[indices].tobytes()]*2,Config(False,-1,2))
+
+    def test_raw_and_heatshrink_truecolor(self):
+        raw=bytes(range(192))
+        rgba=np.frombuffer(raw,np.uint8).reshape(4,16,3)
+        rgba=np.concatenate([rgba,np.full((4,16,1),255,np.uint8)],axis=2)
+        for mode,payload in [(4,heatshrink_literals(raw)),(5,raw)]:
+            for magic in (b'EAF',b'AAF'):
+                blob=classic_file([classic_frame([bytes([mode])+payload]*2)]*2,magic)
+                expected=np.concatenate([rgba,rgba])
+                self.check_sequence(blob,[to565(expected).tobytes()]*2)
+                self.check_sequence(blob,[to565(expected).byteswap().tobytes()]*2,Config(True,-1,0))
+                self.check_sequence(blob,[expected.tobytes()]*2,Config(False,-1,2))
 
     def test_aaf_and_truecolor_blocks(self):
         raw=bytes([20,40,80])*64;frame=classic_frame([b'\0'+rle(raw)]*2)
@@ -283,12 +300,12 @@ class HostCoreTests(unittest.TestCase):
                 strip=np.array(Image.open(io.BytesIO(rebuild_abbreviated_jpeg(header,sof,16*mcus,16,scan))).convert('RGBA'))[...,[2,1,0,3]]
                 out=base.copy();out[:16,:16]=strip[:16,:16];out[:8,16:24]=strip[:8,16:24]
                 f0=classic_frame([b'\2'+first.getvalue()],width=32,height=16,block_height=16)
-                f1=classic_frame([b'\6\3\x1f'+scan],width=32,height=16,block_height=16)
+                f1=classic_frame([b'\10\3\x1f'+scan],width=32,height=16,block_height=16)
                 blob=classic_file([f0,f1,f1])
                 self.check_sequence(blob,[to565(base).tobytes(),to565(out).tobytes(),to565(out).tobytes()])
 
     def test_experimental_ids_are_rejected(self):
-        for mode in (8,9,10,11,12,255):
+        for mode in (9,10,11,12,255):
             with self.subTest(mode=mode):
                 blob=classic_file([classic_frame([bytes([mode])+bytes(8)]*2)])
                 src=C.create_string_buffer(blob);handle=C.c_void_p()
@@ -341,7 +358,7 @@ class HostCoreTests(unittest.TestCase):
 
     def test_inspector_rejects_experimental_ids_without_decoding(self):
         from tools.eaf_inspector.parser import parse_bytes,decode_block_payload
-        for mode in (8,9,12,255):
+        for mode in (9,12,255):
             blob=classic_file([classic_frame([bytes([mode])+bytes(4)])])
             for verify in (False,True):
                 with self.subTest(mode=mode,verify=verify):
@@ -350,7 +367,7 @@ class HostCoreTests(unittest.TestCase):
                                         for issue in report.all_issues()))
             self.assertFalse(decode_block_payload(mode,bytes(8),4)[1])
         # Bounded is structurally inspected, never decoded as historical RAW.
-        self.assertEqual(decode_block_payload(5,bytes(8),4),(0,None,[]))
+        self.assertEqual(decode_block_payload(7,bytes(8),4),(0,None,[]))
 
     def test_singleton_huffman_and_trailing_configuration(self):
         palette=bytes([0,0,0,128])*256

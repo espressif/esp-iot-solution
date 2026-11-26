@@ -320,6 +320,41 @@ def huffman_decode(data: bytes, expected_size: int) -> tuple[bytes, list[str]]:
     return bytes(out), errors
 
 
+def heatshrink_decode(payload: bytes, expected_size: int) -> tuple[bytes, list[str]]:
+    """Decode the classic EAF Heatshrink profile (window=8, lookahead=4)."""
+    bit = 0
+    out = bytearray()
+
+    def read(count):
+        nonlocal bit
+        if bit + count > len(payload) * 8:
+            raise ValueError('truncated Heatshrink token')
+        value = 0
+        for _ in range(count):
+            value = (value << 1) | ((payload[bit // 8] >> (7 - bit % 8)) & 1)
+            bit += 1
+        return value
+
+    try:
+        while len(out) < expected_size:
+            if read(1):
+                out.append(read(8))
+            else:
+                back, length = read(8) + 1, read(4) + 1
+                if length > expected_size - len(out):
+                    raise ValueError('Heatshrink output overflow')
+                for _ in range(length):
+                    out.append(out[-back] if len(out) >= back else 0)
+        if len(payload) * 8 - bit >= 8:
+            raise ValueError('trailing Heatshrink bytes')
+        while bit < len(payload) * 8:
+            if read(1):
+                raise ValueError('nonzero Heatshrink padding')
+    except ValueError as error:
+        return bytes(out), [str(error)]
+    return bytes(out), []
+
+
 def decode_block_payload(encoding: int, payload: bytes, expected_size: int) -> tuple[int, bool | None, list[str]]:
     if encoding == 0:
         decoded, errors = rle_decode(payload, expected_size)
@@ -332,7 +367,13 @@ def decode_block_payload(encoding: int, payload: bytes, expected_size: int) -> t
     if encoding == 3:
         decoded, errors = huffman_decode(payload, expected_size)
         return len(decoded), not errors, errors
-    if encoding in (2, 4, 5, 6, 7):
+    if encoding == 4:
+        decoded, errors = heatshrink_decode(payload, expected_size)
+        return len(decoded), not errors, errors
+    if encoding == 5:
+        errors = [] if len(payload) == expected_size else ['RAW payload size mismatch']
+        return len(payload), not errors, errors
+    if encoding in (2, 6, 7, 8):
         return 0, None, []
     return 0, False, [f'未知 encoding type：0x{encoding:02X}']
 
@@ -465,7 +506,7 @@ def parse_frame(data: bytes, index: int, table_offset: int, frame_offset: int, f
         block.expected_size = expected_size
         block.decode_capacity = decode_capacity
         if verify_blocks and block.encoding in ENCODING_NAMES:
-            decoded_size, decode_ok, errors = decode_block_payload(block.encoding, block_data[1:], decode_capacity)
+            decoded_size, decode_ok, errors = decode_block_payload(block.encoding, block_data[1:], expected_size)
             block.decoded_size = decoded_size
             block.decode_ok = decode_ok
             for error in errors:

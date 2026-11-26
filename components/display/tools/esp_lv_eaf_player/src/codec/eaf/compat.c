@@ -11,6 +11,70 @@
 
 static const char *TAG = "eaf_compat_codec";
 
+static esp_err_t raw_decode(const uint8_t *input, size_t size, uint8_t *output,
+                            size_t *out_size, bool swap_color)
+{
+    (void)swap_color;
+    if (size != *out_size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    memcpy(output, input, size);
+    return ESP_OK;
+}
+
+static unsigned read_bits(const uint8_t *input, size_t *bit, unsigned count)
+{
+    unsigned value = 0;
+    while (count--) {
+        value = (value << 1) | ((input[*bit / 8] >> (7 - *bit % 8)) & 1);
+        (*bit)++;
+    }
+    return value;
+}
+
+/* Heatshrink uses an initially zero-filled 256-byte window and 4-bit lengths.
+ * The output buffer itself supplies history, including overlapping matches. */
+static esp_err_t heatshrink_decode(const uint8_t *input, size_t size, uint8_t *output,
+                                   size_t *out_size, bool swap_color)
+{
+    (void)swap_color;
+    if (size > SIZE_MAX / 8) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    size_t bit = 0, pos = 0, bits = size * 8;
+    while (pos < *out_size) {
+        if (bit == bits) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        bool literal = read_bits(input, &bit, 1);
+        if (bits - bit < (literal ? 8U : 12U)) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        if (literal) {
+            output[pos++] = read_bits(input, &bit, 8);
+        } else {
+            unsigned back = read_bits(input, &bit, 8) + 1;
+            unsigned length = read_bits(input, &bit, 4) + 1;
+            if (length > *out_size - pos) {
+                return ESP_ERR_INVALID_SIZE;
+            }
+            while (length--) {
+                output[pos] = pos >= back ? output[pos - back] : 0;
+                pos++;
+            }
+        }
+    }
+    if (bits - bit >= 8) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    while (bit < bits) {
+        if (read_bits(input, &bit, 1)) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+    }
+    return ESP_OK;
+}
+
 static uint16_t rgb565_from_bgr(const uint8_t *bgr, bool swap_color)
 {
     uint16_t value = ((bgr[2] & 0xF8) << 8) | ((bgr[1] & 0xFC) << 3) |
@@ -244,4 +308,14 @@ esp_err_t eaf_jpeg_block_decode(const eaf_codec_request_t *request)
 esp_err_t eaf_huffman_block_decode(const eaf_codec_request_t *request)
 {
     return decode_legacy_block(request, eaf_huffman_decode, false);
+}
+
+esp_err_t eaf_heatshrink_block_decode(const eaf_codec_request_t *request)
+{
+    return decode_legacy_block(request, heatshrink_decode, false);
+}
+
+esp_err_t eaf_raw_block_decode(const eaf_codec_request_t *request)
+{
+    return decode_legacy_block(request, raw_decode, false);
 }

@@ -165,7 +165,7 @@ esp_err_t eaf_lossless_decode(const eaf_codec_request_t *r)
     uint8_t *decode_buffer = r->decode_buffer;
     uint8_t *alpha_buffer = r->alpha_buffer;
     bool swap_color = r->swap_color;
-    /* Codec 0x04 LOSSLESS: bit-exact 4x4 Temporal-XOR RGB565 + A8
+    /* Codec 0x06 LOSSLESS: bit-exact 4x4 Temporal-XOR RGB565 + A8
      * Header after encoding_type(1B):
      *   uint8_t flags (bit 0: temporal XOR/delta from previous frame; 0 = keyframe overwrite)
      *   uint32_t raw_len

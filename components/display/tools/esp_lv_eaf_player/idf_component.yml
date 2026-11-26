@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "1.0.1"
 description: GUI-independent EAF/EAF4 animation codec and player with an optional LVGL adapter.
 license: "Apache-2.0"
 targets:

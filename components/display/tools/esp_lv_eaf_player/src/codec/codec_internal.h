@@ -85,6 +85,8 @@ esp_err_t eaf_rle_block_decode(const eaf_codec_request_t *request);
 esp_err_t eaf_huffman_rle_block_decode(const eaf_codec_request_t *request);
 esp_err_t eaf_jpeg_block_decode(const eaf_codec_request_t *request);
 esp_err_t eaf_huffman_block_decode(const eaf_codec_request_t *request);
+esp_err_t eaf_heatshrink_block_decode(const eaf_codec_request_t *request);
+esp_err_t eaf_raw_block_decode(const eaf_codec_request_t *request);
 esp_err_t eaf_lossless_decode(const eaf_codec_request_t *request);
 esp_err_t eaf_jpeg_delta_decode(const eaf_codec_request_t *request);
 

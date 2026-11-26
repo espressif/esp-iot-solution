@@ -16,25 +16,28 @@ extern "C" {
 #endif
 
 /**
- * @brief Frozen EAF codec ID table (see docs/NAMING.md) (0x00..0x06, zero gaps).
+ * @brief EAF block codec ID table (see docs/NAMING.md) (0x00..0x08, zero gaps).
  *
- *   - 0x00..0x03 : Original EAF block codecs (RLE / Huffman / JPEG)
- *   - 0x04 LOSSLESS  : [Core 1] 100% Bit-Exact Lossless (565+A8 & BGRA8888, adaptive sub-modes)
- *   - 0x05 BOUNDED  : [Core 2] 4x4 Error-Bounded Blocks + Literal Escape (configured max error, 565 & BGRA8888)
- *   - 0x06 JPEG_DELTA : [Core 3] 16x16+8x8 Quadtree Delta Strip JPEG (HW/SW JPEG, native 565, no alpha)
+ *   - 0x00..0x05 : Original EAF block codecs (RLE / Huffman / JPEG / Heatshrink / RAW)
+ *   - 0x06 LOSSLESS  : [Core 1] 100% Bit-Exact Lossless (565+A8 & BGRA8888, adaptive sub-modes)
+ *   - 0x07 BOUNDED  : [Core 2] 4x4 Error-Bounded Blocks + Literal Escape (configured max error, 565 & BGRA8888)
+ *   - 0x08 JPEG_DELTA : [Core 3] 16x16+8x8 Quadtree Delta Strip JPEG (HW/SW JPEG, native 565, no alpha)
  */
 typedef enum {
-    /* Original EAF block codec IDs (0x00 .. 0x03) */
+    /* Original EAF block codec IDs (0x00 .. 0x05) */
     ESP_EAF_CODEC_RLE      = 0x00,
     ESP_EAF_CODEC_HUFFMAN_RLE = 0x01,
     ESP_EAF_CODEC_JPEG    = 0x02,
     ESP_EAF_CODEC_HUFFMAN     = 0x03,
 
-    /* Animation codecs (0x04 .. 0x06) */
-    ESP_EAF_CODEC_LOSSLESS         = 0x04,
-    ESP_EAF_CODEC_BOUNDED         = 0x05,
-    ESP_EAF_CODEC_JPEG_DELTA        = 0x06,
-    ESP_EAF_CODEC_MAX              = 0x07,
+    ESP_EAF_CODEC_HEATSHRINK = 0x04, /*!< Window bits 8, lookahead bits 4. */
+    ESP_EAF_CODEC_RAW        = 0x05, /*!< Uncompressed indices or BGR888 bytes. */
+
+    /* Animation codecs (0x06 .. 0x08) */
+    ESP_EAF_CODEC_LOSSLESS         = 0x06,
+    ESP_EAF_CODEC_BOUNDED         = 0x07,
+    ESP_EAF_CODEC_JPEG_DELTA        = 0x08,
+    ESP_EAF_CODEC_MAX              = 0x09,
 } esp_eaf_codec_id_t;
 
 typedef enum {

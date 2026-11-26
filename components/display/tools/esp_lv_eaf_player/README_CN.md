@@ -12,7 +12,7 @@
 
 1. `player.c` 负责管理流状态、帧缓冲、随机跳转（seek）和容器选择，对外提供无 LVGL 依赖的 `esp_eaf_player.h`。
 2. `container/eaf` 与 `container/eaf4` 负责校验文件头与帧索引，并将帧/分块请求归一化，不包含像素重建代码。
-3. `codec_registry.c` 统一调度 `0x00..0x06` 编码模式与 EAF4 帧子模式（含 `HSUB` 与 `TILE_SUB_PACKED`）。
+3. `codec_registry.c` 统一调度 `0x00..0x08` 编码模式与 EAF4 帧子模式（含 `HSUB` 与 `TILE_SUB_PACKED`）。
 4. `lv_eaf.c` 将解码帧封装为 LVGL 图像描述符，负责定时器推进、事件分发和脏矩形（dirty area）局部刷新。
 
 非 LVGL 渲染框架可以直接消费 `esp_eaf_frame_t` 中的像素指针、可选 A8 透明平面、行跨度（stride）与脏矩形，无需链接 LVGL。
@@ -35,9 +35,13 @@
 | `0x01` | HUFFMAN_RLE | 仅解码 | EAF / AAF | RGB565, BGRA8888 | 既有资源、图标动画 |
 | `0x02` | JPEG | 仅解码 | EAF / AAF | RGB565 | 兼容既有 JPEG 资源 |
 | `0x03` | HUFFMAN | 仅解码 | EAF / AAF | RGB565, BGRA8888 | 既有资源、图标动画 |
-| `0x04` | LOSSLESS | `lossless` | EAF4 | BGRA8888, RGB565, RGB565A8 | 精细 UI、阴影、半透明动画 |
-| `0x05` | BOUNDED | `bounded` | EAF4 | BGRA8888, RGB565 | 通道误差有上限的 UI／卡通动画 |
-| `0x06` | JPEG_DELTA | `jpeg-delta` | EAF | RGB565 | 实景、渐变、不透明动效 |
+| `0x04` | HEATSHRINK | 仅解码 | EAF / AAF | RGB565, BGRA8888 | 兼容既有 Heatshrink／RAW 资源 |
+| `0x05` | RAW | 仅解码 | EAF / AAF | RGB565, BGRA8888 | 兼容既有 Heatshrink／RAW 资源 |
+| `0x06` | LOSSLESS | `lossless` | EAF4 | BGRA8888, RGB565, RGB565A8 | 精细 UI、阴影、半透明动画 |
+| `0x07` | BOUNDED | `bounded` | EAF4 | BGRA8888, RGB565 | 通道误差有上限的 UI／卡通动画 |
+| `0x08` | JPEG_DELTA | `jpeg-delta` | EAF | RGB565 | 实景、渐变、不透明动效 |
+
+表中 ID 为经典 EAF block 编号。EAF4 头 byte 53 使用独立编号 0（AUTO）、4（LOSSLESS）、5（BOUNDED），保持既有文件兼容；v1.0.0 经典 EAF 的编号修正见[编码指南](docs/ENCODING.md#classic-eaf-compatibility-correction)。
 
 转换工具会在图片右侧和底部补像素，使 LOSSLESS／BOUNDED 的宽高为 4 的倍数，JPEG_DELTA 为 16 的倍数；不会缩放原图。
 
@@ -73,7 +77,7 @@ dependencies:
 关闭软件 JPEG 只移除回退，不关闭支持芯片上的硬件 JPEG。
 
 
-- **在线转换工具**：[https://esp32-gif.espressif.com/](https://esp32-gif.espressif.com/)（用于生成传统 `0x00..0x03` `.eaf` 文件）。
+- **在线转换工具**：[https://esp32-gif.espressif.com/](https://esp32-gif.espressif.com/)（用于生成经典 `.eaf` 文件；组件支持 block ID `0x00..0x08`，网页可选模式以部署版本为准）。
 - **组件内置 CLI 工具（`tools/eaf_cli.py`）**：支持将 PNG 序列目录、GIF、APNG 或 MP4 编码为 `EAF4` 或 `EAF`，支持批量 64 字节对齐打包、生成 C 数组头文件及离线检查：
 
 常用转换与打包命令：

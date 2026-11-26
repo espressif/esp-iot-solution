@@ -3,7 +3,7 @@
 """EAF4 codec using frame modes 0..11 and declared pixel formats.
 
 Frame modes 0..5, 7, 8, 10, 11 represent codec 0x04 (LOSSLESS); modes 6 and 9
-represent codec 0x05 (BOUNDED). They are not top-level codec IDs.
+represent codec 0x05 (BOUNDED). These EAF4 header IDs are independent of classic EAF block codec IDs.
 
   - Mode 0 (FRAME_FULL)          : Full-frame BGRA8888 Deflate (Keyframe, lossless)
   - Mode 1 (FRAME_XOR_BGRA8888)          : Full-frame BGRA8888 32-bit XOR Deflate (lossless)
@@ -47,6 +47,8 @@ from .names import (
     FRAME_HSUB_BGRA8888,
     FRAME_TILE_SUB_PACKED_BGRA8888,
     FRAME_MODE_NAMES,
+    EAF4_CODEC_LOSSLESS,
+    EAF4_CODEC_BOUNDED,
     PIXFMT_BGRA8888,
     PIXFMT_RGB565,
     PIXFMT_RGB565A8,
@@ -457,7 +459,7 @@ def encode_565(
     if is_btc and with_alpha:
         raise ValueError('RGB565 Bounded does not support an A8 plane')
     pixfmt = PIXFMT_RGB565A8 if with_alpha else PIXFMT_RGB565
-    top_codec = 0x05 if is_btc else 0x04
+    top_codec = EAF4_CODEC_BOUNDED if is_btc else EAF4_CODEC_LOSSLESS
     bpp = 3 if with_alpha else 2
     pixels = width * height
 

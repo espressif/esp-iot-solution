@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
 # SPDX-License-Identifier: Apache-2.0
-"""BGRA8888 Bounded (EAF4 submode 6, unified codec 0x05) for 8-bit BGRA8888.
+"""BGRA8888 Bounded (EAF4 submode 6, EAF4 header codec 0x05) for 8-bit BGRA8888.
 
 Uncompressed frame payload layout (before zlib):
   - modes[num_tiles] : 1 byte per 4x4 tile in raster order

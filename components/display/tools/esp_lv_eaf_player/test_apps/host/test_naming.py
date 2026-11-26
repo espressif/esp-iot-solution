@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
 # SPDX-License-Identifier: Apache-2.0
 #!/usr/bin/env python3
-"""Frozen Revision 1 naming/ID contract; independent of encoder implementation details."""
+"""Revision 2 naming/ID contract; independent of encoder implementation details."""
 from __future__ import annotations
 import ctypes
 import importlib
@@ -25,7 +25,7 @@ from encoder.eaf4 import decode, encode_565
 from tools.eaf_cli import _encode_single_to_bytes, _inspect
 from argparse import Namespace
 
-CODECS=('RLE','HUFFMAN_RLE','JPEG','HUFFMAN','LOSSLESS','BOUNDED','JPEG_DELTA')
+CODECS=('RLE','HUFFMAN_RLE','JPEG','HUFFMAN','HEATSHRINK','RAW','LOSSLESS','BOUNDED','JPEG_DELTA')
 FRAMES=('FULL','XOR_BGRA8888','XOR_PLANAR_BGRA8888','TILE_XOR_PLANAR_BGRA8888',
         'TILE_XOR_PACKED_BGRA8888','TILE_JOINT_DELTA_BGRA8888','TILE_BOUNDED_BGRA8888',
         'TILE_DELTA_RGB565','TILE_JOINT_DELTA_RGB565','TILE_BOUNDED_RGB565',
@@ -63,6 +63,18 @@ class NamingContractTests(unittest.TestCase):
             self.assertEqual(self.lib.eaf4_frame_mode_name(i).decode(),name)
         self.assertEqual(self.lib.eaf4_frame_mode_name(-1),b'UNKNOWN')
         self.assertEqual(self.lib.eaf4_frame_mode_name(12),b'UNKNOWN')
+
+    def test_eaf4_header_ids_remain_independent_of_classic_blocks(self):
+        expected = {'AUTO': 0, 'LOSSLESS': 4, 'BOUNDED': 5}
+        header = (ROOT/'include/eaf4.h').read_text()
+        actual = {name: int(value) for name, value in
+                  re.findall(r'EAF4_CODEC_(\w+)\s*=\s*(\d+)', header)}
+        self.assertEqual(actual, expected)
+        for name, value in expected.items():
+            self.assertEqual(getattr(names, 'EAF4_CODEC_'+name), value)
+        self.assertEqual(names.CODEC_LOSSLESS, 6)
+        self.assertEqual(names.CODEC_BOUNDED, 7)
+        self.assertEqual(names.CODEC_JPEG_DELTA, 8)
 
     def test_fixed_bounded_block_names_and_ids(self):
         self.assertEqual(names.BOUNDED_BLOCK_NAMES,dict(enumerate(BLOCKS)))
@@ -165,11 +177,11 @@ class NamingContractTests(unittest.TestCase):
                 capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
 
-    def test_inspector_entrypoints_work_from_repository(self):
-        for args in [('tools/eaf_inspect.py',),('-m','tools.eaf_inspector')]:
-            result=subprocess.run([sys.executable,*args,'--help'],cwd=ROOT,capture_output=True,text=True)
-            self.assertEqual(result.returncode,0,result.stderr)
-            self.assertIn('--no-block-decode',result.stdout)
+    def test_inspector_entrypoint_works_from_repository(self):
+        result=subprocess.run([sys.executable,'-m','tools.eaf_inspector','--help'],
+                              cwd=ROOT,capture_output=True,text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('--no-block-decode',result.stdout)
 
     def test_rgb565_lossless_has_no_hidden_alpha_plane(self):
         # Alpha-only motion must not enter a declared RGB565 stream.

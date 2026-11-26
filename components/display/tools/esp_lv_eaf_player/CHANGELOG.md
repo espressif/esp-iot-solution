@@ -1,5 +1,21 @@
 # ChangeLog
 
+## v1.0.1 (2026-11-26)
+
+Compatibility notice: classic EAF assets encoded with v1.0.0 codec IDs 4/5/6
+must be regenerated. The former scene-pack CLI and standalone inspector script
+are removed; replacement commands are listed below. EAF4 wire IDs are unchanged.
+
+* Restore classic EAF/AAF Heatshrink (`0x04`, window=8/lookahead=4) and RAW
+  (`0x05`) decoding, including palette alpha, truecolor and inspector validation.
+* Correct classic LOSSLESS/BOUNDED/JPEG_DELTA block IDs to `0x06/0x07/0x08`.
+  Regenerate classic EAF assets produced with the conflicting v1.0.0 IDs.
+  EAF4 retains its separate header IDs `0/4/5` and requires no conversion.
+* Extend Host and device conformance fixtures for both restored codecs.
+* Remove the obsolete scene-pack CLI and duplicate inspector script. Use
+  `tools/eaf_cli.py encode` / `batch` for conversion and packaging, and
+  `python3 -m tools.eaf_inspector` for detailed classic EAF inspection.
+
 ## v1.0.0 (2026-11-11)
 
 * Keep ROM raw-Deflate workspace off task stacks; added continuous device checks
