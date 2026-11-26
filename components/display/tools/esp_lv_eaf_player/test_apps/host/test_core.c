@@ -25,7 +25,7 @@ static size_t copy_frame(esp_eaf_player_t *p, uint8_t *out)
     return n;
 }
 
-static void verify_file(const char *path)
+static void verify_file(const char *path, bool reject)
 {
     FILE *f = fopen(path, "rb"); assert(f);
     assert(fseek(f, 0, SEEK_END) == 0);
@@ -34,6 +34,13 @@ static void verify_file(const char *path)
     uint8_t *bytes = malloc((size_t)size); assert(bytes);
     assert(fread(bytes, 1, (size_t)size, f) == (size_t)size); fclose(f);
     esp_eaf_player_t *memory = NULL, *file = NULL;
+    if (reject) {
+        assert(esp_eaf_player_open_memory(bytes, size, NULL, &memory) != ESP_OK);
+        assert(esp_eaf_player_open_file(path, NULL, &file) != ESP_OK);
+        assert(!memory && !file);
+        free(bytes);
+        return;
+    }
     assert(esp_eaf_player_open_memory(bytes, size, NULL, &memory) == ESP_OK);
     assert(esp_eaf_player_open_file(path, NULL, &file) == ESP_OK);
     const esp_eaf_stream_info_t info = *esp_eaf_player_get_info(memory);
@@ -92,7 +99,9 @@ int main(int argc, char **argv)
 {
     malformed_entropy();
     for (int i = 1; i < argc; i++) {
-        verify_file(argv[i]);
+        const char *name = strrchr(argv[i], '/');
+        name = name ? name + 1 : argv[i];
+        verify_file(argv[i], strncmp(name, "malformed_", 10) == 0);
     }
     assert(argc > 1);
     printf("Host core lifecycle/malformed-input checks: %d fixtures PASS\n", argc - 1);

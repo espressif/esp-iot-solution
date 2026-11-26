@@ -35,7 +35,7 @@ static bool reject_frame(const fixture_t *c, unsigned frame)
         return true;
     }
 #if !ESP_LV_EAF_ENABLE_SW_JPEG
-    if (c->codec == 2 || c->codec == 6) {
+    if (c->codec == ESP_EAF_CODEC_JPEG || c->codec == ESP_EAF_CODEC_JPEG_DELTA) {
 #if !ESP_LV_EAF_ENABLE_HW_JPEG
         return true;
 #else
@@ -178,12 +178,17 @@ void eaf_test_all_modes(void)
             }
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
+        assert(heap_caps_check_integrity_all(true));
         size_t free_heap = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        size_t internal_heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        size_t external_heap = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
         if (round == 1) {
             baseline = free_heap;
         }
         assert(free_heap + 1024 >= baseline);
-        ESP_LOGI(TAG, "ROUND PASS target=%s round=%u cases=%u heap=%u baseline=%u",
-                 CONFIG_IDF_TARGET, round, (unsigned)header[2], (unsigned)free_heap, (unsigned)baseline);
+        ESP_LOGI(TAG, "ROUND PASS target=%s round=%u cases=%u heap=%u baseline=%u internal=%u external=%u largest=%u",
+                 CONFIG_IDF_TARGET, round, (unsigned)header[2], (unsigned)free_heap, (unsigned)baseline,
+                 (unsigned)internal_heap, (unsigned)external_heap, (unsigned)largest_block);
     }
 }

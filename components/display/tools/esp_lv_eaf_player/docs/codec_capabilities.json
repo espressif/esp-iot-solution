@@ -27,7 +27,7 @@
   },
   "codecs": [
     {
-      "id": 4,
+      "id": 6,
       "name": "lossless",
       "container": "EAF4",
       "formats": [
@@ -48,10 +48,11 @@
       "use_case": {
         "zh": "精细 UI、阴影、半透明动画",
         "en": "Exact UI, shadows, translucent animation"
-      }
+      },
+      "eaf4_header_codec_id": 4
     },
     {
-      "id": 5,
+      "id": 7,
       "name": "bounded",
       "container": "EAF4",
       "formats": [
@@ -71,10 +72,11 @@
       "use_case": {
         "zh": "通道误差有上限的 UI／卡通动画",
         "en": "UI/cartoon animation with bounded channel error"
-      }
+      },
+      "eaf4_header_codec_id": 5
     },
     {
-      "id": 6,
+      "id": 8,
       "name": "jpeg-delta",
       "container": "EAF",
       "formats": [
@@ -162,6 +164,40 @@
       "use_case": {
         "zh": "既有资源、图标动画",
         "en": "Existing assets and icon animation"
+      }
+    },
+    {
+      "id": 4,
+      "name": "HEATSHRINK",
+      "container": "EAF / AAF",
+      "formats": [
+        "rgb565",
+        "bgra8888"
+      ],
+      "alpha": {
+        "zh": "调色板资源可带 A8",
+        "en": "A8 for palette assets"
+      },
+      "use_case": {
+        "zh": "兼容既有 Heatshrink／RAW 资源",
+        "en": "Existing Heatshrink/RAW assets"
+      }
+    },
+    {
+      "id": 5,
+      "name": "RAW",
+      "container": "EAF / AAF",
+      "formats": [
+        "rgb565",
+        "bgra8888"
+      ],
+      "alpha": {
+        "zh": "调色板资源可带 A8",
+        "en": "A8 for palette assets"
+      },
+      "use_case": {
+        "zh": "兼容既有 Heatshrink／RAW 资源",
+        "en": "Existing Heatshrink/RAW assets"
       }
     }
   ]

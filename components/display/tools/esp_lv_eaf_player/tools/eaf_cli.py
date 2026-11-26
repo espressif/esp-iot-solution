@@ -3,9 +3,9 @@
 """Host converter, batch flash packager, C-array generator, and inspector for EAF/EAF4.
 
 Public codec names:
-  - 0x04 lossless   : bit-exact BGRA8888 or RGB565+A8
-  - 0x05 bounded    : error-bounded 4x4 coding with raw escape
-  - 0x06 jpeg-delta : changed-region JPEG strips, no alpha
+  - 0x06 lossless   : bit-exact BGRA8888 or RGB565+A8
+  - 0x07 bounded    : error-bounded 4x4 coding with raw escape
+  - 0x08 jpeg-delta : changed-region JPEG strips, no alpha
 
 Only the public codec names are accepted at the CLI boundary.
 """
@@ -426,7 +426,7 @@ def main() -> int:
     enc.add_argument('--key-interval', type=int, default=30, help='Keyframe interval for random seek (default: 30)')
     enc.add_argument(
         '--max-error', dest='max_error', type=int, default=8,
-        help='maximum channel error for 0x05 bounded (default: 8)',
+        help='maximum channel error for 0x07 bounded (default: 8)',
     )
     enc.add_argument('--resize', default=None, help='Optional resize WIDTHxHEIGHT (e.g. 240x240)')
     enc.add_argument('--clean-alpha', action=argparse.BooleanOptionalAction, default=None, help='EAF4 BGRA8888: zero hidden RGB at Alpha == 0 (default: on; --no-clean-alpha preserves hidden RGB)')

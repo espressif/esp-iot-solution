@@ -4,9 +4,9 @@
 Video / Animation to Optimized EAF Converter for ESP32 (esp_lv_eaf_player)
 
 Production codecs:
-1. --mode lossless   : codec 0x04, bit-exact RGB565+A8 three-plane temporal delta
-2. --mode bounded    : codec 0x05, error-bounded 4x4 BTC
-3. --mode jpeg-delta : codec 0x06, changed-region Abbreviated JPEG
+1. --mode lossless   : codec 0x06, bit-exact RGB565+A8 three-plane temporal delta
+2. --mode bounded    : codec 0x07, error-bounded 4x4 BTC
+3. --mode jpeg-delta : codec 0x08, changed-region Abbreviated JPEG
 
 The encoder and decoder use canonical IDs without experimental bytecode aliases.
 """
@@ -23,10 +23,10 @@ import numpy as np
 
 
 if __package__:
-    from .names import (PUBLIC_CODEC_NAMES, BOUNDED_BLOCK_SKIP, BOUNDED_BLOCK_SOLID, BOUNDED_BLOCK_PALETTE2,
+    from .names import (PUBLIC_CODEC_NAMES, CODEC_LOSSLESS, CODEC_BOUNDED, CODEC_JPEG_DELTA, BOUNDED_BLOCK_SKIP, BOUNDED_BLOCK_SOLID, BOUNDED_BLOCK_PALETTE2,
                         BOUNDED_BLOCK_PALETTE4, BOUNDED_BLOCK_LITERAL)
 else:
-    from names import (PUBLIC_CODEC_NAMES, BOUNDED_BLOCK_SKIP, BOUNDED_BLOCK_SOLID, BOUNDED_BLOCK_PALETTE2,
+    from names import (PUBLIC_CODEC_NAMES, CODEC_LOSSLESS, CODEC_BOUNDED, CODEC_JPEG_DELTA, BOUNDED_BLOCK_SKIP, BOUNDED_BLOCK_SOLID, BOUNDED_BLOCK_PALETTE2,
                        BOUNDED_BLOCK_PALETTE4, BOUNDED_BLOCK_LITERAL)
 
 
@@ -222,7 +222,7 @@ def convert_to_eaf(
     frames_data = []
 
     if mode == 'bounded':
-        # Codec 0x05: uint32 raw length + raw Deflate. After inflation:
+        # Codec 0x07: uint32 raw length + raw Deflate. After inflation:
         # one mode byte per 4x4 tile, then interleaved tile payloads.
         # 0=skip, 1=flat(2B), 2=two colors(6B), 3=four colors(8B),
         # 4=verbatim RGB565(32B). Escape guarantees a per-channel error bound.
@@ -262,7 +262,7 @@ def convert_to_eaf(
                     continue
                 raw = bytes(modes + data)
                 co = zlib.compressobj(level=9, wbits=-15)
-                payloads.append(b'\x05' + struct.pack('<I', len(raw)) + co.compress(raw) + co.flush())
+                payloads.append(bytes([CODEC_BOUNDED]) + struct.pack('<I', len(raw)) + co.compress(raw) + co.flush())
             frames_data.append(frame_bytes(W, H, stripe_h, payloads))
 
     elif mode == 'jpeg-delta':
@@ -308,7 +308,7 @@ def convert_to_eaf(
                         blocks_8x8.append(q_sub)
                         ref[ty+qy:ty+qy+8, tx+qx:tx+qx+8] = q_sub.copy()
                 if len(nibbles_list) == 0:
-                    block_data = b'\x06' + bytes(mask_bits)
+                    block_data = bytes([CODEC_JPEG_DELTA]) + bytes(mask_bits)
                 else:
                     nib_bytes = bytearray((len(nibbles_list) + 1) // 2)
                     for c_idx, nib in enumerate(nibbles_list):
@@ -335,7 +335,7 @@ def convert_to_eaf(
                     buf = io.BytesIO()
                     Image.fromarray(atlas).save(buf, format='JPEG', quality=quality, optimize=False, subsampling=jpeg_subsampling)
                     scan_bytes = extract_scan_only(buf.getvalue())
-                    block_data = b'\x06' + bytes(mask_bits) + bytes(nib_bytes) + scan_bytes
+                    block_data = bytes([CODEC_JPEG_DELTA]) + bytes(mask_bits) + bytes(nib_bytes) + scan_bytes
             if i > 0 and auto_full_frame:
                 full = jpeg_block(f, quality, subsampling=jpeg_subsampling)
                 if len(full) < len(block_data):
@@ -398,7 +398,7 @@ def convert_to_eaf(
             raw = mask_bits.tobytes() + c_low + c_high + a_bytes
             co = zlib.compressobj(level=9, wbits=-15)
             comp = co.compress(raw) + co.flush()
-            block = b'\x04' + struct.pack('<BIH', flags, len(raw), n_changed) + comp
+            block = bytes([CODEC_LOSSLESS]) + struct.pack('<BIH', flags, len(raw), n_changed) + comp
             frames_data.append(frame_bytes(W, H, H, [block]))
     else:
         raise ValueError(f'Unknown mode: {mode}')
@@ -415,7 +415,7 @@ if __name__ == '__main__':
         choices=PUBLIC_CODEC_NAMES,
         default='bounded',
         metavar='{lossless,bounded,jpeg-delta}',
-        help='public modes: lossless (0x04), bounded (0x05), jpeg-delta (0x06)',
+        help='public modes: lossless (0x06), bounded (0x07), jpeg-delta (0x08)',
     )
     parser.add_argument('--fps', type=int, default=15)
     parser.add_argument('--width', type=int, default=240)

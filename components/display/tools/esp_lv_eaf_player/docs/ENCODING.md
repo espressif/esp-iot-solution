@@ -63,8 +63,8 @@ assets have been validated on the target.
 - JPEG Delta is lossy and opaque. It requires decodability and quality
   checks; a file checksum cannot establish a pixel-error bound or useful PSNR.
 
-The public codec ID (`0x00..0x06`) and EAF4 frame sub-mode (`0..11`) are different
-fields; see [the frozen names](NAMING.md) and [the EAF4 format](FORMAT.md).
+The classic EAF block codec ID (`0x00..0x08`), EAF4 header codec ID (`0/4/5`), and EAF4 frame sub-mode (`0..11`) are different
+fields; see [the naming contract](NAMING.md) and [the EAF4 format](FORMAT.md).
 
 ## Checksums and roundtrip validation
 
@@ -150,6 +150,11 @@ changes. The renderer verifies public names/IDs against `encoder/names.py` and
 
 ## CLI options
 
+Use `python3 tools/eaf_cli.py encode` for conversion and `batch` for packaging.
+The former `encoder.eaf565_lossless_rgba` scene-pack command has been removed;
+its reusable encoding helpers remain available to the regression fixtures.
+For detailed classic EAF/AAF inspection, use `python3 -m tools.eaf_inspector`.
+
 Lossless uses one adaptive mode-selection strategy. Format sub-modes remain
 internal; users select a codec, pixel format, period and keyframe interval.
 
@@ -172,3 +177,18 @@ and subsampling controls are not exposed by `eaf_cli.py`; it currently uses
 quality=82, 4:4:4. Run `python3 tools/eaf_cli.py encode --help` or `batch --help`
 for syntax; see the [encoding guide](ENCODING.md) for input contracts,
 error definitions and decoder fallback.
+
+## Classic EAF compatibility correction
+
+Historical EAF/AAF assets use `4 = HEATSHRINK` (window bits 8, lookahead bits 4)
+and `5 = RAW`. Classic EAF now uses `6 = LOSSLESS`, `7 = BOUNDED`,
+`8 = JPEG_DELTA`, matching the converter and esp_emote_gfx.
+
+Version 1.0.0 mistakenly reused classic block IDs 4/5/6 for the new codecs.
+When upgrading to version 1.0.1, regenerate those **classic EAF** assets with
+the corrected encoder. File headers do not reliably distinguish the conflicting
+assignments, so automatic payload guessing is not supported. EAF4 assets need no conversion: header byte
+53 keeps its separate `0 = AUTO`, `4 = LOSSLESS`, `5 = BOUNDED` namespace;
+frame modes, payloads and CRCs are unchanged.
+
+Reference: [esp_emote_gfx codec table](https://github.com/espressif2022/esp_emote_gfx/blob/349c189a03357936def4759ff640843139c53530/src/lib/eaf/gfx_eaf_dec.h).

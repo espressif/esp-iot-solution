@@ -152,7 +152,7 @@ eaf_decoder_t *eaf_decoder_create(void);
 void eaf_decoder_reset(eaf_decoder_t *decoder);
 void eaf_decoder_destroy(eaf_decoder_t *decoder);
 void eaf_decoder_get_lossless_stats(const eaf_decoder_t *decoder, eaf_lossless_stats_t *stats);
-/* Internal-RAM scratch for codec 0x04 lossless blocks that fit; larger blocks fall back to PSRAM.
+/* Internal-RAM scratch for codec 0x06 lossless blocks that fit; larger blocks fall back to PSRAM.
  * Returns the reserved size (0 if the allocation failed). */
 size_t eaf_decoder_reserve_internal_scratch(eaf_decoder_t *decoder, size_t size);
 void eaf_decoder_set_fused_blend(eaf_decoder_t *decoder, const uint16_t *bg_rgb565, uint16_t *comp_rgb565);

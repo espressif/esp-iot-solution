@@ -2,7 +2,7 @@
 
 `EAF4` 是支持 `BGRA8888`、`RGB565` 与 `RGB565A8` 的统一带索引、带 CRC 动画容器。
 这里的 `mode 0..11` 是 EAF4 索引中的**帧模式**，不是统一编码表的
-顶层 codec ID：帧模式 `0..5, 7, 8, 10, 11` 属于 `0x04 LOSSLESS`，帧模式 `6, 9` 属于
+EAF4 头 codec ID（独立于经典 EAF block codec ID）：帧模式 `0..5, 7, 8, 10, 11` 属于 `0x04 LOSSLESS`，帧模式 `6, 9` 属于
 `0x05 BOUNDED`。
 
 支持全四通道 8-bit (`B, G, R, A`) 与 16-bit (`RGB565` / `RGB565A8`) 无损与有界误差压缩容器。Alpha 为

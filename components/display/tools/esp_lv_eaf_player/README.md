@@ -17,7 +17,7 @@ The component has four independent layers:
 2. Container readers under `container/eaf` and `container/eaf4` validate
    headers and indexes, then submit a normalized request. They contain no pixel
    reconstruction code.
-3. Supported EAF/AAF modes `0x00..0x06` and all EAF4 frame sub-modes are selected by
+3. Supported EAF/AAF modes `0x00..0x08` and all EAF4 frame sub-modes are selected by
    `codec_registry.c`. Bounded uses one callback and one tile loop for
    both containers; only its two wire-payload profiles differ. Other genuinely
    different payload implementations remain under `codec/eaf` or `codec/eaf4`.
@@ -52,9 +52,13 @@ alpha, stride, and dirty rectangle without including or linking LVGL.
 | `0x01` | HUFFMAN_RLE | Decode only | EAF / AAF | RGB565, BGRA8888 | Existing assets and icon animation |
 | `0x02` | JPEG | Decode only | EAF / AAF | RGB565 | Existing JPEG assets |
 | `0x03` | HUFFMAN | Decode only | EAF / AAF | RGB565, BGRA8888 | Existing assets and icon animation |
-| `0x04` | LOSSLESS | `lossless` | EAF4 | BGRA8888, RGB565, RGB565A8 | Exact UI, shadows, translucent animation |
-| `0x05` | BOUNDED | `bounded` | EAF4 | BGRA8888, RGB565 | UI/cartoon animation with bounded channel error |
-| `0x06` | JPEG_DELTA | `jpeg-delta` | EAF | RGB565 | Photos, gradients, opaque animation |
+| `0x04` | HEATSHRINK | Decode only | EAF / AAF | RGB565, BGRA8888 | Existing Heatshrink/RAW assets |
+| `0x05` | RAW | Decode only | EAF / AAF | RGB565, BGRA8888 | Existing Heatshrink/RAW assets |
+| `0x06` | LOSSLESS | `lossless` | EAF4 | BGRA8888, RGB565, RGB565A8 | Exact UI, shadows, translucent animation |
+| `0x07` | BOUNDED | `bounded` | EAF4 | BGRA8888, RGB565 | UI/cartoon animation with bounded channel error |
+| `0x08` | JPEG_DELTA | `jpeg-delta` | EAF | RGB565 | Photos, gradients, opaque animation |
+
+Table IDs are classic EAF block IDs. EAF4 header byte 53 retains its separate IDs 0 (AUTO), 4 (LOSSLESS), 5 (BOUNDED). For the v1.0.0 classic EAF ID correction, see the [encoding guide](docs/ENCODING.md#classic-eaf-compatibility-correction).
 
 The converter pads the right and bottom edges so dimensions are multiples of 4 for LOSSLESS/BOUNDED or 16 for JPEG_DELTA. It does not resize the original image.
 
@@ -212,7 +216,7 @@ Video inputs require FFmpeg. For byte-exact BGRA preservation, use `--no-clean-a
 See [format](docs/FORMAT.md), [naming](docs/NAMING.md) and [testing](docs/TESTING.md).
 
 
-- **Online EAF Converter**: [https://esp32-gif.espressif.com/](https://esp32-gif.espressif.com/) generates legacy `0x00..0x03` EAF files.
+- **Online EAF Converter**: [https://esp32-gif.espressif.com/](https://esp32-gif.espressif.com/) generates classic EAF files. Supported classic block IDs are `0x00..0x08`; availability in the web UI depends on the deployed converter.
 - **Bundled Python CLI (`tools/eaf_cli.py`)**: encodes PNG sequences, folders, GIF, APNG, or MP4 into `EAF4` or `EAF` (`lossless`, `bounded`, `jpeg-delta`), batch-packs 64-byte-aligned partitions, emits C headers, and inspects `.eaf`/`.eaf4` files:
 
 Common conversion and packing commands:

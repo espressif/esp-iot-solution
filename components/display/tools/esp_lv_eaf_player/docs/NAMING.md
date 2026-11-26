@@ -1,18 +1,19 @@
-# EAF 命名规范 — 冻结版 Revision 1
+# EAF 命名规范 — Revision 2
 
-冻结日期：2026-11-11。本规范约束代码、CLI、日志、文档与新生成的测试报告。
-名称规范版本与文件头中的二进制版本独立；本轮不改变任何已有编号、字节序和载荷布局。
-历史实测报告可保留采样时的标签，数字与测量口径不因改名而重写。
+本规范定义文件格式编号及 C、Python、CLI 和日志中的规范名称。
+本修订恢复历史 EAF 的 HEATSHRINK=4、RAW=5，经典 EAF 的新增编码改为 6/7/8。
+EAF4 头 byte 53 保持 0/4/5；它与经典 EAF block codec ID 是独立命名空间。
 
 ## 1. 命名空间
 
 | 层级 | C 类型 | C 符号前缀 | Python 前缀 | 日志字段 |
 | --- | --- | --- | --- | --- |
 | Codec 算法类别 | `esp_eaf_codec_id_t` | `ESP_EAF_CODEC_` | `CODEC_` | `codec` |
+| EAF4 头编码类别 | `eaf4_codec_t` | `EAF4_CODEC_` | `EAF4_CODEC_` | `eaf4_header_codec` |
 | EAF4 帧载荷布局 | `eaf4_frame_mode_t` | `EAF4_FRAME_` | `FRAME_` | `frame_mode` |
 | Bounded 块原语 | `eaf_bounded_block_t` | `BOUNDED_BLOCK_` | `BOUNDED_BLOCK_` | `block_mode` |
 
-三个编号空间独立。经典 EAF block 首字节保存 codec ID；EAF4 索引字节 16
+四个编号空间独立。经典 EAF block 首字节保存 codec ID；EAF4 头字节 53 保存其独立 codec ID；EAF4 索引字节 16
 保存 frame mode；Bounded 解压后的块模式表保存 block opcode。不得仅凭一个
 未标明命名空间的整数选择算法，不接受其他实验仓库编号映射。
 
@@ -34,15 +35,18 @@
 | `0x01` | `ESP_EAF_CODEC_HUFFMAN_RLE` | `HUFFMAN_RLE` | Huffman + RLE | `—` |
 | `0x02` | `ESP_EAF_CODEC_JPEG` | `JPEG` | JPEG | `—` |
 | `0x03` | `ESP_EAF_CODEC_HUFFMAN` | `HUFFMAN` | Huffman | `—` |
-| `0x04` | `ESP_EAF_CODEC_LOSSLESS` | `LOSSLESS` | EAF Lossless | `lossless` |
-| `0x05` | `ESP_EAF_CODEC_BOUNDED` | `BOUNDED` | EAF Bounded | `bounded` |
-| `0x06` | `ESP_EAF_CODEC_JPEG_DELTA` | `JPEG_DELTA` | EAF JPEG Delta | `jpeg-delta` |
+| `0x04` | `ESP_EAF_CODEC_HEATSHRINK` | `HEATSHRINK` | Heatshrink (8/4) | `—` |
+| `0x05` | `ESP_EAF_CODEC_RAW` | `RAW` | Raw uncompressed | `—` |
+| `0x06` | `ESP_EAF_CODEC_LOSSLESS` | `LOSSLESS` | EAF Lossless | `lossless` |
+| `0x07` | `ESP_EAF_CODEC_BOUNDED` | `BOUNDED` | EAF Bounded | `bounded` |
+| `0x08` | `ESP_EAF_CODEC_JPEG_DELTA` | `JPEG_DELTA` | EAF JPEG Delta | `jpeg-delta` |
 
 `HUFFMAN_RLE` 表示先解 Huffman、再解 RLE。RLE/Huffman 不限定为调色板数据；
 帧色深决定解压后数据的解释方式。`JPEG` 不把关键帧角色写进算法名。
 `BOUNDED` 的最大误差由参数控制，默认值 8 不属于模式名称，也不是所有配置的固定阈值。
 
-EAF4 头的 `codec_id` 目前允许 `LOSSLESS`、`BOUNDED` 或 0（AUTO）。
+EAF4 头的 `codec_id` 允许 `EAF4_CODEC_LOSSLESS=4`、`EAF4_CODEC_BOUNDED=5` 或 0（AUTO）。
+它不是 `esp_eaf_codec_id_t`；EAF4 帧子模式 0..11 和载荷均保持不变。
 这里的 AUTO=0 是容器字段的特殊值，不表示该文件使用 RLE。
 
 ## 3. EAF4 Frame Mode
@@ -100,11 +104,4 @@ CLI codec 仅接受 `lossless`、`bounded`、`jpeg-delta`。
 
 经典 EAF Lossless 编码入口使用 RGB565A8。
 
-## 6. 固定规则与验证
-
-- 既有 ID、规范符号和载荷语义不得重新分配；新算法/新布局分配新值。
-- 枚举或函数名称本身不写入文件，源代码改名不需要改变二进制版本。
-- 编码策略/profile、质量参数、硬件后端不是 codec ID 或 frame mode，不混入模式名。
-- C 头文件定义协议值；Python 规范表集中在 `encoder/names.py`，不提供旧符号别名。
-- `tests/test_naming.py` 核对固定值、C/Python/日志名称、CLI 拒绝旧拼写及精确像素格式。
-- `make host-test` 与 `make host-sanitize` 验证重命名后的解码和生命周期行为。
+经典 EAF 的旧编号冲突及资源迁移要求见[编码指南](ENCODING.md#classic-eaf-compatibility-correction)。

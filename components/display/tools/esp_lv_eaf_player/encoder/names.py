@@ -1,20 +1,29 @@
 # SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
 # SPDX-License-Identifier: Apache-2.0
-"""Frozen EAF naming contract, revision 1. Numeric values are wire-format values."""
+"""EAF naming contract, revision 2. Numeric values are wire-format values."""
 
 CODEC_RLE = 0
 CODEC_HUFFMAN_RLE = 1
 CODEC_JPEG = 2
 CODEC_HUFFMAN = 3
-CODEC_LOSSLESS = 4
-CODEC_BOUNDED = 5
-CODEC_JPEG_DELTA = 6
+CODEC_HEATSHRINK = 4
+CODEC_RAW = 5
+CODEC_LOSSLESS = 6
+CODEC_BOUNDED = 7
+CODEC_JPEG_DELTA = 8
+
+# EAF4 header byte 53 has a separate, unchanged wire namespace.
+EAF4_CODEC_AUTO = 0
+EAF4_CODEC_LOSSLESS = 4
+EAF4_CODEC_BOUNDED = 5
 
 CODEC_NAMES = {
     CODEC_RLE: 'RLE',
     CODEC_HUFFMAN_RLE: 'HUFFMAN_RLE',
     CODEC_JPEG: 'JPEG',
     CODEC_HUFFMAN: 'HUFFMAN',
+    CODEC_HEATSHRINK: 'HEATSHRINK',
+    CODEC_RAW: 'RAW',
     CODEC_LOSSLESS: 'LOSSLESS',
     CODEC_BOUNDED: 'BOUNDED',
     CODEC_JPEG_DELTA: 'JPEG_DELTA',

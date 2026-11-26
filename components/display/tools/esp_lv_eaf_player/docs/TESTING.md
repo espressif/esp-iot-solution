@@ -43,35 +43,16 @@ or physical display output. Run core tests on P4/S31 with software JPEG both on
 and off before claiming hardware validation. Use the separate build/sdkconfig
 commands in [the app guide](../test_apps/README.md#hardware-jpeg-on-esp32-p4).
 
-## Recorded device verification
-
-The current device regression used ESP-IDF 5.5.5 on physical ESP32-P4 with PSRAM.
-Core JPEG/JPEG Delta assertions passed with software both enabled and disabled,
-including hardware RGB565 output, hardware RGB888 converted to RGB565, partial
-updates, unchanged pixels, unsupported-width fallback/rejection and concurrent
-open/decode/seek/close. The two-frame EAF4 pixel/dirty-rectangle and seek
-assertions also passed in both configurations.
-
-Physical ESP32-S3 runs of LVGL 8 and LVGL 9 each passed all six current cases,
-including the two-frame fixture, pause/resume, repeat restoration after restart,
-and failed source replacement. Both tracked heap deltas were zero in these runs.
-The simulated flush tests do not establish physical LCD appearance.
-
 ## Complete mode coverage on devices
 
 Use the core application's [all-mode configuration](../test_apps/README.md#continuous-all-mode-conformance)
 to verify all codec IDs and EAF4 frame modes on the device. Its procedural pack
-contains 49 cases with source pixel references, error bounds, interleaved players,
+contains 80 cases with source pixel references, error bounds, interleaved players,
 seeking, cache release and malformed-input rejection. It loops continuously and
 checks heap stability; it does not initialize an LCD.
 
-Physical ESP32-S3 and ESP32-P4 (ESP-IDF 5.5.5), and ESP32-S31 RGB
-(ESP-IDF 6.2-dev), each passed all 49 cases with software JPEG enabled and
-again with it disabled. With software disabled, JPEG cases requiring software
-are checked for rejection; they are not counted as successful JPEG decodes.
-The enabled configurations also completed more than 100 consecutive sweeps
-on each target with unchanged free heap and no panic or comparison failure.
-This covers serial decoding and pixel validation, not LCD rendering.
+With software JPEG disabled, inputs requiring software decoding must be checked
+for rejection; they are not successful JPEG decodes.
 
 The ESP raw-Deflate port allocates its ROM decompressor workspace on the heap.
 The ROM mem-to-mem convenience wrapper uses a large automatic workspace that

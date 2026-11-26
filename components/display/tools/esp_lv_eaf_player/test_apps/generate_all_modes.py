@@ -53,8 +53,14 @@ def huff(data):
     return struct.pack('<H', len(dictionary)) + dictionary + data
 
 
+def heatshrink_literals(data):
+    bits = ''.join(f'1{v:08b}' for v in data)
+    bits += '0' * (-len(bits) % 8)
+    return bytes(int(bits[i:i+8], 2) for i in range(0, len(bits), 8))
+
+
 def compress(mode, raw):
-    return bytes([mode]) + (rle(raw) if mode == 0 else huff(rle(raw)) if mode == 1 else huff(raw))
+    return bytes([mode]) + (rle(raw) if mode == 0 else huff(rle(raw)) if mode == 1 else huff(raw) if mode == 3 else heatshrink_literals(raw) if mode == 4 else raw)
 
 
 def source_frames():
@@ -72,7 +78,7 @@ def generate():
     cases = []
 
     def add(name, blob, refs, layout=0, output=0, error=0, sw_from=NONE,
-            reject_from=NONE, codec=4, frame_mode=NONE, width=16, height=8):
+            reject_from=NONE, codec=6, frame_mode=NONE, width=16, height=8):
         size = width * height * (4, 2, 3)[layout]
         assert refs and all(len(ref) == size for ref in refs), name
         assert len(name.encode()) < 48, name
@@ -84,7 +90,7 @@ def generate():
     for mode in (0, 1, 2, 3, 4, 5, 6, 10, 11):
         blob, info = encode(source, forced_mode=mode, key_interval=3, max_error=8, clean_alpha=False)
         assert info['mode_counts_all'][mode], (mode, info)
-        add(f'EAF4_BGRA_mode{mode}', blob, [f.tobytes() for f in source], error=8 if mode == 6 else 0, frame_mode=mode, codec=5 if mode == 6 else 4)
+        add(f'EAF4_BGRA_mode{mode}', blob, [f.tobytes() for f in source], error=8 if mode == 6 else 0, frame_mode=mode, codec=7 if mode == 6 else 6)
     clean = [f.copy() for f in source]
     for f in clean:
         f[f[..., 3] == 0, :3] = 0
@@ -109,15 +115,15 @@ def generate():
             add(f'EAF4_{"RGB565A8" if alpha else "RGB565"}_mode{mode}', blob, refs, layout=2 if alpha else 1, frame_mode=mode)
     for error in (0, 4, 8):
         blob, _ = encode(source, codec='bounded', max_error=error, clean_alpha=False, key_interval=3)
-        add(f'EAF4_BGRA_bounded{error}', blob, [f.tobytes() for f in source], error=error, codec=5, frame_mode=6)
+        add(f'EAF4_BGRA_bounded{error}', blob, [f.tobytes() for f in source], error=error, codec=7, frame_mode=6)
         blob, info = encode_565(source, codec='bounded', max_error=error, key_interval=3)
         assert info['mode_counts_all'][9]
-        add(f'EAF4_RGB565_bounded{error}', blob, [c.tobytes() for c in colors], layout=1, error=error, codec=5, frame_mode=9)
+        add(f'EAF4_RGB565_bounded{error}', blob, [c.tobytes() for c in colors], layout=1, error=error, codec=7, frame_mode=9)
 
     for depth in (4, 8):
         palette = np.array([[i*7 % 256, i*13 % 256, i*23 % 256, i*17 % 256] for i in range(1 << depth)], dtype=np.uint8)
         indices = [(np.arange(16*7) + i).reshape(7, 16) % (1 << depth) for i in (0, 1)]
-        for mode in (0, 1, 3):
+        for mode in (0, 1, 3, 4, 5):
             frames = []
             for idx in indices:
                 blocks = []
@@ -131,13 +137,77 @@ def generate():
             add(f'EAF_palette{depth}_codec{mode}_565A8', blob, refs, layout=2, codec=mode, height=7)
             if depth == 8:
                 add(f'EAF_palette8_codec{mode}_BGRA', blob, [f.tobytes() for f in rgba], output=2, codec=mode, height=7)
-    for mode in (0, 1, 3):
+    for mode in (0, 1, 3, 4, 5):
         rgb = [np.full((8, 16, 4), (20+i*30, 40, 80, 255), np.uint8) for i in (0, 1)]
         blobs = [classic_frame([compress(mode, f[:4, :, :3].tobytes()), compress(mode, f[4:, :, :3].tobytes())]) for f in rgb]
         for output in (0, 2):
             add(f'EAF_BGR24_codec{mode}_{output}', classic_file(blobs), [to565(f).tobytes() if output == 0 else f.tobytes() for f in rgb], layout=1 if output == 0 else 0, output=output, codec=mode)
         if mode == 0:
             add('AAF_BGR24_RLE', classic_file(blobs, b'AAF'), [to565(f).tobytes() for f in rgb], layout=1, codec=mode)
+
+    # Exercise Heatshrink matches on devices, beyond literal-only streams.
+    palette = np.array([[i, i, i, 255] for i in range(256)], np.uint8)
+    vectors = [
+        ('overlap', '101000001' + '0000000001111', b'A' * 17),
+        ('initial_zero', '0000000001111', bytes(16)),
+        ('distance256', ''.join(f'1{i:08b}' for i in range(256)) + '0111111110010', bytes(range(256)) + bytes(range(3))),
+    ]
+    for name, bits, raw in vectors:
+        bits += '0' * (-len(bits) % 8)
+        packed = bytes(int(bits[i:i+8], 2) for i in range(0, len(bits), 8))
+        blob = classic_file([classic_frame([b'\x04'+packed], 8, palette.tobytes(),
+                                         width=len(raw), height=1, block_height=1)] * 2)
+        rgba = palette[np.frombuffer(raw, np.uint8)]
+        for output in (0, 2):
+            ref = to565(rgba).tobytes() if output == 0 else rgba.tobytes()
+            add(f'Heatshrink_{name}_{output}', blob, [ref] * 2,
+                layout=1 if output == 0 else 0, output=output, codec=4, width=len(raw), height=1)
+
+    # Odd pixel counts and odd final strips exercise the spare low nibble.
+    for depth in (4, 8):
+        pal = np.array([[i*7 % 256, i*13 % 256, i*23 % 256, 1+i*17 % 255]
+                        for i in range(1 << depth)], np.uint8)
+        idx = (np.arange(15) % (1 << depth)).astype(np.uint8).reshape(5, 3)
+        rgba = pal[idx]
+        for codec in (4, 5):
+            blocks = []
+            for stripe in (idx[:3].ravel(), idx[3:].ravel()):
+                if depth == 8:
+                    raw = stripe.tobytes()
+                else:
+                    padded = np.pad(stripe, (0, len(stripe) % 2))
+                    raw = bytes((int(padded[i]) << 4) | int(padded[i+1]) for i in range(0, len(padded), 2))
+                blocks.append(compress(codec, raw))
+            blob = classic_file([classic_frame(blocks, depth, pal.tobytes(), width=3, height=5, block_height=3)] * 2, b'AAF')
+            add(f'AAF_odd_depth{depth}_codec{codec}', blob,
+                [to565(rgba).tobytes()+rgba[..., 3].tobytes()] * 2,
+                layout=2, codec=codec, width=3, height=5)
+            if depth == 8:
+                add(f'AAF_odd_depth8_codec{codec}_BGRA', blob, [rgba.tobytes()] * 2,
+                    output=2, codec=codec, width=3, height=5)
+
+    # Mix old codecs within one image and preserve an unchanged tail stripe.
+    rgb = [np.full((5, 3, 4), (20+i*30, 40, 80, 255), np.uint8) for i in (0, 1)]
+    mixed = classic_file([
+        classic_frame([compress(4, rgb[0][:3, :, :3].tobytes()), compress(5, rgb[0][3:, :, :3].tobytes())], width=3, height=5, block_height=3),
+        classic_frame([compress(5, rgb[1][:3, :, :3].tobytes()), b''], width=3, height=5, block_height=3),
+    ])
+    rgb[1][3:] = rgb[0][3:]
+    for output in (0, 2):
+        add(f'EAF_mixed_RAW_Heatshrink_{output}', mixed,
+            [to565(f).tobytes() if output == 0 else f.tobytes() for f in rgb],
+            layout=1 if output == 0 else 0, output=output, codec=5, width=3, height=5)
+
+    for name, codec, data in [
+        ('raw_short', 5, bytes(2)), ('raw_long', 5, bytes(4)),
+        ('heat_empty', 4, b''), ('heat_truncated', 4, b'\x80'),
+        ('heat_overflow', 4, b'\0\x78'), ('heat_trailing', 4, b'\0\x10\0'),
+        ('heat_padding', 4, b'\0\x11'),
+    ]:
+        blob = classic_file([classic_frame([bytes([codec])+data], width=1, height=1, block_height=1)])
+        add('reject_'+name, blob, [bytes(2)], layout=1, reject_from=0,
+            codec=codec, width=1, height=1)
+
     blob = encode_scene(colors, alphas, 4, Deflater(True, 1))
     add('EAF_RGB565A8_lossless', blob, [c.tobytes()+a.tobytes() for c, a in zip(colors, alphas)], layout=2)
     with tempfile.TemporaryDirectory() as temp:
@@ -147,7 +217,7 @@ def generate():
         for error in (4, 8):
             path = Path(temp)/'bounded.eaf'
             convert_to_eaf(paths, str(path), mode='bounded', max_error=error, keyframe_interval=3)
-            add(f'EAF_RGB565_bounded{error}', path.read_bytes(), [c.tobytes() for c in colors], layout=1, error=error, codec=5)
+            add(f'EAF_RGB565_bounded{error}', path.read_bytes(), [c.tobytes() for c in colors], layout=1, error=error, codec=7)
 
     def jpeg(w, color, subsampling):
         buf = io.BytesIO();Image.new('RGB', (w, 16), color).save(buf, format='JPEG', quality=90, subsampling=subsampling)
@@ -171,8 +241,8 @@ def generate():
         first = np.frombuffer(jpeg_ref(base), '<u2').reshape(16, 32)
         second = first.copy();second[:, :16] = decoded_atlas[:, :16];second[:8, 16:24] = decoded_atlas[:8, :8]
         frame0 = classic_frame([b'\x02'+base], width=32, height=16, block_height=16)
-        frame1 = classic_frame([b'\x06\x03\x1f'+scan], width=32, height=16, block_height=16)
-        add(f'EAF_JPEG_DELTA_sub{subsampling}', classic_file([frame0, frame1, frame1]), [first.tobytes(), second.tobytes(), second.tobytes()], layout=1, error=16, codec=6, width=32, height=16, sw_from=1 if subsampling == 0 else NONE)
+        frame1 = classic_frame([b'\x08\x03\x1f'+scan], width=32, height=16, block_height=16)
+        add(f'EAF_JPEG_DELTA_sub{subsampling}', classic_file([frame0, frame1, frame1]), [first.tobytes(), second.tobytes(), second.tobytes()], layout=1, error=16, codec=8, width=32, height=16, sw_from=1 if subsampling == 0 else NONE)
     # General malformed codec and CRC checks, with no reserved aliases.
     blob = classic_file([classic_frame([b'\xff'+bytes(8)]*2)])
     add('reject_unknown_codec', blob, [bytes(16*8*2)], layout=1, reject_from=0, codec=255)
@@ -182,7 +252,7 @@ def generate():
     broken = bytearray(valid);offset = struct.unpack_from('<I', valid, 64+24)[0];broken[offset] ^= 1
     add('reject_EAF4_payload_crc', bytes(broken), [f.tobytes() for f in source], reject_from=1)
     assert set(range(12)) <= {c['mode'] for c in cases}
-    assert set(range(7)) <= {c['codec'] for c in cases}
+    assert set(range(9)) <= {c['codec'] for c in cases}
     return cases
 
 
@@ -200,7 +270,7 @@ def main():
         RECORD.pack_into(out, 16+i*RECORD.size, c['name'].encode(), blob_offset, len(c['blob']), ref_offset,
                          len(c['refs'][0]), len(c['refs']), c['width'], c['height'], c['layout'], c['output'],
                          c['error'], c['sw_from'], c['reject_from'], c['codec'], c['mode'], 0)
-    struct.pack_into('<4sIII', out, 0, b'ETST', 1, len(cases), len(out))
+    struct.pack_into('<4sIII', out, 0, b'TEST', 1, len(cases), len(out))
     args.output.parent.mkdir(parents=True, exist_ok=True);args.output.write_bytes(out)
     report = [{k: v for k, v in c.items() if k not in ('blob', 'refs')} | {'frames':len(c['refs'])} for c in cases]
     args.output.with_suffix('.json').write_text(json.dumps(report, indent=2)+'\n')

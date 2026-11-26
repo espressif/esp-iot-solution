@@ -244,12 +244,12 @@ static int open_source(const char *path, const void *memory, size_t memory_size,
                 pixfmt != EAF4_PIXFMT_BGRA8888) {
             goto bad;
         }
-        if (top_codec != 0 && top_codec != ESP_EAF_CODEC_LOSSLESS && top_codec != ESP_EAF_CODEC_BOUNDED) {
+        if (top_codec != 0 && top_codec != EAF4_CODEC_LOSSLESS && top_codec != EAF4_CODEC_BOUNDED) {
             goto bad;
         }
         bool bounded = mode == EAF4_FRAME_TILE_BOUNDED_BGRA8888 || mode == EAF4_FRAME_TILE_BOUNDED_RGB565;
-        if ((top_codec == ESP_EAF_CODEC_LOSSLESS && bounded) ||
-                (top_codec == ESP_EAF_CODEC_BOUNDED && !bounded && mode != EAF4_FRAME_FULL)) {
+        if ((top_codec == EAF4_CODEC_LOSSLESS && bounded) ||
+                (top_codec == EAF4_CODEC_BOUNDED && !bounded && mode != EAF4_FRAME_FULL)) {
             goto bad;
         }
         if ((mode == EAF4_FRAME_TILE_XOR_PLANAR_BGRA8888 || mode == EAF4_FRAME_TILE_XOR_PACKED_BGRA8888 ||

@@ -103,7 +103,7 @@ def write_jpeg(path: Path, unaligned: bool = False, direct: bool = False) -> Non
             pos += 2 + int.from_bytes(green[pos + 2:pos + 4], 'big')
         scan = green[pos + 2 + int.from_bytes(green[pos + 2:pos + 4], 'big'):-2]
         # First 16x16 tile and top-left quadrant of the second tile change.
-        frames = [image(b'\x02' + red, 32), image(b'\x06\x03\x1f' + scan, 32)]
+        frames = [image(b'\x02' + red, 32), image(b'\x08\x03\x1f' + scan, 32)]
     offset = 0
     table = bytearray()
     for f in frames:

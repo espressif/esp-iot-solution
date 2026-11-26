@@ -56,12 +56,19 @@ typedef enum {
 
 const char *eaf4_frame_mode_name(eaf4_frame_mode_t frame_mode);
 
+/* Header byte 53 is independent of classic EAF block codec IDs. */
+typedef enum {
+    EAF4_CODEC_AUTO = 0,
+    EAF4_CODEC_LOSSLESS = 4,
+    EAF4_CODEC_BOUNDED = 5,
+} eaf4_codec_t;
+
 typedef struct eaf4 eaf4_t;
 typedef struct {
     uint16_t width, height;
     uint32_t frames, period_ms, frame_bytes;
     uint8_t pixel_format; /*!< eaf4_pixfmt_t (0=BGRA8888, 1=RGB565, 2=RGB565A8) */
-    uint8_t codec_id;     /*!< Top-level codec ID (0x04..0x05, or 0 for v1 default) */
+    uint8_t codec_id;     /*!< eaf4_codec_t; not esp_eaf_codec_id_t */
     bool has_alpha;       /*!< True for BGRA8888 and RGB565A8 */
 } eaf4_info_t;
 typedef struct {

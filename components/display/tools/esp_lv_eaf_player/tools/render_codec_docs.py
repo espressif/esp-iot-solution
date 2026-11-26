@@ -25,6 +25,9 @@ def validate(metadata):
     for c in metadata['codecs']:
         name = 'CODEC_' + c['name'].upper().replace('-', '_')
         assert c['id'] == values[name], name
+    for c in metadata['codecs']:
+        if 'eaf4_header_codec_id' in c:
+            assert c['eaf4_header_codec_id'] == values['EAF4_CODEC_' + c['name'].upper()]
     for c in metadata['compatibility_codecs']:
         assert c['id'] == values['CODEC_' + c['name']], c['name']
     assert sorted(c['id'] for c in metadata['compatibility_codecs'] + metadata['codecs']) == list(range(len(metadata['compatibility_codecs']) + len(metadata['codecs'])))
@@ -43,6 +46,7 @@ def detailed_section(data, bench, language):
         formats = ', '.join(fmt.upper() for fmt in c['formats'])
         lines.append(f"| `0x{c['id']:02x}` | {name} | {cli} | {c['container']} | {formats} | {c['use_case'][language]} |")
     lines += ['',
+              '表中 ID 为经典 EAF block 编号。EAF4 头 byte 53 使用独立编号 0（AUTO）、4（LOSSLESS）、5（BOUNDED），保持既有文件兼容；v1.0.0 经典 EAF 的编号修正见[编码指南](docs/ENCODING.md#classic-eaf-compatibility-correction)。' if zh else 'Table IDs are classic EAF block IDs. EAF4 header byte 53 retains its separate IDs 0 (AUTO), 4 (LOSSLESS), 5 (BOUNDED). For the v1.0.0 classic EAF ID correction, see the [encoding guide](docs/ENCODING.md#classic-eaf-compatibility-correction).', '',
               '转换工具会在图片右侧和底部补像素，使 LOSSLESS／BOUNDED 的宽高为 4 的倍数，JPEG_DELTA 为 16 的倍数；不会缩放原图。' if zh else 'The converter pads the right and bottom edges so dimensions are multiples of 4 for LOSSLESS/BOUNDED or 16 for JPEG_DELTA. It does not resize the original image.', '',
               '支持 PNG 序列目录、GIF、APNG、动画 WebP 和视频输入；完整参数与输入要求见[编码指南](docs/ENCODING.md)。' if zh else 'Inputs include PNG sequence directories, GIF, APNG, animated WebP and video. See the [encoding guide](docs/ENCODING.md) for options and input requirements.', '',
               'RGB565 的“无损”以量化后的 16-bit 像素为准；RGB565A8 额外精确保留 A8。`jpeg-delta` 不保存 Alpha。BOUNDED 的 BGRA8888 对包括 A8 在内的通道施加误差上限，不保证 Alpha 逐字节无损。' if zh else 'RGB565 losslessness is relative to quantized 16-bit pixels; RGB565A8 also preserves A8 exactly. JPEG Delta does not preserve alpha. BOUNDED BGRA8888 bounds channel error including A8; alpha is not guaranteed bit-exact.', '',

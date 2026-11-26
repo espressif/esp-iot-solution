@@ -73,6 +73,14 @@ static const eaf_codec_ops_t s_codecs[] = {
         eaf_huffman_block_decode, 0, NULL, NULL
     },
     {
+        ESP_EAF_CONTAINER_EAF, ESP_EAF_CODEC_HEATSHRINK, "HEATSHRINK",
+        eaf_heatshrink_block_decode, 0, NULL, NULL
+    },
+    {
+        ESP_EAF_CONTAINER_EAF, ESP_EAF_CODEC_RAW, "RAW",
+        eaf_raw_block_decode, 0, NULL, NULL
+    },
+    {
         ESP_EAF_CONTAINER_EAF, ESP_EAF_CODEC_LOSSLESS, "LOSSLESS",
         eaf_lossless_decode, sizeof(eaf_lossless_state_t), NULL, eaf_lossless_destroy
     },
