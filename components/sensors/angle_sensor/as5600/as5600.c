@@ -127,44 +127,56 @@ static esp_err_t s_as5600_read_angle_regs(as5600_handle_t sensor, uint8_t reg_h,
     return ESP_OK;
 }
 
-static esp_err_t s_as5600_get_angle_raw_no_offset(as5600_handle_t sensor, uint16_t *raw_angle)
+esp_err_t as5600_get_angle_counts(as5600_handle_t sensor, as5600_angle_source_t source, uint16_t *counts)
 {
-    return s_as5600_read_angle_regs(sensor, AS5600_REG_RAW_ANGLE_H, raw_angle);
-}
-
-esp_err_t as5600_get_angle_raw(as5600_handle_t sensor, uint16_t *raw_angle)
-{
-    if (sensor == NULL || raw_angle == NULL) {
+    if (sensor == NULL || counts == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    return s_as5600_read_angle_regs(sensor, AS5600_REG_ANGLE_H, raw_angle);
-}
 
-esp_err_t as5600_get_angle_degrees(as5600_handle_t sensor, float *degrees)
-{
-    if (sensor == NULL || degrees == NULL) {
+    uint8_t reg_h;
+    switch (source) {
+    case AS5600_ANGLE_SOURCE_RAW:
+        reg_h = AS5600_REG_RAW_ANGLE_H;
+        break;
+    case AS5600_ANGLE_SOURCE_PROCESSED:
+        reg_h = AS5600_REG_ANGLE_H;
+        break;
+    default:
         return ESP_ERR_INVALID_ARG;
     }
-    uint16_t raw;
-    esp_err_t ret = s_as5600_read_angle_regs(sensor, AS5600_REG_ANGLE_H, &raw);
+
+    return s_as5600_read_angle_regs(sensor, reg_h, counts);
+}
+
+esp_err_t as5600_get_angle_degrees(as5600_handle_t sensor, as5600_angle_source_t source, float *degrees)
+{
+    if (degrees == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint16_t counts;
+    esp_err_t ret = as5600_get_angle_counts(sensor, source, &counts);
     if (ret != ESP_OK) {
         return ret;
     }
-    *degrees = (float) raw * AS5600_DEGREES_PER_LSB;
+
+    *degrees = (float) counts * AS5600_DEGREES_PER_LSB;
     return ESP_OK;
 }
 
-esp_err_t as5600_get_angle_radians(as5600_handle_t sensor, float *radians)
+esp_err_t as5600_get_angle_radians(as5600_handle_t sensor, as5600_angle_source_t source, float *radians)
 {
-    if (sensor == NULL || radians == NULL) {
+    if (radians == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    uint16_t raw;
-    esp_err_t ret = s_as5600_read_angle_regs(sensor, AS5600_REG_ANGLE_H, &raw);
+
+    uint16_t counts;
+    esp_err_t ret = as5600_get_angle_counts(sensor, source, &counts);
     if (ret != ESP_OK) {
         return ret;
     }
-    *radians = (float) raw * AS5600_RADIANS_PER_LSB;
+
+    *radians = (float) counts * AS5600_RADIANS_PER_LSB;
     return ESP_OK;
 }
 
@@ -253,10 +265,10 @@ esp_err_t as5600_set_zero_position(as5600_handle_t sensor)
     if (sensor == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    uint16_t raw;
-    esp_err_t ret = s_as5600_get_angle_raw_no_offset(sensor, &raw);
+    uint16_t counts;
+    esp_err_t ret = as5600_get_angle_counts(sensor, AS5600_ANGLE_SOURCE_RAW, &counts);
     if (ret != ESP_OK) {
         return ret;
     }
-    return s_as5600_write_zpos_registers(sensor, raw);
+    return s_as5600_write_zpos_registers(sensor, counts);
 }

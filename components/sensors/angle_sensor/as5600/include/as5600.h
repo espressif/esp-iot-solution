@@ -34,6 +34,26 @@ typedef enum {
     AS5600_MAGNET_NOT_DETECTED = 3, /**< Magnet not detected */
 } as5600_magnet_status_t;
 
+/**
+ * @brief AS5600 angle data source
+ *
+ * Both sources include the on-chip digital filtering configured by CONF.SF and CONF.FTH.
+ */
+typedef enum {
+    /**
+     * RAW ANGLE register, before ZPOS subtraction, angular range scaling,
+     * and ANGLE output hysteresis.
+     */
+    AS5600_ANGLE_SOURCE_RAW = 0,
+
+    /**
+     * ANGLE register, after ZPOS subtraction and angular range scaling.
+     * It includes configurable output hysteresis from CONF.HYST and the
+     * fixed 10-LSB hysteresis at the full-range wrap boundary.
+     */
+    AS5600_ANGLE_SOURCE_PROCESSED,
+} as5600_angle_source_t;
+
 /** CONF[1:0] PM – Power Mode */
 typedef enum {
     AS5600_POWER_MODE_NOM  = 0, /**< Normal mode */
@@ -124,35 +144,36 @@ esp_err_t as5600_new_sensor(i2c_master_bus_handle_t bus, const as5600_i2c_config
 esp_err_t as5600_del_sensor(as5600_handle_t sensor);
 
 /**
- * @brief Get angle as a 12-bit raw value (0 - 4095, offset by zero position)
+ * @brief Get the selected angle source as a 12-bit count (0 - 4095)
  *
- * Reads the ANGLE register (0x0E/0x0F), which is the filtered angle after
- * on-chip ZPOS subtraction. Equivalent to @ref as5600_get_angle_degrees but
- * returns the unscaled 12-bit integer instead of degrees.
+ * Reads RAW ANGLE or hardware-processed ANGLE according to @p source.
  *
  * @param sensor Sensor handle
- * @param raw_angle Output: raw register value (0-4095)
+ * @param source Angle data source
+ * @param counts Output: angle in counts (0-4095)
  * @return esp_err_t ESP_OK on success
  */
-esp_err_t as5600_get_angle_raw(as5600_handle_t sensor, uint16_t *raw_angle);
+esp_err_t as5600_get_angle_counts(as5600_handle_t sensor, as5600_angle_source_t source, uint16_t *counts);
 
 /**
- * @brief Get angle in degrees (0.0 - 360.0, offset by zero position)
+ * @brief Get the selected angle source in degrees (0.0 - 360.0)
  *
  * @param sensor Sensor handle
+ * @param source Angle data source
  * @param degrees Output: angle in degrees
  * @return esp_err_t ESP_OK on success
  */
-esp_err_t as5600_get_angle_degrees(as5600_handle_t sensor, float *degrees);
+esp_err_t as5600_get_angle_degrees(as5600_handle_t sensor, as5600_angle_source_t source, float *degrees);
 
 /**
- * @brief Get angle in radians (0.0 - 2π, offset by zero position)
+ * @brief Get the selected angle source in radians (0.0 - 2π)
  *
  * @param sensor Sensor handle
+ * @param source Angle data source
  * @param radians Output: angle in radians
  * @return esp_err_t ESP_OK on success
  */
-esp_err_t as5600_get_angle_radians(as5600_handle_t sensor, float *radians);
+esp_err_t as5600_get_angle_radians(as5600_handle_t sensor, as5600_angle_source_t source, float *radians);
 
 /**
  * @brief Get magnet status (detection / too weak / too strong)
