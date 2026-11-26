@@ -8,7 +8,8 @@ The AS5600 is a 12-bit magnetic angle sensor from ams OSRAM. It outputs a 0-360 
 
 - 12-bit angle resolution
 - I2C interface, default 7-bit address `0x36`
-- Raw angle, degree, and radian output helpers
+- Selectable angle source: RAW ANGLE or hardware-processed ANGLE
+- Count, degree, and radian output helpers for both angle sources
 - Magnet presence and strength status detection
 
 ## Add component to your project
@@ -48,12 +49,16 @@ as5600_i2c_config_t as5600_config = {
 };
 ESP_ERROR_CHECK(as5600_new_sensor(bus_handle, &as5600_config, &as5600));
 
-uint16_t raw_angle = 0;
-float degrees = 0.0f;
+uint16_t counts_raw = 0;
+uint16_t counts_proc = 0;
+float degrees_proc = 0.0f;
+float radians_proc = 0.0f;
 as5600_magnet_status_t status;
 
-ESP_ERROR_CHECK(as5600_get_angle_raw(as5600, &raw_angle));
-ESP_ERROR_CHECK(as5600_get_angle_degrees(as5600, &degrees));
+ESP_ERROR_CHECK(as5600_get_angle_counts(as5600, AS5600_ANGLE_SOURCE_RAW, &counts_raw));
+ESP_ERROR_CHECK(as5600_get_angle_counts(as5600, AS5600_ANGLE_SOURCE_PROCESSED, &counts_proc));
+ESP_ERROR_CHECK(as5600_get_angle_degrees(as5600, AS5600_ANGLE_SOURCE_PROCESSED, &degrees_proc));
+ESP_ERROR_CHECK(as5600_get_angle_radians(as5600, AS5600_ANGLE_SOURCE_PROCESSED, &radians_proc));
 ESP_ERROR_CHECK(as5600_get_magnet_status(as5600, &status));
 
 ESP_ERROR_CHECK(as5600_del_sensor(as5600));
@@ -66,9 +71,9 @@ ESP_ERROR_CHECK(i2c_del_master_bus(bus_handle));
 |----------|-------------|
 | `as5600_new_sensor()` | Create a sensor handle on an I2C bus from device configuration |
 | `as5600_del_sensor()` | Delete the sensor handle and release the I2C device |
-| `as5600_get_angle_raw()` | Read the raw 12-bit angle value |
-| `as5600_get_angle_degrees()` | Read the angle in degrees |
-| `as5600_get_angle_radians()` | Read the angle in radians |
+| `as5600_get_angle_counts()` | Read the selected angle source in 12-bit counts |
+| `as5600_get_angle_degrees()` | Read the selected angle source in degrees |
+| `as5600_get_angle_radians()` | Read the selected angle source in radians |
 | `as5600_get_magnet_status()` | Read the magnet status |
 
 In `as5600_i2c_config_t`, both `scl_speed_hz` and `timeout_ms` are configurable. Setting either field to `0` uses the default value.
