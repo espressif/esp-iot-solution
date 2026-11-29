@@ -1,0 +1,17 @@
+Command: cmake -G Ninja -DPYTHON_DEPS_CHECKED=1 -DPYTHON=/opt/esp/python_env/idf5.5_py3.12_env/bin/python -DESP_PLATFORM=1 -DCCACHE_ENABLE=1 /repo/examples/usb/device/usb_uac
+CMake Warning at /opt/esp/idf/tools/cmake/build.cmake:629 (message):
+Call Stack (most recent call first):
+  /opt/esp/idf/tools/cmake/project.cmake:752 (idf_build_process)
+  CMakeLists.txt:25 (project)
+
+
+CMake Warning at /opt/esp/idf/tools/cmake/project.cmake:765 (message):
+  Missing kconfig option.  Re-run the build process...
+Call Stack (most recent call first):
+  CMakeLists.txt:25 (project)
+
+
+fatal: detected dubious ownership in repository at '/opt/esp/idf/components/openthread/openthread'
+To add an exception for this directory, call:
+
+	git config --global --add safe.directory /opt/esp/idf/components/openthread/openthread

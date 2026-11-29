@@ -1,0 +1,121 @@
+Command: cmake -G Ninja -DPYTHON_DEPS_CHECKED=1 -DPYTHON=/opt/esp/python_env/idf5.5_py3.12_env/bin/python -DESP_PLATFORM=1 -DCCACHE_ENABLE=1 /repo/examples/usb/device/usb_uac
+-- Found Git: /usr/bin/git (found version "2.43.0")
+-- Minimal build - OFF
+-- ccache will be used for faster recompilation
+-- The C compiler identification is GNU 14.2.0
+-- The CXX compiler identification is GNU 14.2.0
+-- The ASM compiler identification is GNU
+-- Found assembler: /opt/esp/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /opt/esp/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /opt/esp/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/bin/xtensa-esp32s3-elf-g++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Building ESP-IDF components for target esp32s3
+NOTICE: Using component placed at /repo/components/usb/usb_device_uac for dependency "usb_device_uac", specified in /repo/examples/usb/device/usb_uac/main/idf_component.yml
+NOTICE: Updating lock file at /repo/examples/usb/device/usb_uac/dependencies.lock
+NOTICE: Processing 8 dependencies:
+NOTICE: [1/8] espressif/cmake_utilities (1.4.1)
+NOTICE: [2/8] espressif/esp_board_manager (0.7.6)
+NOTICE: [3/8] espressif/esp_boards (0.7.3)
+NOTICE: [4/8] espressif/esp_io_expander (1.2.1)
+NOTICE: [5/8] espressif/esp_io_expander_tca95xx_16bit (2.0.2)
+NOTICE: [6/8] espressif/tinyusb (0.19.0~3)
+NOTICE: [7/8] usb_device_uac (1.3.2) (/repo/components/usb/usb_device_uac)
+NOTICE: [8/8] idf (5.5.4)
+-- Selected Board: waveshare_esp32_s3_audio
+-- Board Path: /repo/examples/usb/device/usb_uac/boards/waveshare_esp32_s3_audio
+-- ESP-TEE is currently supported only on the esp32c6;esp32h2;esp32c5 SoCs
+-- Project sdkconfig file /repo/examples/usb/device/usb_uac/sdkconfig
+Loading defaults file /repo/examples/usb/device/usb_uac/sdkconfig.defaults...
+Loading defaults file /repo/examples/usb/device/usb_uac/components/gen_bmgr_codes/board_manager.defaults...
+warning: unknown kconfig symbol 'CODEC_ES8311_SUPPORT' assigned to 'y' in /repo/examples/usb/device/usb_uac/components/gen_bmgr_codes/board_manager.defaults
+warning: unknown kconfig symbol 'CODEC_ES7210_SUPPORT' assigned to 'y' in /repo/examples/usb/device/usb_uac/components/gen_bmgr_codes/board_manager.defaults
+NOTICE: Skipping optional dependency: espressif/button
+NOTICE: Optional dependency "espressif/esp_codec_dev" of "espressif/esp_board_manager (0.7.6)" is not present in the lock file, solving dependencies.
+NOTICE: Using component placed at /repo/components/usb/usb_device_uac for dependency "usb_device_uac", specified in /repo/examples/usb/device/usb_uac/main/idf_component.yml
+NOTICE: Skipping optional dependency: espressif/esp_lcd_panel_io_additions
+NOTICE: Skipping optional dependency: espressif/esp_lcd_touch
+NOTICE: Skipping optional dependency: espressif/esp_video
+NOTICE: Skipping optional dependency: espressif/knob
+NOTICE: Skipping optional dependency: espressif/led_strip
+NOTICE: Skipping optional dependency: joltwallet/littlefs
+.NOTICE: Skipping optional dependency: espressif/usb
+.................NOTICE: Updating lock file at /repo/examples/usb/device/usb_uac/dependencies.lock
+NOTICE: Processing 10 dependencies:
+NOTICE: [1/10] espressif/cmake_utilities (0.5.3)
+NOTICE: [2/10] espressif/esp_board_manager (0.7.6)
+NOTICE: [3/10] espressif/esp_boards (0.7.3)
+NOTICE: [4/10] espressif/esp_codec_dev (2.0.0-beta5)
+NOTICE: [5/10] espressif/esp_io_expander (1.2.1)
+NOTICE: [6/10] espressif/esp_io_expander_tca95xx_16bit (2.0.2)
+NOTICE: [7/10] espressif/tinyusb (0.19.0~3)
+NOTICE: [8/10] espressif/usb_host_uac (1.5.0)
+NOTICE: [9/10] usb_device_uac (1.3.2) (/repo/components/usb/usb_device_uac)
+NOTICE: [10/10] idf (5.5.4)
+-- Selected Board: waveshare_esp32_s3_audio
+-- Board Path: /repo/examples/usb/device/usb_uac/boards/waveshare_esp32_s3_audio
+-- ESP-TEE is currently supported only on the esp32c6;esp32h2;esp32c5 SoCs
+NOTICE: Skipping optional dependency: espressif/button
+NOTICE: Skipping optional dependency: espressif/esp_lcd_panel_io_additions
+NOTICE: Skipping optional dependency: espressif/esp_lcd_touch
+NOTICE: Skipping optional dependency: espressif/esp_video
+NOTICE: Skipping optional dependency: espressif/knob
+NOTICE: Skipping optional dependency: espressif/led_strip
+NOTICE: Skipping optional dependency: joltwallet/littlefs
+NOTICE: Skipping optional dependency: espressif/usb
+-- Project sdkconfig file /repo/examples/usb/device/usb_uac/sdkconfig
+Loading defaults file /repo/examples/usb/device/usb_uac/sdkconfig.defaults...
+Loading defaults file /repo/examples/usb/device/usb_uac/components/gen_bmgr_codes/board_manager.defaults...
+-- Compiler supported targets: xtensa-esp-elf
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Found Python3: /opt/esp/python_env/idf5.5_py3.12_env/bin/python (found version "3.12.3") found components: Interpreter
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Performing Test C_COMPILER_SUPPORTS_WFORMAT_SIGNEDNESS
+-- Performing Test C_COMPILER_SUPPORTS_WFORMAT_SIGNEDNESS - Success
+-- USING O3
+-- App "usb_uac" version: 4a569c9-dirty
+-- Adding linker script /repo/examples/usb/device/usb_uac/build-waveshare/esp-idf/esp_system/ld/memory.ld
+-- Adding linker script /repo/examples/usb/device/usb_uac/build-waveshare/esp-idf/esp_system/ld/sections.ld.in
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.api.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.bt_funcs.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.libgcc.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.wdt.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.version.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.ble_master.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.ble_50.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.ble_smp.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.ble_dtm.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.ble_test.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.ble_scan.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.libc.ld
+-- Adding linker script /opt/esp/idf/components/esp_rom/esp32s3/ld/esp32s3.rom.newlib.ld
+-- Adding linker script /opt/esp/idf/components/soc/esp32s3/ld/esp32s3.peripherals.ld
+-- USB_HOST_UAC: 1.5.0
+-- I2C_SUPPORT
+-- I2S_SUPPORT
+-- USB_DEVICE_UAC: 1.3.2
+-- Selected Board: waveshare_esp32_s3_audio
+-- Board Path: /repo/examples/usb/device/usb_uac/boards/waveshare_esp32_s3_audio
+-- Component idf::espressif__esp_board_manager will be linked with -Wl,--whole-archive
+-- Component idf::gen_bmgr_codes will be linked with -Wl,--whole-archive
+-- Components: app_trace app_update bootloader bootloader_support bt cmock console cxx driver efuse esp-tls esp_adc esp_app_format esp_bootloader_format esp_coex esp_common esp_driver_ana_cmpr esp_driver_bitscrambler esp_driver_cam esp_driver_dac esp_driver_gpio esp_driver_gptimer esp_driver_i2c esp_driver_i2s esp_driver_isp esp_driver_jpeg esp_driver_ledc esp_driver_mcpwm esp_driver_parlio esp_driver_pcnt esp_driver_ppa esp_driver_rmt esp_driver_sdio esp_driver_sdm esp_driver_sdmmc esp_driver_sdspi esp_driver_spi esp_driver_touch_sens esp_driver_tsens esp_driver_twai esp_driver_uart esp_driver_usb_serial_jtag esp_eth esp_event esp_gdbstub esp_hal_ieee802154 esp_hid esp_http_client esp_http_server esp_https_ota esp_https_server esp_hw_support esp_lcd esp_local_ctrl esp_mm esp_netif esp_netif_stack esp_partition esp_phy esp_pm esp_psram esp_ringbuf esp_rom esp_security esp_system esp_timer esp_vfs_console esp_wifi espcoredump espressif__cmake_utilities espressif__esp_board_manager espressif__esp_boards espressif__esp_codec_dev espressif__esp_io_expander espressif__esp_io_expander_tca95xx_16bit espressif__tinyusb espressif__usb_host_uac esptool_py fatfs freertos gen_bmgr_codes hal heap http_parser idf_test ieee802154 json log lwip main mbedtls mqtt newlib nvs_flash nvs_sec_provider openthread partition_table perfmon protobuf-c protocomm pthread rt sdmmc soc spi_flash spiffs tcp_transport touch_element ulp unity usb usb_device_uac vfs wear_levelling wifi_provisioning wpa_supplicant xtensa
+-- Component paths: /opt/esp/idf/components/app_trace /opt/esp/idf/components/app_update /opt/esp/idf/components/bootloader /opt/esp/idf/components/bootloader_support /opt/esp/idf/components/bt /opt/esp/idf/components/cmock /opt/esp/idf/components/console /opt/esp/idf/components/cxx /opt/esp/idf/components/driver /opt/esp/idf/components/efuse /opt/esp/idf/components/esp-tls /opt/esp/idf/components/esp_adc /opt/esp/idf/components/esp_app_format /opt/esp/idf/components/esp_bootloader_format /opt/esp/idf/components/esp_coex /opt/esp/idf/components/esp_common /opt/esp/idf/components/esp_driver_ana_cmpr /opt/esp/idf/components/esp_driver_bitscrambler /opt/esp/idf/components/esp_driver_cam /opt/esp/idf/components/esp_driver_dac /opt/esp/idf/components/esp_driver_gpio /opt/esp/idf/components/esp_driver_gptimer /opt/esp/idf/components/esp_driver_i2c /opt/esp/idf/components/esp_driver_i2s /opt/esp/idf/components/esp_driver_isp /opt/esp/idf/components/esp_driver_jpeg /opt/esp/idf/components/esp_driver_ledc /opt/esp/idf/components/esp_driver_mcpwm /opt/esp/idf/components/esp_driver_parlio /opt/esp/idf/components/esp_driver_pcnt /opt/esp/idf/components/esp_driver_ppa /opt/esp/idf/components/esp_driver_rmt /opt/esp/idf/components/esp_driver_sdio /opt/esp/idf/components/esp_driver_sdm /opt/esp/idf/components/esp_driver_sdmmc /opt/esp/idf/components/esp_driver_sdspi /opt/esp/idf/components/esp_driver_spi /opt/esp/idf/components/esp_driver_touch_sens /opt/esp/idf/components/esp_driver_tsens /opt/esp/idf/components/esp_driver_twai /opt/esp/idf/components/esp_driver_uart /opt/esp/idf/components/esp_driver_usb_serial_jtag /opt/esp/idf/components/esp_eth /opt/esp/idf/components/esp_event /opt/esp/idf/components/esp_gdbstub /opt/esp/idf/components/esp_hal_ieee802154 /opt/esp/idf/components/esp_hid /opt/esp/idf/components/esp_http_client /opt/esp/idf/components/esp_http_server /opt/esp/idf/components/esp_https_ota /opt/esp/idf/components/esp_https_server /opt/esp/idf/components/esp_hw_support /opt/esp/idf/components/esp_lcd /opt/esp/idf/components/esp_local_ctrl /opt/esp/idf/components/esp_mm /opt/esp/idf/components/esp_netif /opt/esp/idf/components/esp_netif_stack /opt/esp/idf/components/esp_partition /opt/esp/idf/components/esp_phy /opt/esp/idf/components/esp_pm /opt/esp/idf/components/esp_psram /opt/esp/idf/components/esp_ringbuf /opt/esp/idf/components/esp_rom /opt/esp/idf/components/esp_security /opt/esp/idf/components/esp_system /opt/esp/idf/components/esp_timer /opt/esp/idf/components/esp_vfs_console /opt/esp/idf/components/esp_wifi /opt/esp/idf/components/espcoredump /repo/examples/usb/device/usb_uac/managed_components/espressif__cmake_utilities /repo/examples/usb/device/usb_uac/managed_components/espressif__esp_board_manager /repo/examples/usb/device/usb_uac/managed_components/espressif__esp_boards /repo/examples/usb/device/usb_uac/managed_components/espressif__esp_codec_dev /repo/examples/usb/device/usb_uac/managed_components/espressif__esp_io_expander /repo/examples/usb/device/usb_uac/managed_components/espressif__esp_io_expander_tca95xx_16bit /repo/examples/usb/device/usb_uac/managed_components/espressif__tinyusb /repo/examples/usb/device/usb_uac/managed_components/espressif__usb_host_uac /opt/esp/idf/components/esptool_py /opt/esp/idf/components/fatfs /opt/esp/idf/components/freertos /repo/examples/usb/device/usb_uac/components/gen_bmgr_codes /opt/esp/idf/components/hal /opt/esp/idf/components/heap /opt/esp/idf/components/http_parser /opt/esp/idf/components/idf_test /opt/esp/idf/components/ieee802154 /opt/esp/idf/components/json /opt/esp/idf/components/log /opt/esp/idf/components/lwip /repo/examples/usb/device/usb_uac/main /opt/esp/idf/components/mbedtls /opt/esp/idf/components/mqtt /opt/esp/idf/components/newlib /opt/esp/idf/components/nvs_flash /opt/esp/idf/components/nvs_sec_provider /opt/esp/idf/components/openthread /opt/esp/idf/components/partition_table /opt/esp/idf/components/perfmon /opt/esp/idf/components/protobuf-c /opt/esp/idf/components/protocomm /opt/esp/idf/components/pthread /opt/esp/idf/components/rt /opt/esp/idf/components/sdmmc /opt/esp/idf/components/soc /opt/esp/idf/components/spi_flash /opt/esp/idf/components/spiffs /opt/esp/idf/components/tcp_transport /opt/esp/idf/components/touch_element /opt/esp/idf/components/ulp /opt/esp/idf/components/unity /opt/esp/idf/components/usb /repo/components/usb/usb_device_uac /opt/esp/idf/components/vfs /opt/esp/idf/components/wear_levelling /opt/esp/idf/components/wifi_provisioning /opt/esp/idf/components/wpa_supplicant /opt/esp/idf/components/xtensa
+-- Configuring done (5.0s)
+-- Generating done (0.4s)
+-- Build files have been written to: /repo/examples/usb/device/usb_uac/build-waveshare

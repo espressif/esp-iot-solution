@@ -30,6 +30,20 @@ Additionally:
 
 ### UAC Device Configuration
 
+For the [Waveshare ESP32-S3-AUDIO-Board](https://docs.waveshare.com/ESP32-S3-AUDIO-Board),
+use the local board profile instead of the LCD-EV-Board profile. From this
+example directory, with ESP-IDF v5.5.4 and the `bmgr` command available, build without
+flashing:
+
+```bash
+idf.py bmgr -b waveshare_esp32_s3_audio -c "$PWD/boards"
+idf.py build
+```
+
+The profile uses the ES7210 for the two onboard microphones and the ES8311
+for the single physical speaker output. It keeps the USB data pins routed to
+the Type-C connector and enables the speaker amplifier via the TCA9555.
+
 1. Using `idf.py menuconfig`, through `USB Device UAC` users can configure the num of SPK and MIC channels.
 
 Note: This example supports up to two channels of microphone input.
