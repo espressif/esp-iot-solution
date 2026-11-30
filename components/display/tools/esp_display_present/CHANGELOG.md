@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.4
+
+- Fix stale pixels after PARTITION cancellation or commit failure.
+
 ## 1.2.3 - 2026-11-23
 
 - Fuse RGB565 byte swapping into TE tile copies and software/PPA rotation.
