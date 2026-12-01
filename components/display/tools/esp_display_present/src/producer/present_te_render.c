@@ -271,8 +271,12 @@ esp_err_t esp_display_present_te_compose_begin(
     esp_err_t ret = esp_display_present_tracker_validate_frame(
                         &te_compose->tracker, ctx->frame_id,
                         xTaskGetCurrentTaskHandle());
-    if (ret != ESP_OK || te_compose->compose_buffer_count == 1) {
+    if (ret != ESP_OK) {
         return ret;
+    }
+    if (te_compose->compose_buffer_count == 1) {
+        ctx->needs_full_redraw = te_compose->needs_full_redraw;
+        return ESP_OK;
     }
     if (te_compose->draw.pixels == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -335,6 +339,7 @@ void esp_display_present_te_compose_cancel_frame(present_frame_ctx_t *ctx)
         return;
     }
     (void)present_async_copy_drain(&te_compose->async_copy);
+    present_te_discard_writes(te_compose);
     if (esp_display_present_tracker_get_building_frame(
                 &te_compose->tracker) == frame_id) {
         esp_display_present_tracker_rollback_frame(
@@ -394,6 +399,8 @@ esp_err_t esp_display_present_te_compose_submit_drawbuf(
         .ppa_handle = te_compose->ppa_handle,
         .swap_rgb565 = te_compose->draw.panel_byte_order,
     };
+    /* Even a failed blit may have changed part of the compose surface. */
+    te_compose->compose_written = true;
     /* Both inline and queued blits apply panel byte order to the submitted tile. */
     if (present_async_copy_submit(&te_compose->async_copy, ctx->target, &dst,
                                   region) ==

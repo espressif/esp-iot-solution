@@ -831,6 +831,10 @@ static esp_err_t presenter_begin_frame_id(
         presenter_leave(presenter);
         return ret;
     }
+    if (ctx.needs_full_redraw) {
+        *out_render_area_count = 0;
+        *out_full_coverage = true;
+    }
     presenter->frame.active = true;
     presenter->frame.id = frame_id;
     presenter->next_ticket = ticket_advance(frame_id);

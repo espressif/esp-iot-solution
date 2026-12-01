@@ -253,62 +253,37 @@ esp_err_t esp_display_present_te_compose_commit_frame(
     /* Every queued tile must be in the compose buffer before the push
      * writes it back and hands it to the panel DMA. */
     esp_err_t ret = present_async_copy_drain(&te_compose->async_copy);
-    if (ret != ESP_OK) {
-        esp_display_present_tracker_rollback_frame(
-            &te_compose->tracker, frame_id,
-            te_compose->building_previous_frame, false);
-        te_compose->building_previous_frame = 0;
-        te_compose->has_active_buffer = false;
-        return ret;
-    }
-    if (present_te_pool_enabled(&te_compose->pool)) {
+    if (ret == ESP_OK) {
         ret = esp_display_present_tracker_publish_frame(
-                  &te_compose->tracker, frame_id,
-                  &te_compose->building_previous_frame);
-        if (ret == ESP_OK) {
+                  &te_compose->tracker, frame_id, &te_compose->building_previous_frame);
+    }
+    if (ret == ESP_OK) {
+        if (present_te_pool_enabled(&te_compose->pool)) {
             ret = submit_te_pipeline(te_compose, frame_id, &submitted_any);
+        } else {
+            ret = present_te_compose_push_frame(te_compose, te_compose->draw.pixels, &submitted_any);
+            if (ret == ESP_OK) {
+                ret = esp_display_present_tracker_end_frame(&te_compose->tracker, frame_id);
+            }
+            if (ret == ESP_OK) {
+                ret = esp_display_present_tracker_complete_frame(&te_compose->tracker, frame_id, true, true);
+            }
         }
-        if (ret == ESP_OK) {
-            te_compose->building_previous_frame = 0;
-            return ESP_OK;
-        }
-        esp_display_present_tracker_rollback_frame(
-            &te_compose->tracker, frame_id,
-            te_compose->building_previous_frame, submitted_any);
-        te_compose->building_previous_frame = 0;
-        if (te_compose->has_active_buffer && !submitted_any) {
-            te_compose->has_active_buffer = false;
-        }
-        ESP_LOGE(TAG, "TE pipeline frame %" PRIu64 " failed: %s",
-                 frame_id, esp_err_to_name(ret));
-        return ret;
     }
-
-    ret = esp_display_present_tracker_publish_frame(
-              &te_compose->tracker, frame_id,
-              &te_compose->building_previous_frame);
-    if (ret == ESP_OK) {
-        ret = present_te_compose_push_frame(
-                  te_compose, te_compose->draw.pixels, &submitted_any);
+    if (submitted_any) {
+        /* The panel owns the transfer even if a later fence or acquire fails. */
+        te_compose->compose_written = false;
+    } else {
+        present_te_discard_writes(te_compose);
+        te_compose->has_active_buffer = false;
     }
     if (ret == ESP_OK) {
-        ret = esp_display_present_tracker_end_frame(
-                  &te_compose->tracker, frame_id);
+        te_compose->needs_full_redraw = false;
+    } else {
+        esp_display_present_tracker_rollback_frame(&te_compose->tracker, frame_id,
+                                                   te_compose->building_previous_frame, submitted_any);
+        ESP_LOGE(TAG, "TE ticket %" PRIu64 " submit failed: %s", frame_id, esp_err_to_name(ret));
     }
-    if (ret == ESP_OK) {
-        ret = esp_display_present_tracker_complete_frame(
-                  &te_compose->tracker, frame_id, true, true);
-    }
-    if (ret == ESP_OK) {
-        te_compose->building_previous_frame = 0;
-        return ESP_OK;
-    }
-
-    esp_display_present_tracker_rollback_frame(
-        &te_compose->tracker, frame_id, te_compose->building_previous_frame,
-        submitted_any);
     te_compose->building_previous_frame = 0;
-    ESP_LOGE(TAG, "TE ticket %" PRIu64 " submit failed: %s",
-             frame_id, esp_err_to_name(ret));
     return ret;
 }

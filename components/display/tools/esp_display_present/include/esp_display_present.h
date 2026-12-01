@@ -279,8 +279,10 @@ esp_err_t esp_display_presenter_map_point(
 
 /**
  * Begin a frame on the presenter-owned timeline and return the logical areas
- * requiring rasterization. The asynchronous completion ticket is private to
- * the presenter.
+ * requiring rasterization. Redraw the complete logical surface when
+ * out_full_coverage is true. A single-buffer TE presenter can request this
+ * after an interrupted partial update. The asynchronous completion ticket
+ * is private to the presenter.
  */
 esp_err_t esp_display_presenter_begin_next_frame(
     esp_display_presenter_t *presenter,

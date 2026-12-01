@@ -74,6 +74,11 @@ static void reset_to(present_buffer_repair_state_t *state,
     }
 }
 
+void present_buffer_repair_invalidate(present_buffer_repair_state_t *state)
+{
+    reset_to(state, ESP_DISPLAY_PRESENT_MAX_FRAME_BUFFERS, UINT8_MAX);
+}
+
 static void commit_diff(present_buffer_repair_state_t *state,
                         uint8_t buffer_count, uint8_t target,
                         const esp_display_present_area_t *current,
@@ -322,7 +327,7 @@ void present_buffer_repair_record_draw(
     }
     uint8_t target = buffer_index(view, view->draw_buffer);
     if (!committed || target == UINT8_MAX) {
-        reset_to(state, view->buffer_count, UINT8_MAX);
+        present_buffer_repair_invalidate(state);
         return;
     }
     const esp_display_present_area_t full = {

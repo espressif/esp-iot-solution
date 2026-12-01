@@ -2,7 +2,7 @@
 
 ## 1.2.4
 
-- Fix stale pixels after PARTITION cancellation or commit failure.
+- Restore correct partial updates after a cancelled frame or rejected panel submission in framebuffer and TE_SYNC modes.
 
 ## 1.2.3 - 2026-11-23
 

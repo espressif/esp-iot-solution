@@ -24,6 +24,8 @@ struct esp_display_present_te_compose {
     esp_display_present_frame_tracker_t tracker;
     esp_display_present_te_sync_context_t *te_ctx;
     uint8_t te_timeouts;
+    bool compose_written;
+    bool needs_full_redraw;
     uint64_t building_previous_frame;
     bool te_degraded;
     bool stopped;
@@ -63,6 +65,8 @@ struct esp_display_present_te_compose {
 esp_err_t present_te_compose_push_frame(
     esp_display_present_te_compose_t *te_compose, uint8_t *pixels,
     bool *out_submitted_any);
+
+void present_te_discard_writes(esp_display_present_te_compose_t *te);
 
 esp_err_t present_te_compose_repair_create(
     esp_display_present_te_compose_t *te_compose);
