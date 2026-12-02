@@ -26,6 +26,46 @@ void present_te_compose_repair_destroy(
     }
 }
 
+void present_te_discard_writes(esp_display_present_te_compose_t *te)
+{
+    if (te->compose_written) {
+        if (te->compose_buffer_count == 1) {
+            te->needs_full_redraw = true;
+        } else {
+            present_buffer_repair_invalidate(&te->repair);
+        }
+        te->compose_written = false;
+    }
+}
+
+/* An AREAS submit may cover the entire surface with overlapping or unordered
+ * rectangles. Check only during single-buffer recovery, with no scratch RAM. */
+static bool te_areas_cover_surface(const esp_display_present_te_compose_t *te,
+                                   const esp_display_present_area_t *areas, size_t count)
+{
+    for (int y = 0; y < te->logical_height;) {
+        int next_y = te->logical_height;
+        for (int x = 0; x < te->logical_width;) {
+            int next_x = x;
+            for (size_t i = 0; i < count; ++i) {
+                const esp_display_present_area_t *area = &areas[i];
+                if (area->y1 <= y && area->y2 >= y && area->x1 <= x && area->x2 >= next_x) {
+                    next_x = area->x2 + 1;
+                    if (area->y2 + 1 < next_y) {
+                        next_y = area->y2 + 1;
+                    }
+                }
+            }
+            if (next_x == x) {
+                return false;
+            }
+            x = next_x;
+        }
+        y = next_y;
+    }
+    return true;
+}
+
 esp_err_t esp_display_present_te_compose_repair(
     present_frame_ctx_t *ctx, bool *out_repaired)
 {
@@ -34,15 +74,19 @@ esp_err_t esp_display_present_te_compose_repair(
     if (out_repaired != NULL) {
         *out_repaired = false;
     }
-    if (te != NULL) {
-        esp_err_t copy_ret = present_async_copy_drain(&te->async_copy);
-        if (copy_ret != ESP_OK) {
-            return copy_ret;
-        }
+    if (te == NULL) {
+        return ESP_ERR_INVALID_ARG;
     }
-    if (te == NULL || ctx == NULL || !te->repair.enabled ||
-            !te->has_active_buffer || te->display_buffer == NULL) {
-        return te != NULL ? ESP_OK : ESP_ERR_INVALID_ARG;
+    esp_err_t copy_ret = present_async_copy_drain(&te->async_copy);
+    if (copy_ret != ESP_OK) {
+        return copy_ret;
+    }
+    if (!te->compose_written || (te->needs_full_redraw && ctx->repair.rendered_area_count != 0 &&
+                                 !te_areas_cover_surface(te, ctx->repair.rendered_areas, ctx->repair.rendered_area_count))) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!te->repair.enabled || !te->has_active_buffer || te->display_buffer == NULL) {
+        return ESP_OK;
     }
     present_buffer_repair_view_t view = {
         .target = te->target,
