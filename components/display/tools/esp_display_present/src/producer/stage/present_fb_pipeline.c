@@ -300,7 +300,10 @@ static esp_err_t fb_commit_with_barrier(
     void *display_before = frame->fb.disp_fb;
     esp_err_t ret = present_fb_switch_commit(
                         frame, lease->frame_id, panel_pixels, barrier);
-    if (present_fb_tracks_direct_history(frame)) {
+    /* PARTITION repair updates damage history before the framebuffer switch.
+     * Reset it on failure so the next partial frame uses the last accepted frame. */
+    if (present_fb_tracks_direct_history(frame) ||
+            (ret != ESP_OK && present_fb_requires_repair(frame))) {
         present_buffer_repair_view_t view = present_fb_repair_view(
                                                 frame, display_before,
                                                 panel_pixels);

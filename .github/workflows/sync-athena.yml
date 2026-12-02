@@ -1,0 +1,181 @@
+name: Sync to Athena
+
+run-name: >
+  Sync to Athena -
+  ${{ github.event.action == 'labeled' && 'Label Sync' ||
+      github.event_name == 'pull_request_target' && 'New Pull Request' ||
+      github.event_name == 'issue_comment' && 'New Comment' ||
+      github.event_name == 'issues' && 'New Issue' ||
+      github.event_name == 'workflow_dispatch' && 'Manual Sync' }}
+
+on:
+  issues:
+    types: [opened, edited, reopened, closed, labeled]
+  issue_comment:
+    types: [created, edited]
+  # Use base-repository credentials for fork PRs; do not check out PR code.
+  pull_request_target:
+    types: [opened, edited, reopened, closed, ready_for_review, labeled]
+  workflow_dispatch:
+    inputs:
+      issue-numbers:
+        description: "Issue numbers to backfill (comma-separated)"
+        required: false
+        type: string
+      pr-number:
+        description: "PR number to backfill (may be used together with issue-numbers)"
+        required: false
+        type: string
+
+# Repeated label events for one item share a queue; other events keep their
+# own groups so a label cannot replace a pending close or edit update.
+concurrency:
+  group: athena-${{ github.repository }}-${{ github.event.action }}-${{ github.event.action == 'labeled' && (github.event.issue.number || github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  issue-to-task:
+    if: github.event_name == 'issues' || (github.event_name == 'workflow_dispatch' && inputs.issue-numbers != '')
+    name: Sync GitHub issue to Athena task
+    runs-on: ubuntu-latest
+    environment: athena-sync
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Read task checker from the workflow commit
+        if: github.event.action == 'labeled'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check whether the labeled issue already has an Athena task
+        if: github.event.action == 'labeled'
+        id: task_check
+        env:
+          ATHENA_BASE_URL: ${{ vars.ATHENA_BASE_URL }}
+          ATHENA_DB_PATH: ${{ vars.ATHENA_DB_PATH }}
+          ATHENA_TICKET_PREFIX: ${{ vars.ATHENA_TICKET_PREFIX }}
+          ATHENA_TASKS_FOLDER: ${{ vars.ATHENA_ISSUES_FOLDER }}
+          ATHENA_TOKEN: ${{ secrets.ATHENA_TOKEN }}
+        run: python3 .github/scripts/athena_task_exists.py
+      - name: Sync issue to Athena
+        if: github.event.action != 'labeled' || steps.task_check.outputs.exists == 'false'
+        uses: hahihula/sync-athena@v2
+        with:
+          mode: issue_to_task
+          issue_number: ${{ inputs.issue-numbers }}
+          editors: ${{ vars.ATHENA_EDITORS }}
+          co_authors: ${{ vars.ATHENA_CO_AUTHORS }}
+          repo: ${{ github.repository }}
+          ticket_prefix: ${{ vars.ATHENA_TICKET_PREFIX }}
+          tasks_folder: ${{ vars.ATHENA_ISSUES_FOLDER }}
+          athena_project_uuid: ${{ vars.ATHENA_PROJECT_UUID }}
+          athena_db_path: ${{ vars.ATHENA_DB_PATH }}
+          athena_base_url: ${{ vars.ATHENA_BASE_URL }}
+          athena_token: ${{ secrets.ATHENA_TOKEN }}
+          registry_username: ${{ vars.SYNC_ATHENA_REGISTRY_USERNAME }}
+          registry_token: ${{ secrets.SYNC_ATHENA_REGISTRY_TOKEN }}
+
+  comment-to-task:
+    if: github.event_name == 'issue_comment'
+    name: Sync comment to Athena task
+    runs-on: ubuntu-latest
+    environment: athena-sync
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Resolve comments against their own issue or PR task
+        shell: bash
+        run: |
+          # The shared PR-comment mode follows related issues. Both kinds now
+          # have their own task, so resolve by this item's GitHub number instead.
+          jq 'del(.issue.pull_request)' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/athena-comment-event.json"
+      - name: Sync comment to Athena
+        uses: hahihula/sync-athena@v2
+        with:
+          mode: comment_to_task
+          event_path: ${{ runner.temp }}/athena-comment-event.json
+          repo: ${{ github.repository }}
+          ticket_prefix: ${{ vars.ATHENA_TICKET_PREFIX }}
+          tasks_folder: ${{ github.event.issue.pull_request && vars.ATHENA_PRS_FOLDER || vars.ATHENA_ISSUES_FOLDER }}
+          athena_project_uuid: ${{ vars.ATHENA_PROJECT_UUID }}
+          athena_db_path: ${{ vars.ATHENA_DB_PATH }}
+          athena_base_url: ${{ vars.ATHENA_BASE_URL }}
+          athena_token: ${{ secrets.ATHENA_TOKEN }}
+          registry_username: ${{ vars.SYNC_ATHENA_REGISTRY_USERNAME }}
+          registry_token: ${{ secrets.SYNC_ATHENA_REGISTRY_TOKEN }}
+
+  pr-to-task:
+    if: github.event_name == 'pull_request_target' || (github.event_name == 'workflow_dispatch' && inputs.pr-number != '')
+    name: Sync GitHub PR to its own Athena task
+    runs-on: ubuntu-latest
+    environment: athena-sync
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Read task checker from the workflow commit
+        if: github.event.action == 'labeled'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check whether the labeled PR already has an Athena task
+        if: github.event.action == 'labeled'
+        id: task_check
+        env:
+          ATHENA_BASE_URL: ${{ vars.ATHENA_BASE_URL }}
+          ATHENA_DB_PATH: ${{ vars.ATHENA_DB_PATH }}
+          ATHENA_TICKET_PREFIX: ${{ vars.ATHENA_TICKET_PREFIX }}
+          ATHENA_TASKS_FOLDER: ${{ vars.ATHENA_PRS_FOLDER }}
+          ATHENA_TOKEN: ${{ secrets.ATHENA_TOKEN }}
+        run: python3 .github/scripts/athena_task_exists.py
+      - name: Prepare PR as an independently tracked item
+        if: github.event.action != 'labeled' || steps.task_check.outputs.exists == 'false'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          event_path="$GITHUB_EVENT_PATH"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::pr-number must be a positive GitHub PR number"
+              exit 1
+            fi
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+              jq '{action: "backfill", pull_request: .}' > "$RUNNER_TEMP/athena-pr-backfill.json"
+            event_path="$RUNNER_TEMP/athena-pr-backfill.json"
+          fi
+          # GitHub issues and PRs share a number space. Reuse the shared task
+          # upsert mode with the PR's own number and the dedicated PR parent.
+          jq '
+            .issue = (.pull_request | .state_reason = (
+              if .state == "closed" then
+                if .merged then "completed" else "not_planned" end
+              else null end
+            )) | del(.pull_request)
+          ' "$event_path" > "$RUNNER_TEMP/athena-pr-event.json"
+      - name: Sync PR to Athena
+        if: github.event.action != 'labeled' || steps.task_check.outputs.exists == 'false'
+        uses: hahihula/sync-athena@v2
+        with:
+          mode: issue_to_task
+          event_path: ${{ runner.temp }}/athena-pr-event.json
+          editors: ${{ vars.ATHENA_EDITORS }}
+          co_authors: ${{ vars.ATHENA_CO_AUTHORS }}
+          repo: ${{ github.repository }}
+          ticket_prefix: ${{ vars.ATHENA_TICKET_PREFIX }}
+          tasks_folder: ${{ vars.ATHENA_PRS_FOLDER }}
+          athena_project_uuid: ${{ vars.ATHENA_PROJECT_UUID }}
+          athena_db_path: ${{ vars.ATHENA_DB_PATH }}
+          athena_base_url: ${{ vars.ATHENA_BASE_URL }}
+          athena_token: ${{ secrets.ATHENA_TOKEN }}
+          registry_username: ${{ vars.SYNC_ATHENA_REGISTRY_USERNAME }}
+          registry_token: ${{ secrets.SYNC_ATHENA_REGISTRY_TOKEN }}

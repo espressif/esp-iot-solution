@@ -266,6 +266,14 @@ static inline void present_fb_cancel_frame_stage(
     }
     if (surface != NULL &&
             present_fb_lease_is_valid(surface, &surface->lease.valet)) {
+        if (present_fb_requires_repair(surface)) {
+            /* Submitted tiles may have overwritten the leased framebuffer. */
+            present_buffer_repair_view_t view = present_fb_repair_view(
+                                                    surface, surface->fb.disp_fb,
+                                                    surface->lease.valet.surface.pixels);
+            present_buffer_repair_record_draw(&surface->repair.state, &view,
+                                              NULL, 0, false);
+        }
         present_fb_invalidate_lease(surface, &surface->lease.valet);
     }
 }

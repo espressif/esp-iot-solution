@@ -201,10 +201,15 @@ void display_dirty_region_capture(esp_lv_adapter_display_dirty_region_t *dst,
 
 /* Rotation and copy operations */
 
+/* Copy the complement of clipped dirty areas without building a rectangle list. */
+void display_bridge_copy_unrendered_rows(const uint8_t *src, uint8_t *dst,
+                                         uint16_t width, uint16_t height, uint8_t color_bytes,
+                                         const lv_area_t *dirty, uint16_t dirty_count);
+
 /**
  * @brief Rotate and copy a region with stride support (IRAM optimized)
  *
- * @param src Source buffer
+ * @param src First pixel of the source region; buffers must not overlap
  * @param dst_fb Destination framebuffer
  * @param lv_x_start Start X in LVGL coordinates
  * @param lv_y_start Start Y in LVGL coordinates
@@ -217,6 +222,7 @@ void display_dirty_region_capture(esp_lv_adapter_display_dirty_region_t *dst,
  * @param color_bytes Bytes per pixel
  * @param block_size_small Small block size for cache optimization
  * @param block_size_large Large block size for cache optimization
+ * @param swap_rgb565 Swap RGB565 bytes while copying; ignored for other formats
  */
 void display_rotate_copy_region(const void *src,
                                 void *dst_fb,
@@ -230,7 +236,8 @@ void display_rotate_copy_region(const void *src,
                                 esp_lv_adapter_rotation_t rotation,
                                 uint8_t color_bytes,
                                 int block_size_small,
-                                int block_size_large);
+                                int block_size_large,
+                                bool swap_rgb565);
 
 /**
  * @brief Rotate an entire image (IRAM optimized)
@@ -543,7 +550,7 @@ bool display_bridge_dma2d_done_callback(esp_async_fbcpy_handle_t mcp,
  * @param timeout_ms Timeout in milliseconds
  * @return esp_err_t ESP_OK on success
  */
-esp_err_t display_bridge_dma2d_copy_sync(void *trans_desc, uint32_t timeout_ms);
+esp_err_t display_bridge_dma2d_copy_sync(void *trans_desc, uint8_t color_bytes, uint32_t timeout_ms);
 
 esp_err_t display_bridge_copy_to_dma_buffer(const void *src,
                                             void *dst,

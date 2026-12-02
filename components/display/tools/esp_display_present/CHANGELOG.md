@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.4
+
+- Restore correct partial updates after a cancelled frame or rejected panel submission in framebuffer and TE_SYNC modes.
+
+## 1.2.3 - 2026-11-23
+
+- Fuse RGB565 byte swapping into TE tile copies and software/PPA rotation.
+- Retain DMA2D for packed, unrotated TE copies and use software for padded rows.
+
 ## 1.2.2 - 2026-11-10
 
 - Fix PPA rotation buffer alignment, capacity, strides and dimension checks.

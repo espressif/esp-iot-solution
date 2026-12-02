@@ -1,6 +1,6 @@
 # ChangeLog
 
-## v0.8.0 (unreleased)
+## Unreleased — optional rotation-in-draw proposal
 
 * Keep a rotated-in-draw display's frame buffers in step in `lv_draw_ortho` instead of LVGL: LVGL's DIRECT-mode copies (`refr_sync_areas`) reach it through the buffers' `buf_copy_cb`, are written down, and only what the next frame does not draw is copied at its `LV_EVENT_RENDER_START`, by the PPA. A refresh with nothing to draw no longer copies what the next frame redraws; LVGL itself is not patched. LVGL's copies are identified by their area being an element of the display's own `sync_areas` list, so the bridge's repair of its third panel buffer is still made at once (now by the PPA). Buffers set again (dummy draw) are taken again at the next frame.
 * Draw a large picture whose pixels are in flash through the tiles, on both cores, instead of handing the flash to the PPA, which reads it more slowly than the CPU (measured: 224 vs 171 ms for a 1024x600 picture on a Waveshare 7B, 338 vs 239 ms for 1280x720 on a Tab5). The image cache reads such a picture with the CPU, once.
@@ -21,11 +21,24 @@
 
 * Add `CONFIG_ESP_LVGL_ADAPTER_ROTATE_IN_DRAW` (LVGL v9): a rotated `DOUBLE_DIRECT` display is drawn straight into the panel's frame buffers in the panel's orientation, through LVGL's matrix rotation and the `lv_draw_ortho` draw unit, instead of being drawn upright and copied rotated. Of its three frame buffers, LVGL draws the next frame into the one neither on screen nor waiting to be, so a frame is not rounded up to a whole number of panel refreshes; a panel made with two still works, and waits for each refresh. On chips with a PPA, the PPA rotates each drawn tile while the CPU draws the next, and fills plain rectangles; every PPA wait is bounded. With `LV_DRAW_SW_DRAW_UNIT_CNT` above 1 the tiles are painted on both cores. The LVGL task's stack is raised to `LV_DRAW_THREAD_STACK_SIZE`, since that task then does the drawing. Off by default; other modes are unchanged. `profile.enable_ppa_accel` is ignored on a display rotated this way, which keeps a single PPA user per refresh.
 
+## v0.8.0 (2026-11-23)
+
+* Use pull-based `lv_tick_set_cb()` on LVGL v9 to eliminate periodic `esp_timer` interrupts while preserving pause/resume tick freeze semantics (LVGL v8 retains the periodic timer).
+* Reduce framebuffer repair fallbacks, unify paired RGB565 180° software rotation, and skip redundant DMA2D color-convert cache writeback.
+* Add `esp_lv_adapter_dump_display_config()`, fix `DOUBLE_PARTIAL`/`TRIPLE_PARTIAL` zero-height fallback, and clarify display setup errors and Kconfig documentation.
+* Fix rotated PARTIAL and dummy-draw buffers, bound framebuffer repair, and synchronize legacy DMA2D buffers.
+
+## v0.7.9 (2026-11-13)
+
+* Speed up RGB565 90°/270° software rotation and fuse async TE copy/rotation with byte swapping.
+
 ## v0.7.8 (2026-11-12)
 
-* Fix local LVGL detection and public touch dependencies.
-* Fix LVGL v9 panel framebuffer stride and dummy-draw buffer sizing.
-* Clarify partial-buffer SRAM usage and the MONO config macro.
+* Fix local LVGL detection and public touch dependencies. ([#829](https://github.com/espressif/esp-iot-solution/pull/829), [#632](https://github.com/espressif/esp-iot-solution/issues/632))
+* Fix LVGL v9 panel framebuffer stride and dummy-draw buffer sizing. ([#843](https://github.com/espressif/esp-iot-solution/pull/843))
+* Clarify partial-buffer SRAM usage and the MONO config macro. ([#838](https://github.com/espressif/esp-iot-solution/pull/838), [#768](https://github.com/espressif/esp-iot-solution/issues/768), [#647](https://github.com/espressif/esp-iot-solution/pull/647))
+
+Thanks to @Wooohaaa, @cheungxiongwei, @bkovacki, @yihua-wang and @andreaslundeen for the reports and suggestions.
 
 ## v0.7.7 (2026-11-10)
 

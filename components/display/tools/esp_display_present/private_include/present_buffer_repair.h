@@ -56,6 +56,9 @@ esp_err_t present_buffer_repair_create(
     size_t max_damage_areas, bool buffers_initially_valid,
     bool display_buffer_valid);
 
+/** Drop per-buffer damage history while retaining the displayed image as a copy source. */
+void present_buffer_repair_invalidate(present_buffer_repair_state_t *state);
+
 void present_buffer_repair_destroy(present_buffer_repair_state_t *state);
 
 /**

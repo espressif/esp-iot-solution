@@ -250,6 +250,10 @@ examples/display/lcd/lcd_layer_blending:
   enable:
     - if: IDF_TARGET in ["esp32p4"]
 
+examples/display/lcd/lcd_low_power_always_on:
+  enable:
+    - if: IDF_TARGET in ["esp32p4", "esp32s3"] and IDF_VERSION >= "5.5.5"
+
 examples/display/lcd/mipi_dsi_avoid_tearing:
   enable:
     - if: IDF_TARGET in ["esp32p4"]
@@ -313,6 +317,7 @@ examples/display/gui/lvgl_mono_demo:
 examples/display/gui/lvgl_eaf_player:
   enable:
     - if: IDF_TARGET in ["esp32s3","esp32p4"] and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5
+    - if: IDF_TARGET in ["esp32s3","esp32p4","esp32s31"] and IDF_VERSION_MAJOR == 6
 
 examples/display/gui/lvgl_fs_assets:
   enable:
@@ -413,6 +418,10 @@ examples/sensors/airmouse:
   enable:
     - if: IDF_TARGET == "esp32c5" and IDF_VERSION >= "5.5" and CONFIG_NAME in ["esp-spot-c5", "sensair-shuttle"]
     - if: IDF_TARGET == "esp32p4" and IDF_VERSION >= "5.5" and CONFIG_NAME == "defaults"
+
+examples/power/tps55288:
+  enable:
+    - if: INCLUDE_DEFAULT == 1 and IDF_VERSION_MAJOR >= 5
 
 examples/sensors/sensor_control_led:
   enable:

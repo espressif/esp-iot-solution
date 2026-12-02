@@ -37,6 +37,7 @@ typedef struct {
     void *mode_ctx;
     esp_display_present_frame_tracker_t *tracker;
     esp_display_present_target_t *target;
+    bool needs_full_redraw; /* BEGIN: preserved pixels were lost. */
     uint64_t frame_id; /* Presenter-private completion ticket. */
     /** ACQUIRE domain: producer-requested panel window granularity. */
     esp_display_present_render_alignment_t render_alignment;
