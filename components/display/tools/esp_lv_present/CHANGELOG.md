@@ -1,8 +1,22 @@
 # Changelog
 
-## 0.1.3 - 2026-11-09
+## 0.2.0 — Unreleased
 
-- Fix partition draw-buffer reuse during asynchronous LVGL copies.
+- Add `esp_lv_present_get_error()` to expose binding-local refresh failures and
+  presenter errors on the UI task, including failures that pause LVGL while the
+  presenter remains healthy.
+- Separate binding layout/path resolution from resource creation, event setup
+  and publication; share creation rollback for owned canvases and borrowed FBs.
+  Retain startup leases, DIRECT history synchronization and retry timing.
+
+- Add `esp_lv_present_set_rotation()` to preserve UI objects while coordinating
+  buffer leases, logical resolution and Presenter geometry/generation. Keep the
+  old orientation on pre-transition failure and pause on late rebind failure.
+
+- Bind to esp_display_present 2.x and the single presentation engine.
+- Preserve the binding entry points while requiring the present 2.x ownership
+  and scanout policies. Do not resolve this release against present 1.x.
+- See the sibling component's COMPATIBILITY.md for the source migration boundary.
 
 ## 0.1.2 - 2026-10-09
 

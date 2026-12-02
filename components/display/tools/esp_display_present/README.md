@@ -1,238 +1,159 @@
 # ESP Display Present
 
-[![Component Registry](https://components.espressif.com/components/espressif/esp_display_present/badge.svg)](https://components.espressif.com/components/espressif/esp_display_present)
-
 English | [中文](README_CN.md)
 
-`esp_display_present` connects a renderer-produced pixel surface to an
-`esp_lcd` panel without depending on scene, widget, or input semantics. It
-abstracts the pixel path (buffers, TE, rotation, submit) so the same presenter
-can serve LVGL, GSP, or a custom GUI.
-
-It is not [`esp_lvgl_adapter`](../esp_lvgl_adapter/README.md). The adapter is a
-full LVGL port (display, task, lock, input). This component does not know LVGL.
-For LVGL 9, bind flush with [`esp_lv_present`](../esp_lv_present/README.md).
+`esp_display_present` provides a common display output interface for LVGL, GSP,
+and custom renderers. Built on `esp_lcd`, it manages display buffers, pixel
+transforms, and presentation synchronization to suit different panels and refresh needs.
 
 ```text
-LVGL 9 / GSP / other GUI
-        │  pixels + damage
-esp_display_present     ← this component
-        │
-esp_lcd panel
+LVGL 9 → esp_lv_present ──┐
+GSP / custom renderer ────┤
+                         ▼
+                esp_display_present
+          Buffer management · Rotation · Sync
+                         │
+            ┌────────────┴────────────┐
+            ▼                         ▼
+        SPI / QSPI              RGB / MIPI DSI
+      Send pixels to panel      Switch framebuffers
 ```
 
-## Add to Project
+The application initializes the bus and panel. The renderer produces pixels.
+Present delivers the image to the display.
 
-```
-idf.py add-dependency "espressif/esp_display_present"
-```
+## Capabilities
 
-Or in `idf_component.yml`:
+- **Multiple refresh methods**: partition rendering, full redraws, and dirty-area updates in a complete canvas.
+- **Display synchronization**: TE synchronization for Panel IO and double/triple framebuffer switching for RGB/MIPI.
+- **Pixel transforms**: RGB565, RGB888, 0°/90°/180°/270° rotation, and RGB565/RGB888 wire byte/channel swapping for Panel IO.
+- **Memory and pipeline configuration**: prefer internal memory or PSRAM for draw buffers and use buffer counts to overlap rendering and output. Panel IO uses bounded intermediate storage when needed, including for large or screen-sized input buffers.
 
-```yml
-dependencies:
-  espressif/esp_display_present: "*"
-```
+## Choose a mode
 
-## Responsibilities
+Choose by panel interface and how the application renders. Names below omit
+the `ESP_DISPLAY_PRESENT_MODE_` prefix.
 
-- Validate the display target and select a presentation strategy.
-- Lease render surfaces or bounded draw buffers.
-- Submit full-frame or dirty-area updates.
-- Handle framebuffer ownership, TE synchronization, rotation, byte order,
-  cache synchronization, and optional hardware copies.
-- Track ordered completion and shut down without releasing in-flight buffers.
-
-The renderer owns logical damage and pixel generation. The presenter owns
-physical buffer coherence and panel submission.
-
-## Public API
-
-Include `esp_display_present.h`. Configuration and shared types are defined in
-`esp_display_present_config.h` and `esp_display_present_types.h`.
-
-The primary object is `esp_display_presenter_t`. A renderer:
-
-1. creates a presenter from an `esp_display_present_target_config_t`;
-2. acquires a frame contract;
-3. renders the requested full surface or partition;
-4. submits logical coverage, or cancels the frame;
-5. stops and deletes the presenter after producer work has drained.
-
-The draw contract is one of:
-
-| Contract | Renderer responsibility |
-|---|---|
-| `PARTITION` | Render requested areas into a presenter-owned draw buffer |
-| `DIRECT` | Render dirty areas into a coherent full logical surface |
-| `FULL` | Redraw the complete logical surface |
-
-Presentation mode should normally remain `ESP_DISPLAY_PRESENT_MODE_AUTO`.
-Accurate panel class, framebuffer, TE, rotation, and byte-order information in
-the target configuration lets the component select the correct path.
-
-## Frame completion
-
-1. Use `esp_display_presenter_commit_frame_with_receipt()` in place of
-   `commit_frame()`. On success, keep the receipt's frame ID and generation.
-2. Poll `esp_display_presenter_get_frame_status()` from task context. Check
-   `fault_reason` and require the status and receipt generations to match;
-   rotation invalidates the old binding.
-3. Wait until the required watermark reaches `receipt.frame_id`:
-
-| Status field | Meaning |
-|---|---|
-| `completed_transfer_frame` | Frame transfers completed. |
-| `completed_present_frame` | Buffer ownership fence completed; submissions may coalesce. |
-| `confirmed_present_frame` | Tracked frame received correlated hardware refresh confirmation. |
-
-Pass `track_display=true` to request the last case. RGB/MIPI confirmation waits
-for the switch fence and two later hardware VSYNCs, holding all subsequent
-frames on this presenter until confirmation or cancellation. Continuous
-tracking reduces throughput. GRAM and MIPI drivers without hardware VSYNC
-(including P4 rev < v3) provide transfer feedback and reject display tracking.
-Driver confirmation and optical verification are separate.
-
-Cancel a pending confirmation with `esp_display_presenter_cancel_frame_tracking()`
-and the receipt's ID and generation. This only ends the wait; hardware retains
-its buffer ownership. If tracking setup fails before commit, the active frame
-stays open: retry with `track_display=false`, or call
-`esp_display_presenter_cancel_frame()` before beginning another frame.
-
-See [Tracked display confirmation](STATE_MACHINE.md#tracked-display-confirmation)
-for callback and lifecycle details.
-
-## Panel initialization
-
-Before creating the panel, set its explicit type, mode, rotation and TE
-configuration, then query the minimum number of panel framebuffers:
-
-```c
-uint8_t panel_fb_count;
-ESP_ERROR_CHECK(esp_display_present_get_required_frame_buffer_count(
-    &target, &panel_fb_count));
-```
-
-Use this count for the RGB/MIPI driver's `num_fbs`, then fill `target.hw.panel`
-and `target.hw.io` and create the presenter with the same target configuration.
-Keep `target.fb.frame_buffer_count = 0` when using driver-owned buffers; that
-field counts supplied framebuffer addresses, not the panel's allocation.
-IO/GRAM returns 0 because draw buffers and TE compose buffers are separate.
-The query does not access handles or allocate memory. Unsupported static policy
-combinations are rejected; actual driver and buffer checks happen at creation.
-For a runtime mode matrix, allocate the maximum requirement of its supported
-cases.
-
-## Presentation modes
-
-| Mode | Target and buffers | Producer contract | Rotation and validation |
+| Panel interface | Use case | Mode | Main memory requirements |
 |---|---|---|---|
-| `NONE` | GRAM panel: no framebuffer; RGB/MIPI: one framebuffer | `PARTITION` on GRAM, `DIRECT` on RGB/MIPI | GRAM supports 0° only. Host-tested; not selectable in the current test apps. |
-| `DOUBLE_FULL` | RGB/MIPI, two framebuffers | `FULL`; redraw every frame | Rotation is implemented through a logical transform surface. Host-tested; not selectable in the current test apps. |
-| `TRIPLE_FULL` | RGB/MIPI, three framebuffers | `FULL`; redraw every frame | All rotations are included in the runtime benchmark matrix. |
-| `DOUBLE_DIRECT` | RGB/MIPI, two framebuffers | `DIRECT`; dirty rendering at 0° | Non-zero rotation is rejected. |
-| `DOUBLE_PARTIAL` | RGB/MIPI, two framebuffers plus partition draw buffers | `PARTITION`; repairs stale framebuffer regions | Rotation is fused into partition copies and included in the runtime benchmark matrix. |
-| `TRIPLE_PARTIAL` | RGB/MIPI, three framebuffers plus partition draw buffers | `PARTITION`; repairs stale framebuffer regions | All rotations are included in the runtime benchmark matrix; the default P4 handoff path also resolves to this mode. |
-| `TE_SYNC` | SPI/I80/QSPI GRAM panel; one or two full-frame compose buffers | `PARTITION`; pushes a full frame at TE | Rotation is fused into compose-buffer placement and included in the runtime matrix on compatible GRAM targets. |
-| `AUTO` | Resolves from panel type and TE configuration | Uses the resolved mode's contract | GRAM resolves to `TE_SYNC` when TE is enabled, otherwise `NONE`; RGB/MIPI resolves to `TRIPLE_PARTIAL`. |
+| SPI/QSPI | Render and send tiles | `NONE` | 1/2 draw buffers; intermediate storage as needed |
+| SPI/QSPI + TE | Compose complete images and send within TE windows | `TE_SYNC` | Draw buffers + 1/2 compose images; intermediate storage as needed |
+| RGB/MIPI DSI | Update dirty areas through small draw buffers | `DOUBLE_PARTIAL` / `TRIPLE_PARTIAL` | Draw buffers + 2/3 driver framebuffers |
+| RGB/MIPI DSI | Redraw the complete image each frame | `DOUBLE_FULL` / `TRIPLE_FULL` | 2/3 driver framebuffers |
+| RGB/MIPI DSI | Update dirty areas in a complete canvas | `DOUBLE_DIRECT` | 2 driver framebuffers |
 
-The validation labels above describe coverage present in this repository, not
-a guarantee for every panel driver or board.
+Rotated FULL/DIRECT modes add one shared logical canvas. Panel IO retains its
+partition submission interface even when a draw buffer holds a complete screen.
 
-`DOUBLE_DIRECT` is defined only at 0°. Use a FULL mode for complete-frame
-rotation or a PARTIAL mode for rotated dirty rendering.
+`NONE` provides no tearing avoidance. TE requires a panel TE signal and timing
+matched to the actual transfer. RGB/MIPI separate rendering and scanning through
+framebuffer handoff.
 
-## Partition draw buffers
+Explicitly setting `AUTO` selects `TE_SYNC` or `NONE` for Panel IO according to TE
+configuration. RGB/MIPI select `DOUBLE_PARTIAL` or `TRIPLE_PARTIAL` according to
+the actual driver framebuffer count. A zero-initialized mode is `NONE`, which
+RGB/MIPI do not support.
 
-PARTIAL and `TE_SYNC` use bounded draw buffers (about 32 KiB by default).
-With two buffers, an optional worker copies the previous band, including the
-RGB565 byte swap, while the producer renders the next band. With
-`drawbuf.buffers = 0`, GRAM without TE defaults to two; FB repair and `TE_SYNC`
-use two only when memory permits, while single-core targets keep one. Set
-`drawbuf.buffers = 1` to retain the single-buffer path. Worker allocation
-failures fall back to synchronous copies.
+### Buffers and background tasks
 
-On RGB panels, a framebuffer switch is requested only after the previous one
-has taken effect, because some RGB drivers report completion only when their
-DMA switches buffers. The third framebuffer keeps rendering meanwhile, so
-producers faster than the refresh rate still reach it.
+- **D (Draw buffer)**: renderer storage for a tile or band. Use one or two, with a preference for internal memory or PSRAM.
+- **C (Compose buffer)**: a complete image assembled for TE output. Use one or two.
+- **F (Framebuffer)**: a complete RGB/MIPI driver scanout image. The mode selects two or three.
+- **S (Staging buffer)**: internal DMA storage used when Panel IO needs conversion or cannot transfer directly. There are two slots, each bounded to 16 KiB by default.
 
-## SPI/QSPI configuration for TE mode
+D count is independent of C/F count. For example, `2 D + 3 F` means two draw
+buffers and three driver framebuffers, not five screen-sized canvases.
+FULL/DIRECT draw complete surfaces and do not use a D pool.
 
-`ESP_DISPLAY_PRESENT_MODE_TE_SYNC` overlaps rendering with an in-flight
-full-frame transfer, but it does not make a blocking panel driver asynchronous.
-Configure the SPI/QSPI panel IO so `esp_lcd_panel_draw_bitmap()` can enqueue one
-complete frame and return before the transfer finishes:
+The mode and actual buffer counts determine background tasks automatically.
+`backend` advances submission and completion handling; a separate `pixel` task
+performs copies, rotation, and composition. Counts below exclude GUI, driver,
+and system tasks.
 
-- Set the SPI bus `max_transfer_sz` to at least one physical frame when the
-  target and driver support it: `width * height * bytes_per_pixel`.
-- Set panel IO `trans_queue_depth` to at least the number of transactions the
-  driver uses for one frame. Reserve one additional entry if that driver also
-  queues a command transaction. For a driver payload limit of `chunk_bytes`,
-  use `ceil(frame_bytes / chunk_bytes)` data entries. For example, a 480 × 480
-  RGB565 frame is 460800 bytes; with 32 KiB payloads it takes 15 data chunks,
-  so a queue depth of 16 leaves one entry for a command.
-- Enable direct PSRAM DMA when both the SoC and the selected ESP-IDF panel-IO
-  driver provide that capability. Some targets expose this through a
-  driver-specific flag such as `psram_dma_direct`; do not set such a flag on
-  drivers that do not define it. Compose buffers are allocated with DMA
-  capability; without direct PSRAM DMA, the driver may copy through internal
-  memory or split the transfer more aggressively.
-- Ensure the panel initialization enables its TE output (commonly the `TEON`
-  command), and configure the real TE GPIO, bus frequency, and data-line count
-  in `te_sync`.
-
-The transfer-complete callback must fire once the queued frame is actually
-finished. If `draw_bitmap()` takes approximately the full wire-transfer time,
-the transaction queue is too shallow (or the driver is synchronous), and the
-render/transfer pipeline collapses to serial execution. Increasing compose
-buffers cannot fix that condition; correct the bus/driver configuration first.
-
-ESP-IDF 6.2+ uses an optional one-shot timer to wake at TE phase boundaries;
-each wake still checks the TE timestamp and transfer window. Older IDF versions
-and timer failures retain the edge/tick fallback. See
-[TE phase wakeups](STATE_MACHINE.md#te-phase-wakeups) for timer lifetime details.
-
-Before Display Off or panel teardown, stop frame production and call
-`esp_display_presenter_quiesce()`. Keep the panel IO and its completion ISR
-alive until quiesce succeeds, then turn the panel off and delete the presenter.
-
-## Concurrency
-
-The presenter has one frame producer. Another task may request stop, but frame
-acquire, submit, and cancel calls must remain serialized. In-flight hardware
-work may temporarily make deletion return `ESP_ERR_INVALID_STATE`; retain the
-object and retry after the producer has stopped. Commit or cancel submitted
-work before stopping; stop does not take ownership of a producer's frame.
-
-Headers under `private_include/` and files under `src/` are implementation
-details and carry no public compatibility promise.
-
-The internal frame/lifecycle transition table and buffer ownership invariants
-are recorded in [`STATE_MACHINE.md`](STATE_MACHINE.md).
-
-## GUI backends
-
-This component only presents pixels. It is not tied to one GUI:
-
-| | `esp_display_present` | `esp_lvgl_adapter` |
+| Mode and buffers | Background tasks | Work distribution and overlap |
 |---|---|---|
-| Role | Send renderer pixels to `esp_lcd` | Full LVGL port (display, task, lock, input) |
-| GUI | Any: LVGL, GSP, custom | LVGL 8/9 only |
-| LVGL | No dependency. Use `esp_lv_present` for LVGL 9 | Owns the LVGL refresh path |
+| `NONE`: 1 D | 0 | Caller processes and submits pixels; D becomes drawable again after transfer completion |
+| `NONE`: 2 D | 1 backend | Backend processes and sends D0 while the application can render D1 |
+| `TE_SYNC`: 1/2 D + 1 C | 1 backend | Backend handles composition and output; the single C alternates between composition and transfer |
+| `TE_SYNC`: 1/2 D + 2 C | backend + pixel, 2 total | Pixel composes the next C while backend sends the previous C |
+| `DOUBLE_PARTIAL` / `TRIPLE_PARTIAL`: 1 D + 2/3 F | 1 backend | Copy/rotate into F, then advance switching; synchronous single-D copies are described below |
+| `DOUBLE_PARTIAL` / `TRIPLE_PARTIAL`: 2 D + 2/3 F | 1 backend | Application renders D1, backend processes D0, and the display scans a submitted F |
+| FULL/DIRECT: 2/3 F, plus a logical canvas when rotated | 1 backend | Application draws a complete surface; conversion follows the selected path and backend advances switching; DIRECT uses only 2 F |
 
-See [`esp_lv_present`](../esp_lv_present/README.md) for the LVGL 9 binding.
+**Synchronous and asynchronous processing**: single-D FB PARTIAL copies inline
+in the caller when the selected executor is CPU and rotation is 0°/180°.
+Other pixel requests run in the background. FULL also has an inline CPU path
+for 180° full-frame conversion. A backend task does not imply every pixel
+operation is asynchronous; having no background task does not make DMA synchronous.
 
-## Example and test app
+**Configuration**: `drawbuf.buffers` selects D count,
+`drawbuf.te_compose_buffers` selects C count, and `DOUBLE_*`/`TRIPLE_*` selects
+F count. Automatic allocation may reduce D count under memory pressure; query
+`get_effective_config()` for the result. In `NONE`, rotation, byte swapping,
+and PSRAM staging do not add a pixel task.
 
-- Example: `examples/display/gui/lvgl_present_benchmark` — LVGL 9 benchmark on
-  an app-owned presenter.
-- Example: `examples/display/gui/gsp_lvgl_present_handoff` — GSP ↔ LVGL
-  presenter ownership handoff (needs LCD + `espressif/esp-gsp`).
-- Test app: `test_apps/` — Unity create/delete and PARTITION frame submit on a
-  software stub panel (no LCD). Same shape as `esp_lv_decoder` / `esp_lv_fs`.
+## Requirements and dependencies
+
+- ESP-IDF 6.0 or later, with pixel format matching the initialized panel.
+- The current Panel IO adapter supports the SPI/QSPI completion callback protocol; other interfaces require separate adaptation.
+- RGB/MIPI require at least two driver framebuffers. On ESP32-S3 RGB panels without IDF framebuffer-info query, enable bounce buffers in the panel driver and set `.hw.rgb_bounce_buffer = true` (or `CONFIG_ESP_DISPLAY_PRESENT_RGB_BOUNCE_CONFIRMED=y`). On ESP-IDF 6.0 MIPI-DSI (`on_refresh_done` only), `CONFIG_ESP_REV_MIN_FULL >= 300` waits one extra refresh period per multi-buffer switch to guarantee DMA retirement; ESP-IDF 6.1+ uses `on_frame_buf_complete` directly.
+
+Add this component to a project:
 
 ```sh
-cd components/display/tools/esp_display_present/test_apps
-idf.py set-target esp32c3 build flash monitor
+idf.py add-dependency "espressif/esp_display_present^2.0.0"
 ```
+
+Or use this source version as a local component in the application's `main/idf_component.yml`:
+
+```yaml
+dependencies:
+  espressif/esp_display_present:
+    version: "^2.0.0"
+    override_path: /path/to/esp-iot-solution/components/display/tools/esp_display_present
+```
+
+A source version does not imply Registry publication. LVGL users must also select
+the matching local `esp_lv_present` as described in its [binding guide](../esp_lv_present/README.md).
+
+## Create a presenter
+
+Initialize the panel first, then create a Presenter. For an RGB panel with automatic mode selection:
+
+```c
+#include "esp_display_present.h"
+
+const esp_display_presenter_panel_config_t lcd = {
+    .width = 480,
+    .height = 480,
+    .hw = {
+        .panel = panel,  // Initialized panel handle
+        .panel_type = ESP_DISPLAY_PRESENT_PANEL_RGB,
+        .input_pixel_format = ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB565,
+    },
+};
+esp_display_presenter_t *presenter = NULL;
+ESP_ERROR_CHECK(esp_display_presenter_open(
+    &lcd, ESP_DISPLAY_PRESENT_MODE_AUTO, &presenter));
+```
+
+Panel IO also needs `.hw.io`, the `PANEL_IO` type, and the appropriate byte-order
+and TE settings. Use `open_ex()` to configure draw-buffer size, count, and memory
+preference. See the [public API](include/esp_display_present.h) and
+[configuration header](include/esp_display_present_config.h) for all fields.
+
+**LVGL 9**: bind through [esp_lv_present](../esp_lv_present/README.md); the application runs the UI task.
+**GSP / custom renderers**: acquire storage, draw, and submit images through the public API.
+
+```text
+Acquire drawing storage → Render → Submit image
+          ↑                             │
+          └──────── Next frame ─────────┘
+```
+
+## Examples and further reading
+
+- [LVGL benchmark](../../../../examples/display/gui/lvgl_present_benchmark/README.md): panel initialization, LVGL integration, and performance testing.
+- [GSP/LVGL handoff](../../../../examples/display/gui/gsp_lvgl_present_handoff/README.md): share display output between renderers.
+- [Modes and buffers](docs/MODE_ARCHITECTURE.md), [TE configuration and timing](docs/TE_TIMING.md), and [compatibility and migration](COMPATIBILITY.md).
+- [Host tests](tests/host/README.md) and [internal state machine](STATE_MACHINE.md): validation and maintenance references.

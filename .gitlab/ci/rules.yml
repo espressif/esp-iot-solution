@@ -207,6 +207,12 @@
 .patterns-components_display_lcd_touch_esp_lcd_touch_st77926: &patterns-components_display_lcd_touch_esp_lcd_touch_st77926
   - "components/display/lcd_touch/esp_lcd_touch_st77926/**/*"
 
+.patterns-display_present_host: &patterns-display_present_host
+  - "components/display/tools/esp_display_present/**/*"
+  - "components/display/tools/esp_lv_present/**/*"
+  - ".gitlab/ci/pre_check.yml"
+  - ".gitlab/ci/rules.yml"
+
 .patterns-components_display_tools_esp_display_present: &patterns-components_display_tools_esp_display_present
   - "components/display/tools/esp_display_present/**/*"
   - "tools/cmake_utilities/package_manager.cmake"
@@ -4206,3 +4212,11 @@
       changes: *patterns-build_system
     - <<: *if-dev-push
       changes: *patterns-yml
+
+.rules:pre_check:display_present_host:
+  rules:
+    - <<: *if-protected
+    - <<: *if-label-pre_check
+    - <<: *if-trigger-job
+    - <<: *if-dev-push
+      changes: *patterns-display_present_host
