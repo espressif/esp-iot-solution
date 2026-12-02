@@ -66,10 +66,6 @@ directory and sdkconfig. For example, after building the S3 QSPI configuration:
 idf.py -B build_s3_qspi -D SDKCONFIG=build_s3_qspi/sdkconfig -p PORT flash monitor
 ```
 
-This repository example uses the local `esp_display_present` component through
-`override_path`, so firmware builds and CI validate the presenter in the same
-checkout.
-
 The native PC simulator runs the same C event/timer/image logic as the firmware
 and uses the 1024×600 scene set. After one `idf.py reconfigure` installs the
 component:

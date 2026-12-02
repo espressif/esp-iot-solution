@@ -2,8 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+set(srcs "main.c")
+set(priv_reqs esp_lv_present hw_init lvgl esp_lcd esp_timer)
+
 idf_component_register(
-    SRCS "main.c"
+    SRCS ${srcs}
     INCLUDE_DIRS "."
-    PRIV_REQUIRES esp_lv_present hw_init lvgl esp_lcd esp_timer
+    PRIV_REQUIRES ${priv_reqs}
 )

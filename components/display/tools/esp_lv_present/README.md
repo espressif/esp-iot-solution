@@ -1,138 +1,150 @@
 # ESP LV Present
 
-[![Component Registry](https://components.espressif.com/components/espressif/esp_lv_present/badge.svg)](https://components.espressif.com/components/espressif/esp_lv_present)
-
 English | [中文](README_CN.md)
 
-`esp_lv_present` is the **LVGL 9 flush binding** for
-[`esp_display_present`](../esp_display_present/README.md). The application owns
-the `esp_lcd` panel and the presenter; this component only installs an LVGL
-display on that presenter.
+`esp_lv_present` connects **LVGL 9** to an existing
+[esp_display_present](../esp_display_present/README.md) presenter. It creates the
+LVGL display and handles flush, buffer leases and frame submission. Your
+application initializes the panel, creates the presenter and runs the UI task.
 
-It is not a second display stack and not a replacement for
-[`esp_lvgl_adapter`](../esp_lvgl_adapter/README.md).
+## Requirements and dependency setup
 
-```text
-LVGL 9 widgets
-      │  flush / invalidation
-esp_lv_present          ← this component (LVGL 9 only)
-      │  presenter contract (PARTITION / DIRECT / FULL)
-esp_display_present     ← buffers, TE, rotation, panel submit
-      │
-esp_lcd panel
+Use ESP-IDF 6.0 or newer, LVGL 9.5 or newer (`>=9.5,<10`), and a presenter whose pixel format matches the
+panel. The binding supports RGB565 and RGB888 and one active binding at a time.
+
+For this source checkout, select **both** local components in
+`main/idf_component.yml`; replace the paths below. This avoids resolving a local
+binding against a different Present version. Registry-only use requires the
+compatible component versions to be published first.
+
+```yaml
+dependencies:
+  espressif/esp_display_present:
+    version: "^2.0.0"
+    override_path: /path/to/esp-iot-solution/components/display/tools/esp_display_present
+  espressif/esp_lv_present:
+    version: "^0.2.0"
+    override_path: /path/to/esp-iot-solution/components/display/tools/esp_lv_present
 ```
 
-## Requirements
+LVGL is a public dependency of the binding (9.5 or newer). Compatible native
+RGB565 and RGB888 layouts borrow presenter storage (including single
+logical-canvas rotated DIRECT); incompatible layouts (such as non-tight
+strides or unaligned buffers) fall back to a separate LVGL draw buffer and copy
+on flush. Borrowing is conditional, not a universal zero-copy guarantee.
+FULL/DIRECT on the copy path need a full logical frame from the LVGL allocator.
+When reusing a presenter, finish or cancel the previous frame and quiesce it
+before starting a new binding.
 
-- **ESP-IDF**: >= 6.0
-- **LVGL**: 9.x only (`>=9,<10`). LVGL 8 is not supported.
-- **esp_display_present**: the application must create the presenter first.
+The build generates a copy of the `lv_refr.c` refresh entry, leaving dependency
+sources unchanged. Borrowed paths acquire storage after layout has established
+damage, before DIRECT synchronization and drawing. An empty refresh emits
+`LV_EVENT_REFR_READY`, with no acquisition, render-ready event, or commit.
+Deferred DIRECT admission retains damage for the retry timer; invalidation
+itself does not wait for storage. The generator checks the refresh entry
+structure and fails configuration if an LVGL update requires review of the
+integration.
 
-The binding checks the presenter's buffer alignment against `LV_DRAW_BUF_ALIGN`
-before acquiring a surface. It uses the presenter's pixel format and surface
-stride; PARTITION flushes preserve LVGL's actual row stride.
-Driver-owned framebuffers leased directly to LVGL must meet that alignment. If they do not,
-provide aligned framebuffers when initializing the panel or use an LVGL buffer
-alignment that the panel can satisfy; `start()` returns `ESP_ERR_NOT_SUPPORTED`.
+## Start the UI
 
-## vs `esp_lvgl_adapter`
-
-| | `esp_lv_present` | `esp_lvgl_adapter` |
-|---|---|---|
-| Role | Bind LVGL to an existing `esp_display_present` presenter | Full LVGL port: display, input, lock, optional FS / decoder / FreeType |
-| LVGL | 9.x only | 8.x and 9.x |
-| LCD bring-up | Application (`esp_lcd` + presenter) | Application (`esp_lcd`); adapter owns LVGL display buffers |
-| LVGL task / lock | None. The task that calls `esp_lv_present_start()` must pump `lv_timer_handler()` | Worker task plus `esp_lv_adapter_lock()` / `unlock()` |
-| Touch / encoder | Not included | Included |
-| When to use | Presenter-based flush, GSP/LVGL handoff, present-mode benchmarks | Typical LVGL UI that does not use `esp_display_present` |
-
-Do not register the same panel through both components at once. Adapter and
-this binding each expect to own the LVGL display and the refresh path.
-
-## Pair with `esp_display_present`
-
-1. Initialize the `esp_lcd` panel (for example with `hw_init`).
-2. Fill `esp_display_present_target_config_t` and call
-   `esp_display_presenter_create()`. Mode `AUTO` is usually enough; see the
-   [presenter README](../esp_display_present/README.md) for contracts and TE.
-3. Call `esp_lv_present_start(presenter, &disp)` from the task that will pump
-   LVGL. The binding rebinds the presenter producer to that task.
-4. Create widgets on `disp` and drive `lv_timer_handler()` on the same task.
-5. Before another producer (for example GSP) takes the presenter: quiesce,
-   `esp_lv_present_stop()`, then hand off. `stop()` does not delete the
-   presenter.
+First [create a presenter](../esp_display_present/README.md#create-a-presenter)
+for the initialized panel, then run the following on the UI task:
 
 ```c
-#include "esp_display_present.h"
 #include "esp_lv_present.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
-esp_display_presenter_t *presenter = NULL;
-ESP_ERROR_CHECK(esp_display_presenter_create(&presenter_config, &presenter));
+// Pass an existing presenter to this task.
+void ui_task(void *arg)
+{
+    esp_display_presenter_t *presenter = arg;
+    lv_display_t *display = NULL;
+    ESP_ERROR_CHECK(esp_lv_present_start(presenter, &display));
 
-lv_display_t *disp = NULL;
-ESP_ERROR_CHECK(esp_lv_present_start(presenter, &disp));
+    lv_obj_t *label = lv_label_create(lv_display_get_screen_active(display));
+    lv_label_set_text(label, "Hello, Present!");
+    lv_obj_center(label);
 
-/* Create the LVGL UI, then pump LVGL from this same task. */
-for (;;) {
-    uint32_t delay_ms = lv_timer_handler();
-    vTaskDelay(pdMS_TO_TICKS(delay_ms > 0 ? delay_ms : 1));
+    for (;;) {
+        lv_timer_handler();
+        vTaskDelay(1);
+    }
 }
-
-ESP_ERROR_CHECK(esp_display_presenter_quiesce(presenter, 2000));
-ESP_ERROR_CHECK(esp_lv_present_stop());
-ESP_ERROR_CHECK(esp_display_presenter_delete(presenter));
 ```
 
-Only one binding may be active. The first successful `start()` initializes LVGL
-and an `esp_timer` tick.
+`start()` initializes LVGL if needed and sets its tick callback from `esp_timer`.
+Each start replaces the LVGL tick callback; do not add another tick source.
+It does **not** create a task to call `lv_timer_handler()`. Start, UI updates,
+timer handling and stop must be serialized on the same UI task. Do not submit
+frames through the Presenter API concurrently with this binding.
 
-Contracts:
+## Refresh error query
 
-- **PARTITION**: LVGL borrows the presenter's draw-buffer pool. Finalized LVGL
-  invalidation areas are framebuffer-repair coverage.
-- **DIRECT / FULL**: LVGL renders into the presenter's framebuffer lease. This
-  component does not allocate another full buffer.
+Call `esp_lv_present_get_error()` on the UI task, serialized with LVGL. It returns
+`ESP_OK` while healthy, including a temporary wait for a writable buffer, or the
+first binding/presenter error. When no binding is active it returns
+`ESP_ERR_INVALID_STATE`.
 
-## Add the dependency
+A binding-local failure can pause refresh without faulting the Presenter. Use
+this query to distinguish that failure from a static screen or deferred refresh;
+frame count alone cannot identify it. Reading an error does not clear it. Stop
+and recreate the binding after a refresh failure; if the Presenter is FAULTED,
+also safely delete and recreate it as described below.
 
-```
-idf.py add-dependency "espressif/esp_lv_present"
-```
+## Runtime rotation with UI preservation
 
-Or in `idf_component.yml`:
+Call on the task that started the binding, serialized with `lv_timer_handler()`
+and outside LVGL callbacks:
 
-```yml
-dependencies:
-  espressif/esp_lv_present: "^0.1.2"
-```
-
-In this repository:
-
-```yml
-dependencies:
-  espressif/esp_lv_present:
-    override_path: "components/display/tools/esp_lv_present"
+```c
+esp_err_t err = esp_lv_present_set_rotation(ESP_DISPLAY_PRESENT_ROTATE_90, 1000);
 ```
 
-`esp_display_present` and LVGL 9 are pulled in automatically.
+The display and object tree survive. Logical resolution, Presenter caps, angle,
+generation and `map_point()` are updated before LVGL resolution events, followed
+by a full redraw. Do not replace LVGL draw buffers manually. The application must
+reset/wait-release touch input and adapt its layout to the new dimensions.
+The binding does not change panel MADCTL.
 
-## Example and test app
+Allocation failure or a drain timeout before rotation preserves the old angle.
+A failure after rotation pauses rendering and Presenter queries report the actual
+angle; stop/recreate the binding before resuming. Failure does not always mean
+rollback. Direct Presenter rotation remains rejected while this binding is active.
 
-- Example: `examples/display/gui/lvgl_present_benchmark` — LVGL 9 benchmark on
-  an app-owned presenter.
-- Example: `examples/display/gui/gsp_lvgl_present_handoff` — GSP ↔ LVGL
-  presenter ownership handoff.
-- Test app: `test_apps/` — Unity start/stop and flush checks on a software
-  stub panel (no LCD). Same shape as `esp_lv_decoder` / `esp_lv_fs`.
+## Stop or hand off
 
-```sh
-cd components/display/tools/esp_lv_present/test_apps
-idf.py set-target esp32c3 build flash monitor
-```
+On the UI task, stop calling LVGL, then call `esp_lv_present_stop()` to cancel
+any unfinished frame, destroy the display and detach the binding. After it
+succeeds, choose the next operation:
 
-## See also
+- **Close:** call `esp_display_presenter_delete(presenter)`; release the
+  application-owned panel/IO only after deletion succeeds.
+- **Reuse with another renderer:** call `esp_display_presenter_quiesce(presenter, timeout_ms)`
+  before reconfiguring. Starting a new binding requires recreating its UI.
 
-- [`esp_display_present`](../esp_display_present/README.md) — presenter and
-  panel submit
-- [`esp_lvgl_adapter`](../esp_lvgl_adapter/README.md) — full LVGL adapter
-  without this presenter
+Do not require quiesce to succeed before stopping the binding: a pending LVGL
+refresh may already hold an unfinished frame. Presenter rotation is rejected
+while the binding is active.
+
+Check each return value. If an operation cannot complete, retain the handles
+and retry from that stage; cancellation or timeout does not release pixels still
+owned by hardware. If quiesce reports `ESP_ERR_INVALID_STATE`, check
+`esp_display_presenter_get_state()`: a FAULTED presenter must be safely deleted
+and recreated, not retried indefinitely for reuse. `stop()` does not delete the
+presenter; after it succeeds, the old `lv_display_t *` and its UI are invalid.
+
+To hand off to an adapter that does not rebind itself, release producer ownership
+after quiesce and before starting it. Follow the
+[handoff example](../../../../examples/display/gui/gsp_lvgl_present_handoff/README.md).
+
+`esp_lv_present_get_frame_count()` counts committed frames, not physical panel
+refreshes. Rotation and mode selection belong to the presenter; see
+[Choose a mode](../esp_display_present/README.md#choose-a-mode).
+
+## Reference
+
+- [Public binding API](include/esp_lv_present.h).
+- [LVGL benchmark example](../../../../examples/display/gui/lvgl_present_benchmark/README.md).
+- [Compatibility and migration](../esp_display_present/COMPATIBILITY.md).
+- [Joint Host regressions](../esp_display_present/tests/host/README.md) and [target Unity tests](test_apps/README.md).
