@@ -44,6 +44,14 @@ The profile uses the ES7210 for the two onboard microphones and the ES8311
 for the single physical speaker output. It keeps the USB data pins routed to
 the Type-C connector and enables the speaker amplifier via the TCA9555.
 
+KEY1 increases the speaker volume by 5 percentage points; KEY3 decreases it
+by 5 (range 0–100). KEY2 sends a USB HID Consumer Record press. With the
+updated `host/raspi/hermes_voice.py` installed in the Pi's existing
+`~/hermes-voice` environment and running in `--wake-word` mode, tap KEY2
+once and speak without saying “Hermes”. Silence ends the question. The Pi
+user needs read access to the board's `/dev/input/event*` device. The wake
+word remains available. KEY2 no longer saves volume; startup is 60%.
+
 1. Using `idf.py menuconfig`, through `USB Device UAC` users can configure the num of SPK and MIC channels.
 
 Note: This example supports up to two channels of microphone input.
