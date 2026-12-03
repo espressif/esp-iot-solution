@@ -1,0 +1,13 @@
+# Target labels
+ bootloader
+# Source files and their labels
+/repo/examples/usb/device/usb_uac/build-waveshare/CMakeFiles/bootloader
+/repo/examples/usb/device/usb_uac/build-waveshare/CMakeFiles/bootloader.rule
+/repo/examples/usb/device/usb_uac/build-waveshare/CMakeFiles/bootloader-complete.rule
+/repo/examples/usb/device/usb_uac/build-waveshare/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule
+/repo/examples/usb/device/usb_uac/build-waveshare/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule
+/repo/examples/usb/device/usb_uac/build-waveshare/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule
+/repo/examples/usb/device/usb_uac/build-waveshare/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule
+/repo/examples/usb/device/usb_uac/build-waveshare/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule
+/repo/examples/usb/device/usb_uac/build-waveshare/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule
+/repo/examples/usb/device/usb_uac/build-waveshare/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule
