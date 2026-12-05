@@ -10,6 +10,18 @@
   executable memory and MMU mappings for host-managed module cleanup.
 * Reject entry invocation after finalization and reentrant lifecycle operations;
   `esp_elf_deinit()` retains an image whose entry or callbacks are executing.
+* Probe the Xtensa toolchain when building `project_elf()` and `project_so()` images and link
+  with the built-in script without `KEEP()` on `.xt.insn` / `.xt.lit` / `.xt.prop` when the
+  linker keeps those property tables alive by itself. Such linkers no longer report
+  `KEEP should not be used for Xtensa property section`, which strict warning checks counted
+  as a build failure; older linkers still get the built-in script, and RISC-V targets are
+  not probed. Incremental builds recheck the script choice when the toolchain changes,
+  including when switching it through a symlink. Changed or deleted derived scripts
+  are regenerated before relinking, and explicit scripts supplied to `project_elf()`
+  via `ELF_LIBS` are preserved. Derived script paths can contain commas.
+  The check runs on the Python 3.6 of ESP-IDF 4.4.3 and on every CMake release that
+  configures the component, and in the C locale with a toolchain or build directory
+  outside ASCII, where it used to stop before the link.
 ## v2.1.0 - 2026-11-02
 
 * Apply the addend of Xtensa `R_XTENSA_GLOB_DAT` / `R_XTENSA_JMP_SLOT` relocations,

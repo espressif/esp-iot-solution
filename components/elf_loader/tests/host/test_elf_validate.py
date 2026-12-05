@@ -4,14 +4,18 @@
 """Host-only malformed ELF regression tests (no ESP-IDF toolchain required)."""
 
 import ctypes
+import json
 import os
+import re
 import shutil
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 
 # GNU ld and the macOS linker use different dead-section removal options.
@@ -332,7 +336,6 @@ class ElfValidationTests(unittest.TestCase):
 
     def test_vprintf_export_matches_available_libc_function(self):
         """Exercise the default export-table entry with the host C runtime."""
-        import re
         source = (COMPONENT / 'src/esp_elf_symbol.c').read_text()
         table = source.split('g_esp_libc_elfsyms[] = {', 1)[1].split('};', 1)[0]
         names = re.findall(r'ESP_ELFSYM_EXPORT\(([^)]+)\)', table)
@@ -1123,6 +1126,787 @@ int main(void) {
             '-o', str(output),
         ], check=True)
         subprocess.run([str(output)], check=True)
+
+
+# Xtensa linker script derivation (tool/xtensa_linker_script.cmake).
+LINK_SCRIPT_FIXTURES = COMPONENT / 'tests/host/fixtures/xtensa_link_script'
+LINK_SCRIPT_GENERATOR = COMPONENT / 'tool/xtensa_linker_script.cmake'
+LINK_SCRIPT_HELPER = COMPONENT / 'tool/xtensa_linker.py'
+KEEP_DIAGNOSTIC = 'warning: KEEP should not be used for Xtensa property section'
+PROPERTY_SECTIONS = ('.xt.insn', '.xt.lit', '.xt.prop')
+# The property statements of the built-in script as listed by ld --verbose, and
+# the same statements with KEEP() unwrapped.
+KEPT_STATEMENTS = {
+    '.xt.insn': '  .xt.insn      0 : { KEEP (*(.xt.insn .gnu.linkonce.x.*)) }',
+    '.xt.lit': '  .xt.lit       0 : { KEEP (*(.xt.lit .xt.lit.* .gnu.linkonce.p.*)) }',
+    '.xt.prop': '  .xt.prop      0 : { KEEP (*(.xt.prop .xt.prop.* .gnu.linkonce.prop.*)) }',
+}
+BARE_STATEMENTS = {
+    '.xt.insn': '  .xt.insn      0 : { *(.xt.insn .gnu.linkonce.x.*) }',
+    '.xt.lit': '  .xt.lit       0 : { *(.xt.lit .xt.lit.* .gnu.linkonce.p.*) }',
+    '.xt.prop': '  .xt.prop      0 : { *(.xt.prop .xt.prop.* .gnu.linkonce.prop.*) }',
+}
+# Link flags of the two images, as elf_loader.cmake passes them.
+ELF_IMAGE_FLAGS = ('-nostartfiles -nostdlib -fPIC -shared -e app_main -fdata-sections -ffunction-sections '
+                   '-Wl,--gc-sections -fvisibility=hidden')
+SO_IMAGE_FLAGS = ('-shared -fPIC -static-libgcc -nostdlib -nostartfiles -fdata-sections -ffunction-sections '
+                  '-Wl,--gc-sections -fvisibility=hidden -Wl,--allow-shlib-undefined')
+
+
+def fake_xtensa_toolchain(directory):
+    """Create a compiler-like wrapper around the scripted driver; return its path."""
+    binaries = directory / 'toolchain' / 'bin'
+    binaries.mkdir(parents=True)
+    # The wrapper lives in the test directory: the repository accounts for every executable.
+    driver = binaries / 'xtensa-esp-elf-gcc'
+    driver.write_text('#!/bin/sh\nexec "{}" "{}" "$0" "$@"\n'.format(
+        sys.executable, LINK_SCRIPT_FIXTURES / 'fake_gcc.py'))
+    driver.chmod(0o755)
+    (binaries.parent / 'ld').touch()
+    strip = driver.with_name('xtensa-esp-elf-strip')
+    strip.write_text('#!/bin/sh\nexit 0\n')
+    strip.chmod(0o755)
+    return driver
+
+
+def old_python_driver(work, version):
+    """A `HOST_PYTHON` that runs the build helper with the interfaces of Python `version`."""
+    driver = work / f'python{version}'
+    driver.write_text('#!/bin/sh\nexec "{}" "{}" "{}" "$@"\n'.format(
+        sys.executable, LINK_SCRIPT_FIXTURES / 'old_python.py', version))
+    driver.chmod(0o755)
+    return driver
+
+
+def helper_python():
+    """The interpreter that runs the build helper: the one HOST_PYTHON names, or else the
+    one running the suite."""
+    return os.environ.get('HOST_PYTHON') or sys.executable
+
+
+def driver_environment(log, **behaviour):
+    """Environment for the scripted driver; items of `behaviour` are its FAKE_GCC_* settings."""
+    environment = {name: value for name, value in os.environ.items() if not name.startswith('FAKE_GCC_')}
+    environment['FAKE_GCC_LOG'] = str(log)
+    environment.update({'FAKE_GCC_' + name.upper(): value for name, value in behaviour.items()})
+    return environment
+
+
+def c_locale_environment(environment):
+    """`environment` with the C locale and without the switches through which Python 3.7+
+    still uses UTF-8 in it, as an image without LANG leaves Python 3.6."""
+    for name in ('LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'PYTHONIOENCODING',
+                 'PYTHONUTF8', 'PYTHONCOERCECLOCALE'):
+        environment.pop(name, None)
+    environment.update(LC_ALL='C', PYTHONUTF8='0', PYTHONCOERCECLOCALE='0')
+    return environment
+
+
+def script_block(listing):
+    """The lines that a --verbose listing holds between its delimiter lines."""
+    lines = listing.splitlines()
+    delimiters = [index for index, line in enumerate(lines) if set(line) == {'='}]
+    return '\n'.join(lines[delimiters[0] + 1:delimiters[-1]]) + '\n'
+
+
+def read_link_script_records(path):
+    """Blocks of the fixture project's RECORD_FILE: command name -> list of argument lists."""
+    records = {}
+    for line in path.read_text().splitlines():
+        if line.startswith('== '):
+            name = line[3:]
+            records.setdefault(name, []).append([])
+        else:
+            records[name][-1].append(line[2:])
+    return records
+
+
+def arguments_after(arguments, keyword, *until):
+    """Arguments that follow `keyword`, up to the first of `until`."""
+    start = arguments.index(keyword) + 1
+    end = next((i for i in range(start, len(arguments)) if arguments[i] in until), len(arguments))
+    return arguments[start:end]
+
+
+@unittest.skipUnless(shutil.which('cmake'), 'cmake not installed')
+class XtensaLinkScriptTests(unittest.TestCase):
+    """Probe and derivation of tool/xtensa_linker_script.cmake, with the scripted driver."""
+
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix='elf-link-script-'))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.compiler = fake_xtensa_toolchain(self.work)
+        self.listing = (LINK_SCRIPT_FIXTURES / 'ld_verbose.txt').read_text()
+
+    def probe(self, stderr='', listing=None, flags=ELF_IMAGE_FLAGS, compiler=None, **behaviour):
+        """Run the generator once; return its process, outcome, explanation and script path."""
+        work_dir = self.work / 'probe'
+        output = self.work / 'xtensa.ld'
+        # Every run starts from a clean probe.
+        shutil.rmtree(work_dir, ignore_errors=True)
+        log = self.work / 'driver.log'
+        log.unlink(missing_ok=True)
+        if listing is not None:
+            listing_file = self.work / 'listing.txt'
+            listing_file.write_text(listing)
+            behaviour['verbose'] = str(listing_file)
+        command = ['cmake', f'-DCC={compiler or self.compiler}', f'-DLINK_FLAGS={flags}',
+                   f'-DOUTPUT={output}', f'-DWORK_DIR={work_dir}', f'-DRESULT={work_dir / "result"}',
+                   '-P', str(LINK_SCRIPT_GENERATOR)]
+        process = subprocess.run(command, env=driver_environment(log, stderr=stderr, **behaviour),
+                                 capture_output=True, text=True)
+        outcome = explanation = ''
+        if (work_dir / 'result').exists():
+            outcome, explanation = (work_dir / 'result').read_text().split('\n', 1)
+        self.work_dir = work_dir
+        return process, outcome, explanation.strip(), output
+
+    def invocations(self):
+        """Arguments of each driver invocation of the last probe."""
+        log = self.work / 'driver.log'
+        return [line.split('\t') for line in log.read_text().splitlines()] if log.exists() else []
+
+    def test_reported_keep_derives_the_script_without_it(self):
+        """Whatever property section the diagnostic names, the same three statements change."""
+        expected = script_block(self.listing)
+        for section, kept in KEPT_STATEMENTS.items():
+            expected = expected.replace(kept, BARE_STATEMENTS[section])
+        for section in PROPERTY_SECTIONS:
+            with self.subTest(section=section):
+                stderr = f'ld: {KEEP_DIAGNOSTIC} {section}'
+                process, outcome, explanation, output = self.probe(stderr, self.listing)
+                self.assertEqual((process.returncode, process.stderr), (0, ''))
+                self.assertEqual(outcome, 'applied')
+                self.assertEqual(sorted(explanation.split(';')), sorted(PROPERTY_SECTIONS))
+                self.assertEqual(output.read_text(), expected)
+
+                # Only the three statements differ from the built-in script. KEEP() on
+                # everything else stays, including the other Xtensa sections.
+                built_in = script_block(self.listing).splitlines()
+                derived = output.read_text().splitlines()
+                changed = [before for before, after in zip(built_in, derived) if before != after]
+                self.assertEqual(sorted(changed), sorted(KEPT_STATEMENTS.values()))
+                kept_elsewhere = [line for line in built_in if 'KEEP (' in line]
+                self.assertEqual([line for line in derived if 'KEEP (' in line],
+                                 [line for line in kept_elsewhere if line not in KEPT_STATEMENTS.values()])
+                self.assertIn('  .xtensa.info : { *(.xtensa.info) }', derived)
+
+                # The probe went through the given driver, with the flags of the image.
+                compile_command, link_command = self.invocations()
+                self.assertEqual(compile_command[:3], ['-c', '-fPIC', str(self.work_dir / 'probe.c')])
+                for flag in f'{ELF_IMAGE_FLAGS} -Wl,--verbose'.split():
+                    self.assertIn(flag, link_command)
+                # The diagnostic is kept for inspection; the probe files themselves are not.
+                self.assertIn(stderr, (self.work_dir / 'probe.log').read_text())
+                self.assertEqual(sorted(p.name for p in self.work_dir.iterdir()), ['probe.log', 'result'])
+
+    def test_multiline_and_bare_statements(self):
+        """A statement across several lines is unwrapped in place; a bare one is left alone."""
+        kept = ('  .xt.prop      0 :\n  {\n    KEEP (*(.xt.prop .xt.prop.* .gnu.linkonce.prop.*))\n  }')
+        bare = '  .xt.prop      0 :\n  {\n    *(.xt.prop .xt.prop.* .gnu.linkonce.prop.*)\n  }'
+        listing = self.listing.replace(KEPT_STATEMENTS['.xt.prop'], kept)
+        listing = listing.replace(KEPT_STATEMENTS['.xt.lit'], BARE_STATEMENTS['.xt.lit'])
+        expected = script_block(listing).replace(kept, bare)
+        expected = expected.replace(KEPT_STATEMENTS['.xt.insn'], BARE_STATEMENTS['.xt.insn'])
+        process, outcome, explanation, output = self.probe(f'ld: {KEEP_DIAGNOSTIC} .xt.prop', listing)
+        self.assertEqual((process.returncode, outcome), (0, 'applied'))
+        self.assertEqual(sorted(explanation.split(';')), ['.xt.insn', '.xt.prop'])
+        self.assertEqual(output.read_text(), expected)
+
+    def test_silent_linker_keeps_the_built_in_script(self):
+        process, outcome, explanation, output = self.probe()
+        self.assertEqual((process.returncode, process.stderr), (0, ''))
+        self.assertEqual(outcome, 'original')
+        self.assertFalse(output.exists())
+        self.assertEqual(sorted(p.name for p in self.work_dir.iterdir()), ['probe.log', 'result'])
+        # A script left by an earlier toolchain is not mistaken for a derived one.
+        output.write_text('stale')
+        process, outcome, _, output = self.probe()
+        self.assertEqual(outcome, 'original')
+        self.assertFalse(output.exists())
+
+    def test_fixed_script_needs_no_derivation(self):
+        """A built-in script without that KEEP() stays the default, as on older linkers."""
+        listing = self.listing
+        for section, kept in KEPT_STATEMENTS.items():
+            listing = listing.replace(kept, BARE_STATEMENTS[section])
+        process, outcome, _, output = self.probe('', listing)
+        self.assertEqual((process.returncode, outcome), (0, 'original'))
+        self.assertFalse(output.exists())
+
+    def test_unrelated_diagnostic_stays_out_of_the_build_log(self):
+        """CI counts diagnostics line by line; the probe only points at its log."""
+        stderr = 'ld: warning: cannot find entry symbol _start; defaulting to 00000000'
+        process, outcome, explanation, output = self.probe(stderr, self.listing)
+        self.assertEqual((process.returncode, process.stderr), (0, ''))
+        self.assertEqual(outcome, 'original')
+        self.assertIn(str(self.work_dir / 'probe.log'), explanation)
+        self.assertIn(stderr, (self.work_dir / 'probe.log').read_text())
+        self.assertFalse(output.exists())
+
+    def test_diagnostic_for_a_similarly_named_section_does_not_trigger(self):
+        process, outcome, _, output = self.probe(f'ld: {KEEP_DIAGNOSTIC} .xt.literal', self.listing)
+        self.assertEqual((process.returncode, outcome), (0, 'original'))
+        self.assertFalse(output.exists())
+
+    def test_driver_failures_are_a_failed_probe(self):
+        """Compile and link failures differ from a silent linker and keep their diagnostics."""
+        failures = (
+            ({'cc_fail': 'probe.c:1:1: error: broken driver'}, 'probe-failed', 'broken driver', 1),
+            ({'ld_fail': 'collect2: error: ld returned 1 exit status'}, 'probe-failed', 'collect2', 2),
+            ({'ld_fail': f'ld: {KEEP_DIAGNOSTIC} .xt.lit\nld: final link failed'}, 'probe-failed', '.xt.lit', 2),
+        )
+        for behaviour, outcome, detail, invocations in failures:
+            with self.subTest(behaviour=behaviour):
+                process, kind, explanation, output = self.probe(**behaviour)
+                self.assertEqual((process.returncode, kind), (0, outcome))
+                self.assertIn(detail, explanation)
+                self.assertFalse(output.exists())
+                self.assertEqual(len(self.invocations()), invocations)
+
+    def test_reported_keep_with_an_unusable_listing_is_reported(self):
+        """A listing that cannot be parsed with certainty names the reason instead."""
+        header = 'using internal linker script:\n'
+        delimiter_line = '=' * 50 + '\n'
+        second_statement = '  .xt.lit       0 : { KEEP (*(.xt.lit)) *(.xt.lit.extra) }'
+        fixed = self.listing
+        for section, kept in KEPT_STATEMENTS.items():
+            fixed = fixed.replace(kept, BARE_STATEMENTS[section])
+        variants = {
+            'no built-in script': (self.listing.replace(header, ''), 'has no built-in script'),
+            'two built-in scripts': (header + self.listing, 'more than one built-in script'),
+            'unclosed script': (
+                self.listing.replace('\n' + delimiter_line + '<toolchain>', '<toolchain>'),
+                'not enclosed by delimiter lines'),
+            'text after the header': (
+                self.listing.replace(header + delimiter_line, header + 'ld: note\n' + delimiter_line),
+                'does not directly follow its header'),
+            'extra delimiter': (
+                self.listing.replace('ENTRY(_start)', delimiter_line + 'ENTRY(_start)'),
+                'has ambiguous delimiter lines'),
+            'other emulation': (
+                self.listing.replace('   elf32xtensa\n', '   elf32other\n'),
+                'does not name the elf32xtensa emulation'),
+            'missing .xt.insn': (
+                self.listing.replace(KEPT_STATEMENTS['.xt.insn'] + '\n', ''),
+                'holds 0 .xt.insn output sections, expected one'),
+            'similar output section name': (
+                self.listing.replace('  .xt.lit       0', '  .xt.literal   0'),
+                'holds 0 .xt.lit output sections, expected one'),
+            'duplicated .xt.prop': (
+                self.listing.replace(KEPT_STATEMENTS['.xt.prop'],
+                                     KEPT_STATEMENTS['.xt.prop'] + '\n' + KEPT_STATEMENTS['.xt.prop']),
+                'holds 2 .xt.prop output sections, expected one'),
+            'unsupported .xt.lit': (
+                self.listing.replace(KEPT_STATEMENTS['.xt.lit'], second_statement),
+                'unsupported .xt.lit output section'),
+            'nothing left to unwrap': (fixed, 'no property section uses KEEP()'),
+        }
+        for name, (listing, reason) in variants.items():
+            with self.subTest(variant=name):
+                process, outcome, explanation, output = self.probe(
+                    f'ld: {KEEP_DIAGNOSTIC} .xt.lit', listing)
+                self.assertEqual((process.returncode, process.stderr), (0, ''))
+                self.assertEqual(outcome, 'unparsable')
+                self.assertIn(reason, explanation)
+                self.assertFalse(output.exists())
+
+    def test_identical_script_is_not_rewritten(self):
+        """Configure steps keep the timestamp, so an unchanged script never relinks."""
+        stderr = f'ld: {KEEP_DIAGNOSTIC} .xt.lit'
+        _, _, _, output = self.probe(stderr, self.listing)
+        os.utime(output, (1, 1))
+        _, outcome, _, output = self.probe(stderr, self.listing)
+        self.assertEqual(outcome, 'applied')
+        self.assertEqual(os.path.getmtime(output), 1.0)
+
+    def test_real_toolchain_links_without_the_keep_diagnostic(self):
+        """Optional on generic CI hosts: the real driver and linker replace the scripted ones."""
+        compiler = (os.environ.get('XTENSA_ESP_ELF_GCC') or shutil.which('xtensa-esp-elf-gcc')
+                    or shutil.which('xtensa-esp32-elf-gcc'))
+        if not compiler:
+            self.skipTest('ESP Xtensa toolchain not installed')
+        readelf = str(Path(compiler).with_name(Path(compiler).name.replace('-gcc', '-readelf')))
+        source = self.work / 'real_probe.c'
+        source.write_text('int app_main(int argc)\n{\n    static const char msg[] = "elf_loader";\n\n'
+                          '    return msg[argc & 7];\n}\n')
+        environment = dict(os.environ, LC_ALL='C')
+
+        for image, flags in (('elf', ELF_IMAGE_FLAGS), ('so', SO_IMAGE_FLAGS)):
+            for optimization in ('-O0', '-O2'):
+                with self.subTest(image=image, optimization=optimization):
+                    process, outcome, _, script = self.probe(flags=flags, compiler=compiler)
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    self.assertIn(outcome, ('applied', 'original'))
+
+                    object_file = self.work / f'real_probe_{image}.o'
+                    subprocess.run([compiler, optimization, '-c', '-fPIC', str(source),
+                                    '-o', str(object_file)], check=True, env=environment)
+                    linked = {}
+                    for variant, extra in (('built-in', []), ('derived', [f'-Wl,-T,{script}'])):
+                        image_file = self.work / f'real_{variant}.elf'
+                        linked[variant] = (image_file, subprocess.run(
+                            [compiler] + flags.split() + extra + [str(object_file), '-o', str(image_file)],
+                            env=environment, capture_output=True, text=True))
+                    if outcome == 'original':
+                        # Either the linker depends on KEEP(), or its built-in script lost it.
+                        self.assertNotIn(KEEP_DIAGNOSTIC, linked['built-in'][1].stderr)
+                        continue
+
+                    self.assertIn(KEEP_DIAGNOSTIC, linked['built-in'][1].stderr)
+                    self.assertEqual((linked['derived'][1].returncode, linked['derived'][1].stderr), (0, ''))
+                    self.assertEqual(linked['derived'][0].read_bytes(), linked['built-in'][0].read_bytes())
+                    # The tables of live code remain; for the ELF image, -e wins over the
+                    # ENTRY(_start) of the script.
+                    report = subprocess.run([readelf, '-h', '-S', '-s', '-W', str(linked['derived'][0])],
+                                            check=True, capture_output=True, text=True,
+                                            env=environment).stdout
+                    if image == 'elf':
+                        entry = re.search(r'Entry point address:\s+(\S+)', report)
+                        app_main = re.search(r'\s(\S+)\s+\d+\s+FUNC\s+GLOBAL\s+\S+\s+\S+\s+app_main$',
+                                             report, re.M)
+                        self.assertEqual(int(entry.group(1), 16), int(app_main.group(1), 16))
+                    for section in ('.xt.lit', '.xt.prop'):
+                        self.assertRegex(report, rf'\[\s*\d+\] {re.escape(section)} +PROGBITS +\S+ +\S+ +0*[1-9a-f][0-9a-f]* ')
+
+
+@unittest.skipUnless(shutil.which('cmake'), 'cmake not installed')
+class XtensaLinkScriptCMakeTests(unittest.TestCase):
+    """project_elf() and project_so() through the fixture project, with the scripted driver."""
+
+    def setUp(self):
+        self.work = Path(tempfile.mkdtemp(prefix='elf-link-script-cmake-'))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.compiler = fake_xtensa_toolchain(self.work)
+        self.log = self.work / 'driver.log'
+        self.listing = {'verbose': str(LINK_SCRIPT_FIXTURES / 'ld_verbose.txt')}
+        self.warning = {'stderr': f'ld: {KEEP_DIAGNOSTIC} .xt.lit', **self.listing}
+
+    def configure(self, arch='xtensa', generator=None, build_name='build', component=COMPONENT,
+                  host_python=None, c_locale=False, elf_libs=''):
+        record = self.work / 'record.txt'
+        self.generator = generator or ('Ninja' if shutil.which('ninja') else 'Unix Makefiles')
+        self.build = self.work / build_name
+        # The interpreter that runs the helper; HOST_PYTHON names another one to check.
+        host_python = host_python or helper_python()
+        result = subprocess.run([
+            'cmake', '-G', self.generator, f'-DARCH={arch}', f'-DHOST_PYTHON={host_python}',
+            f'-DCMAKE_C_COMPILER={self.compiler}', f'-DELF_LOADER_DIR={component}',
+            f'-DRECORD_FILE={record}', f'-DELF_LIBS={elf_libs}',
+            '-S', str(LINK_SCRIPT_FIXTURES), '-B', str(self.build),
+        ], env=self.environment(c_locale=c_locale), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.log.exists(), 'the driver ran during configure')
+        return read_link_script_records(record)
+
+    def environment(self, c_locale=False, **behaviour):
+        """The environment of the build processes, with the driver's FAKE_GCC_* settings."""
+        environment = driver_environment(self.log, **behaviour)
+        return c_locale_environment(environment) if c_locale else environment
+
+    def require_ascii_locale(self):
+        """Skip unless the C locale makes the helper's Python write as ASCII, and so decode
+        what the tools print as ASCII too."""
+        encoding = subprocess.run([helper_python(), '-c', 'import sys; print(sys.stdout.encoding)'],
+                                  env=c_locale_environment(dict(os.environ)),
+                                  capture_output=True, text=True).stdout.strip()
+        name = encoding.lower().replace('-', '').replace('_', '')
+        if name not in ('ascii', 'usascii', 'ansix3.41968'):
+            self.skipTest(f'{helper_python()} writes as {encoding} in the C locale')
+
+    def build_images(self, targets=('elf', 'so'), c_locale=False, **behaviour):
+        self.log.write_text('')
+        result = subprocess.run(['cmake', '--build', str(self.build), '--target', *targets],
+                                env=self.environment(c_locale=c_locale, **behaviour),
+                                capture_output=True, text=True)
+        self.output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, self.output)
+        calls = [os.fsdecode(line).split('\t') for line in self.log.read_bytes().splitlines()]
+        self.queries = [args for args in calls if '-print-prog-name=ld' in args]
+        self.probes = [args for args in calls if '-Wl,--verbose' in args]
+        self.links = [args for args in calls if not any(
+            opt in args for opt in ('-print-prog-name=ld', '-Wl,--verbose', '-c'))]
+
+    def script(self, tag):
+        return self.build / 'elf_loader' / f'xtensa_{tag}.ld'
+
+    def timestamps(self):
+        return [(self.build / path).stat().st_mtime_ns for path in (
+            'elf_loader/xtensa_elf.json', 'elf_loader/xtensa_so.json',
+            'elf_loader_link_script.app.elf', 'elf_loader_link_script.so')]
+
+    def assert_links(self, derived):
+        self.assertEqual(len(self.links), 2, self.output)
+        by_output = {Path(args[args.index('-o') + 1]).suffix: args for args in self.links}
+        for tag, suffix in (('elf', '.elf'), ('so', '.so')):
+            args = by_output[suffix]
+            self.assertEqual(self.script(tag).is_file(), derived)
+            if derived:
+                option = args.index('-Xlinker')
+                self.assertEqual(args[option:option + 3], ['-Xlinker', '-T', '-Xlinker'])
+                self.assertEqual(Path(args[option + 3]).resolve(), self.script(tag).resolve())
+                self.assertGreater(option, args.index('-o'))
+            else:
+                self.assertNotIn('-Xlinker', args)
+
+    def assert_idle(self, **behaviour):
+        timestamps = self.timestamps()
+        self.build_images(**behaviour)
+        self.assertEqual(len(self.queries), 2)
+        self.assertEqual(self.probes, [])
+        self.assertEqual(self.links, [])
+        self.assertEqual(self.timestamps(), timestamps)
+
+    def test_link_commands_build_with_a_comma_in_the_script_path(self):
+        self.configure(build_name='build,with,commas')
+        self.build_images(**self.warning)
+        self.assert_links(derived=True)
+        self.assertNotIn(KEEP_DIAGNOSTIC, self.output)
+
+    def test_custom_elf_script_replaces_the_derived_script_in_an_existing_build(self):
+        custom = self.work / 'custom.ld'
+        custom.write_text('SECTIONS { .text 0x40000 : { *(.text*) } }\n')
+        self.configure()
+        self.build_images(targets=('elf',), **self.warning)
+        self.assertTrue(self.script('elf').is_file())
+
+        for option in (f'-Wl,-T,{custom}', f'-T{custom}', '-Ttext-segment',
+                       f'-Xlinker --script={custom}', f'-Wl,--scr={custom}',
+                       f'-Wl,-sc,{custom}', f'-Wl,--default-script={custom}',
+                       f'-Xlinker --default-scr={custom}', '@link.rsp'):
+            with self.subTest(option=option):
+                self.log.unlink()
+                self.configure(elf_libs=option)
+                self.build_images(targets=('elf',), **self.warning)
+                self.assertEqual(self.probes, [])
+                link, = self.links
+                user_args = option.split()
+                self.assertEqual(link[-2:], ['-o', 'elf_loader_link_script.app.elf'])
+                self.assertEqual(link[-len(user_args) - 2:-2], user_args)
+                self.assertFalse(self.script('elf').exists())
+                self.build_images(targets=('elf',), **self.warning)
+                self.assertEqual(self.links, [])
+
+        self.log.unlink()
+        self.configure()
+        self.build_images(targets=('elf',), **self.warning)
+        self.assertEqual(len(self.probes), 1)
+        self.assertEqual(len(self.links), 1)
+        self.assertTrue(self.script('elf').is_file())
+
+    def test_elf_address_options_keep_the_derived_script(self):
+        for option in ('-Wl,-Ttext=0x40000', '-Wl,-Ttext-segment=0x40000',
+                       '-Wl,-Trodata-segment=0x40000', '-Wl,-Tldata-segment,0x40000',
+                       '-Xlinker --Trodata-seg=0x40000'):
+            with self.subTest(option=option):
+                self.log.unlink(missing_ok=True)
+                self.configure(elf_libs=option)
+                self.build_images(targets=('elf',), **self.warning)
+                self.assertEqual(len(self.probes), 1)
+                link, = self.links
+                user_args = option.split()
+                output_index = link.index('-o')
+                self.assertEqual(link[output_index - len(user_args):output_index], user_args)
+                self.assertEqual(link[-4:], ['-Xlinker', '-T', '-Xlinker', str(self.script('elf'))])
+                self.assertNotIn(KEEP_DIAGNOSTIC, self.output)
+
+    @unittest.skipUnless(shutil.which('ninja'), 'ninja not installed')
+    def test_real_toolchain_honors_elf_layout_options(self):
+        compiler = (os.environ.get('XTENSA_ESP_ELF_GCC') or shutil.which('xtensa-esp-elf-gcc')
+                    or shutil.which('xtensa-esp32-elf-gcc'))
+        if not compiler:
+            self.skipTest('ESP Xtensa toolchain not installed')
+        self.compiler = Path(compiler)
+        ar = self.compiler.with_name(self.compiler.name.replace('-gcc', '-ar'))
+        readelf = self.compiler.with_name(self.compiler.name.replace('-gcc', '-readelf'))
+        custom = self.work / 'custom.ld'
+        custom.write_text('SECTIONS { .text 0x40000 : { *(.literal*) *(.text*) } }\n')
+        source = self.work / 'main.c'
+        source.write_text('int app_main(void) { return 42; }\n')
+        obj = self.work / 'main.o'
+        subprocess.run([compiler, '-c', '-fPIC', str(source), '-o', str(obj)], check=True)
+        for case, option in (('custom', f'-Wl,-T,{custom}'),
+                             ('short-script', f'-Wl,--scr={custom}'),
+                             ('short-default', f'-Wl,--default-scr={custom}'),
+                             ('section-address', '-Wl,-Ttext=0x40000')):
+            with self.subTest(option=option):
+                self.log.unlink(missing_ok=True)
+                self.configure(generator='Ninja', build_name=f'build-{case}', elf_libs=f'{option};{obj}')
+                # The standalone fixture supplies the link rule but does not build IDF's main archive.
+                archive = self.build / 'esp-idf/main/libmain.a'
+                archive.parent.mkdir(parents=True)
+                subprocess.run([str(ar), 'rc', str(archive)], check=True)
+                self.build_images(targets=('elf',))
+                image = self.build / 'elf_loader_link_script.app.elf'
+                report = subprocess.run([str(readelf), '-h', str(image)],
+                                        env=dict(os.environ, LC_ALL='C'), check=True,
+                                        capture_output=True, text=True).stdout
+                self.assertRegex(report, r'Entry point address:\s+0x40000\b')
+                self.assertNotIn(KEEP_DIAGNOSTIC, self.output)
+                if case != 'section-address':
+                    self.assertFalse(self.script('elf').exists())
+
+    def check_toolchain_symlink_switch(self, generator):
+        old = self.compiler.parent.parent
+        new = fake_xtensa_toolchain(self.work / 'new').parent.parent
+        for toolchain in (old, new):
+            for path in (toolchain / 'ld', toolchain / 'bin' / self.compiler.name):
+                os.utime(path, (1, 1))
+        alias = self.work / 'current'
+        alias.symlink_to(old, target_is_directory=True)
+        self.compiler = alias / 'bin' / self.compiler.name
+        self.configure(generator=generator)
+        self.build_images(**self.listing)
+        self.assert_links(derived=False)
+        self.assert_idle(**self.listing)
+
+        # Also switch between two toolchains that both use the derived script.
+        for toolchain, behaviour, derived in (
+                (new, self.warning, True), (old, self.warning, True), (new, self.listing, False)):
+            with self.subTest(toolchain=toolchain, derived=derived):
+                replacement = self.work / 'replacement'
+                replacement.symlink_to(toolchain, target_is_directory=True)
+                replacement.replace(alias)
+                self.build_images(**behaviour)
+                self.assertEqual(len(self.probes), 2)
+                self.assert_links(derived)
+                self.assertNotIn(KEEP_DIAGNOSTIC, self.output)
+                self.assert_idle(**behaviour)
+
+    @unittest.skipUnless(shutil.which('ninja'), 'ninja not installed')
+    def test_toolchain_symlink_switches_modes_with_ninja(self):
+        self.check_toolchain_symlink_switch('Ninja')
+
+    @unittest.skipUnless(shutil.which('make'), 'make not installed')
+    def test_toolchain_symlink_switches_modes_with_make(self):
+        self.check_toolchain_symlink_switch('Unix Makefiles')
+
+    def test_linker_update_switches_modes_in_the_same_build(self):
+        self.configure()
+        self.build_images(**self.listing)
+        self.assert_links(derived=False)
+
+        for behaviour, derived in ((self.warning, True), (self.listing, False)):
+            with self.subTest(derived=derived):
+                (self.compiler.parent.parent / 'ld').touch()
+                self.build_images(**behaviour)
+                self.assertEqual(len(self.probes), 2)
+                self.assert_links(derived)
+                self.assert_idle(**behaviour)
+
+    def test_independent_linker_symlink_switch(self):
+        alias = self.compiler.parent.parent / 'ld'
+        alias.unlink()
+        old = self.work / 'old-ld'
+        new = self.work / 'new-ld'
+        for path in (old, new):
+            path.touch()
+            os.utime(path, (1, 1))
+        alias.symlink_to(old)
+        self.configure()
+        for linker, behaviour, derived in (
+                (old, self.listing, False), (new, self.warning, True), (old, self.listing, False)):
+            with self.subTest(linker=linker):
+                replacement = self.work / 'replacement'
+                replacement.symlink_to(linker)
+                replacement.replace(alias)
+                self.build_images(**behaviour)
+                self.assertEqual(len(self.probes), 2)
+                self.assert_links(derived)
+                self.assert_idle(**behaviour)
+
+    def test_derived_script_reaches_both_link_commands(self):
+        component_alias = self.work / 'component-alias'
+        component_alias.symlink_to(COMPONENT, target_is_directory=True)
+        records = self.configure(component=component_alias)
+        self.build_images(**self.warning)
+        self.assert_links(derived=True)
+        rules = [args for args in records['add_custom_target'] if 'BYPRODUCTS' in args]
+        self.assertEqual(len(rules), 2)
+        for tag, rule, flag in zip(('elf', 'so'), rules, ('-e', '-static-libgcc')):
+            check_target = f'elf_loader_check_{tag}_linker'
+            self.assertIn(check_target, rule)
+            self.assertIn(flag, rule)
+            self.assertEqual(Path(rule[rule.index('check') + 3]).resolve(), LINK_SCRIPT_GENERATOR.resolve())
+            state = self.script(tag).with_suffix('.json').resolve()
+            self.assertEqual(Path(rule[rule.index('BYPRODUCTS') + 1]).resolve(), state)
+            link_rule, = (args for args in records['add_custom_command']
+                          if args[args.index('OUTPUT') + 1].endswith('.app.elf' if tag == 'elf' else '.so'))
+            self.assertEqual(Path(link_rule[link_rule.index('link') + 1]).resolve(), state)
+            deps = arguments_after(link_rule, 'DEPENDS', 'COMMENT')
+            self.assertIn(check_target, deps)
+            self.assertEqual(Path(deps[-1]).resolve(), state)
+        for args in records['idf_build_set_property']:
+            self.assertNotIn('-Xlinker', arguments_after(args, 'COMPILE_OPTIONS', 'APPEND'))
+
+    def test_riscv_target_is_not_probed(self):
+        self.configure(arch='riscv')
+        self.build_images()
+        self.assertEqual(self.queries, [])
+        self.assertEqual(self.probes, [])
+        self.assert_links(derived=False)
+        self.assertFalse((self.build / 'elf_loader').exists())
+
+    def test_failed_probe_clears_previous_derived_scripts(self):
+        self.configure()
+        self.build_images(**self.warning)
+        self.assert_links(derived=True)
+        (self.compiler.parent.parent / 'ld').touch()
+        self.build_images(cc_fail='probe.c:1:1: error: broken driver')
+        self.assertIn('probe-failed, compiling the probe object failed', self.output)
+        self.assertIn('broken driver', self.output)
+        self.assert_links(derived=False)
+
+    def test_unparsable_script_keeps_both_link_commands(self):
+        listing = self.work / 'listing.txt'
+        listing.write_text((LINK_SCRIPT_FIXTURES / 'ld_verbose.txt').read_text().replace(
+            'using internal linker script:\n', ''))
+        self.configure()
+        self.build_images(**{**self.warning, 'verbose': str(listing)})
+        self.assertIn('unparsable, the linker listing has no built-in script', self.output)
+        self.assert_links(derived=False)
+
+    def test_unidentified_linker_is_probed_each_time(self):
+        other_bin = self.work / 'other-bin'
+        other_bin.mkdir()
+        other_linker = other_bin / 'ld'
+        other_linker.write_text('#!/bin/sh\nexit 0\n')
+        other_linker.chmod(0o755)
+
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join((str(other_bin), os.environ['PATH']))):
+            self.configure()
+            behaviour = {**self.warning, 'ld_name': 'ld'}
+            self.build_images(**behaviour)
+            self.assert_links(derived=True)
+            timestamps = self.timestamps()
+            self.build_images(**behaviour)
+            self.assertEqual(len(self.probes), 2)
+            self.assertEqual(self.links, [])
+            self.assertEqual(self.timestamps(), timestamps)
+
+    def check_python_before_3_8(self, version):
+        python = old_python_driver(self.work, version)
+        self.configure(host_python=python)
+        self.build_images(**self.warning)
+        self.assert_links(derived=True)
+        self.assert_idle(**self.warning)
+
+        # A failing probe removes the script left by the previous one.
+        (self.compiler.parent.parent / 'ld').touch()
+        self.build_images(cc_fail='probe.c:1:1: error: broken driver')
+        self.assertIn('probe-failed, compiling the probe object failed', self.output)
+        self.assert_links(derived=False)
+
+    def test_helper_runs_with_the_python_3_6_interfaces(self):
+        """The Python of ESP-IDF 4.4.3: no run(capture_output=..., text=...), no
+        unlink(missing_ok=True) and no shlex.join()."""
+        self.check_python_before_3_8('3.6')
+
+    def test_helper_runs_with_the_python_3_7_interfaces(self):
+        """The Python of ESP-IDF 5.0 and 5.1: no unlink(missing_ok=True), no shlex.join()."""
+        self.check_python_before_3_8('3.7')
+
+    def test_c_locale_reads_a_linker_below_a_non_ascii_path(self):
+        """In the C locale the helper decodes what the driver prints as ASCII; the
+        linker path of a toolchain below such a directory is not."""
+        self.require_ascii_locale()
+        self.compiler = fake_xtensa_toolchain(self.work / 'legacy-工具')
+        self.configure(c_locale=True)
+        self.build_images(c_locale=True, **self.listing)
+        self.assert_links(derived=False)
+        self.assertIn('elf_loader: using the built-in Xtensa linker script (the linker kept silent)',
+                      self.output)
+        # The linker was identified by its bytes: nothing is probed or linked again.
+        self.assert_idle(c_locale=True, **self.listing)
+
+    def test_c_locale_logs_a_derived_script_below_a_non_ascii_path(self):
+        """The same locale keeps the helper from printing that path. The script choice
+        and the diagnostic of a later failed probe must reach the log anyway."""
+        self.require_ascii_locale()
+        self.configure(build_name='build-构建', c_locale=True)
+        self.build_images(c_locale=True, **self.warning)
+        self.assert_links(derived=True)
+        for tag in ('elf', 'so'):
+            self.assertRegex(self.output, f'elf_loader: using .*xtensa_{tag}\\.ld without KEEP\\(\\) on '
+                                          '\\.xt\\.insn, \\.xt\\.lit, \\.xt\\.prop')
+        self.assert_idle(c_locale=True, **self.warning)
+
+        (self.compiler.parent.parent / 'ld').touch()
+        self.build_images(c_locale=True, cc_fail=f'{self.build}/probe.c:1:1: error: broken driver')
+        self.assertIn('warning: elf_loader: using the built-in Xtensa linker script: probe-failed, '
+                      'compiling the probe object failed (exit 1): ', self.output)
+        self.assertIn('/probe.c:1:1: error: broken driver', self.output)
+        self.assertNotIn('Traceback', self.output)
+        self.assert_links(derived=False)
+
+    def test_c_locale_reports_a_probe_that_did_not_run(self):
+        """What the probe process itself prints is not decoded away either: the build
+        goes on with the built-in script."""
+        self.require_ascii_locale()
+        state = self.work / 'build-构建' / 'xtensa_elf.json'
+        state.parent.mkdir()
+        cmake = self.work / 'cmake'
+        cmake.write_bytes(os.fsencode(f'#!/bin/sh\necho "CMake Error: cannot write {state}" >&2\nexit 1\n'))
+        cmake.chmod(0o755)
+        python = helper_python()
+        checked = subprocess.run(
+            [python, str(LINK_SCRIPT_HELPER), 'check', str(state), str(cmake),
+             str(LINK_SCRIPT_GENERATOR), str(self.compiler), *ELF_IMAGE_FLAGS.split()],
+            env=self.environment(c_locale=True), capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn('warning: elf_loader: Xtensa linker probe did not run (1): '
+                      'CMake Error: cannot write ', checked.stderr)
+        self.assertIn('xtensa_elf.json', checked.stderr)
+        self.assertNotIn('Traceback', checked.stderr)
+        self.assertEqual(json.loads(state.read_text())['mode'], 'probe-failed')
+        self.assertFalse(state.with_suffix('.ld').exists())
+
+        image = self.work / 'app.elf'
+        linked = subprocess.run(
+            [python, str(LINK_SCRIPT_HELPER), 'link', str(state), str(self.compiler), '-o', str(image)],
+            env=self.environment(c_locale=True), capture_output=True, text=True)
+        self.assertEqual((linked.returncode, linked.stderr), (0, ''), linked.stderr)
+        self.assertEqual(image.read_bytes(), b'\x7fELF')
+
+    def test_damaged_and_missing_derived_scripts_are_restored_for_their_image(self):
+        self.configure()
+        self.build_images(**self.warning)
+        for tag, output in (('elf', 'elf_loader_link_script.app.elf'),
+                            ('so', 'elf_loader_link_script.so')):
+            script = self.script(tag)
+            original = script.read_bytes()
+            for damage in ('edit', 'delete'):
+                with self.subTest(tag=tag, damage=damage):
+                    if damage == 'edit':
+                        script.write_text('invalid linker script\n')
+                    else:
+                        script.unlink()
+                    self.build_images(**self.warning)
+                    self.assertEqual(len(self.probes), 1)
+                    link, = self.links
+                    self.assertIn(output, link)
+                    self.assertEqual(script.read_bytes(), original)
+                    self.assert_idle(**self.warning)
+
+    def test_invalid_state_reports_a_build_error_and_check_repairs_it(self):
+        self.configure()
+        self.build_images(**self.warning)
+        state = self.script('elf').with_suffix('.json')
+        for invalid in (None, '{', '[]', '{}'):
+            with self.subTest(state=invalid):
+                if invalid is None:
+                    state.unlink()
+                else:
+                    state.write_text(invalid)
+                result = subprocess.run(
+                    [helper_python(), str(LINK_SCRIPT_HELPER), 'link', str(state), str(self.compiler)],
+                    env=self.environment(), capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f'{state}; rerun the build', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.build_images(**self.warning)
+                self.assertEqual(len(self.probes), 1)
+                self.assertEqual(json.loads(state.read_text())['mode'], 'applied')
 
 
 if __name__ == '__main__':
