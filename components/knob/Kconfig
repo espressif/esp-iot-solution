@@ -27,5 +27,10 @@ menu "IOT Knob"
         default -1000
         help
             "The lowest number that can be counted by the knob"
-
+            
+    config KNOB_POWER_SAVE_INACTIVE_TIME_MS
+        int "KNOB POWER SAVE INACTIVE TIME (MS)"
+        default 0
+        help
+            "Time to wait before entering power save mode"
 endmenu

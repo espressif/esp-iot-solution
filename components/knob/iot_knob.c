@@ -71,6 +71,7 @@ static portMUX_TYPE s_pending_wake_mux = portMUX_INITIALIZER_UNLOCKED;
 #define DEBOUNCE_TICKS    CONFIG_KNOB_DEBOUNCE_TICKS
 #define HIGH_LIMIT        CONFIG_KNOB_HIGH_LIMIT
 #define LOW_LIMIT         CONFIG_KNOB_LOW_LIMIT
+#define INACTIVE_TICKS    (CONFIG_KNOB_POWER_SAVE_INACTIVE_TIME_MS / TICKS_INTERVAL)
 
 static void knob_handler(knob_dev_t *knob)
 {
@@ -207,6 +208,7 @@ static void knob_handler(knob_dev_t *knob)
 
 static void knob_cb(void *args)
 {
+    static uint32_t inactive_ticks = 0;
     knob_dev_t *target;
     bool enter_power_save_flag = true;
     uint64_t pending_wake_disable;
@@ -238,21 +240,26 @@ static void knob_cb(void *args)
         }
     }
     if (enter_power_save_flag) {
-        /*!< Stop esp timer for power save */
-        if (s_is_timer_running) {
-            esp_timer_stop(s_knob_timer_handle);
-            s_is_timer_running = false;
-        }
-        for (target = s_head_handle; target; target = target->next) {
-            if (target->enable_power_save && target->hal) {
-                target->hal->wake_up_control((uint32_t)target->encoder_a, !target->encoder_a_level, true);
-                target->hal->wake_up_control((uint32_t)target->encoder_b, !target->encoder_b_level, true);
-                target->hal->set_intr((uint32_t)target->encoder_a, !(target->encoder_a_level == 0) ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-                target->hal->set_intr((uint32_t)target->encoder_b, !(target->encoder_b_level == 0) ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-                target->hal->intr_control((uint32_t)(target->encoder_a), true);
-                target->hal->intr_control((uint32_t)(target->encoder_b), true);
+        if (++inactive_ticks > INACTIVE_TICKS) {
+            inactive_ticks = 0;
+            /*!< Stop esp timer for power save */
+            if (s_is_timer_running) {
+                esp_timer_stop(s_knob_timer_handle);
+                s_is_timer_running = false;
+            }
+            for (target = s_head_handle; target; target = target->next) {
+                if (target->enable_power_save && target->hal) {
+                    target->hal->wake_up_control((uint32_t)target->encoder_a, !target->encoder_a_level, true);
+                    target->hal->wake_up_control((uint32_t)target->encoder_b, !target->encoder_b_level, true);
+                    target->hal->set_intr((uint32_t)target->encoder_a, !(target->encoder_a_level == 0) ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+                    target->hal->set_intr((uint32_t)target->encoder_b, !(target->encoder_b_level == 0) ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+                    target->hal->intr_control((uint32_t)(target->encoder_a), true);
+                    target->hal->intr_control((uint32_t)(target->encoder_b), true);
+                }
             }
         }
+    } else {
+        inactive_ticks = 0;
     }
 }
 

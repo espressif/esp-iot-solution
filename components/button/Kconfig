@@ -52,4 +52,10 @@ menu "IoT Button"
         help
             "Number of samples per scan"
 
+    config BUTTON_POWER_SAVE_INACTIVE_TIME_MS
+        int "BUTTON POWER SAVE INACTIVE TIME (MS)"
+        default 0
+        help
+            "Time to wait before entering power save mode"
+
 endmenu
