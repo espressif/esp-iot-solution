@@ -733,6 +733,9 @@
 .patterns-example_display_lcd_rgb_avoid_tearing: &patterns-example_display_lcd_rgb_avoid_tearing
   - "examples/display/lcd/rgb_avoid_tearing/**/*"
 
+.patterns-example_display_lcd_rgb_parlio_vsync: &patterns-example_display_lcd_rgb_parlio_vsync
+  - "examples/display/lcd/rgb_parlio_vsync/**/*"
+
 .patterns-example_display_gui_lvgl_present_benchmark: &patterns-example_display_gui_lvgl_present_benchmark
   - "examples/display/gui/lvgl_present_benchmark/**/*"
   - "examples/display/gui/common/hw_init/**/*"
@@ -1522,6 +1525,16 @@
       changes: *patterns-components_display_lcd_esp_lcd_panel_io_additions
     - <<: *if-dev-push
       changes: *patterns-example_display_lcd_rgb_avoid_tearing
+
+.rules:build:example_display_lcd_rgb_parlio_vsync:
+  rules:
+    - <<: *if-protected
+    - <<: *if-label-build
+    - <<: *if-trigger-job
+    - <<: *if-dev-push
+      changes: *patterns-build_system
+    - <<: *if-dev-push
+      changes: *patterns-example_display_lcd_rgb_parlio_vsync
 
 .rules:build:example_display_gui_lvgl_present_benchmark:
   rules:
