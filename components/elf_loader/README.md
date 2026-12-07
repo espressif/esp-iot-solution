@@ -288,6 +288,36 @@ Linking lib.so completed
 [100%] Built target so
 ```
 
+### Xtensa linker script
+
+`project_elf()` and `project_so()` use the toolchain's built-in shared linker
+script by default. The script retains the unreferenced Xtensa property tables
+(`.xt.insn`, `.xt.lit`, `.xt.prop`) with `KEEP()`. Newer Xtensa linkers mark the
+tables of live code themselves and report `KEEP should not be used for Xtensa property
+section` while the script still does; older linkers depend on `KEEP()` and stay silent.
+
+Before linking an Xtensa image, the build checks the resolved compiler and linker,
+including changes made by switching a toolchain symlink. On the first build or when
+the tools or probe inputs change, it links a small probe with the image's link flags and
+`LC_ALL=C`. Only when the linker reports that diagnostic, the built-in script is written
+to `build/elf_loader/xtensa_<image>.ld` with `KEEP()` removed from those three output
+sections, and the linker receives `-T` and the script path as separate arguments. The
+build regenerates a changed or deleted script before relinking its image. If the
+tools and inputs stay the same, the check leaves the image up to date. With a custom
+script passed through `ELF_LIBS` (for example, `-Wl,-T,custom.ld`), `project_elf()`
+uses the supplied script and skips the probe. Links using response files also skip
+the probe because those files can select a script. Silent linkers and RISC-V targets
+use the built-in script. A failed probe or an unusable listing also keeps the built-in
+script and emits a build warning. The probe log is kept in
+`build/elf_loader/xtensa_<image>.probe/probe.log`.
+
+The check runs on the Python that runs `idf.py` and on the CMake of the build. It needs
+no more than Python 3.6, the Python of ESP-IDF 4.4.3, and its probe script no more than
+CMake 3.12, so neither becomes a new requirement of the component. It also runs in the
+C locale of an image without `LANG`, where Python works in ASCII: the linker path is
+read in the bytes of the toolchain directory, and a log line names a path outside ASCII
+as those bytes, or as `\uXXXX` escapes when the locale cannot represent them.
+
 ### C++ ELF startup and shutdown
 
 An ELF application built with `project_elf()` can contain C++ static/global
