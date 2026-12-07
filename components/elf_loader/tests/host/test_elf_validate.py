@@ -1112,6 +1112,29 @@ int main(void) {
         ], check=True)
         subprocess.run([str(output)], check=True)
 
+    def test_section_end_relative_relocation(self):
+        for cache_offset in (False, True):
+            with self.subTest(cache_offset=cache_offset):
+                output = Path(self.build.name) / f'test_section_end_{cache_offset}'
+                flags = ['-DCONFIG_ELF_LOADER_CACHE_OFFSET=1'] if cache_offset else []
+                subprocess.run([
+                    os.environ.get('CC', 'cc'),
+                    '-std=c11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror',
+                    '-Wno-pointer-to-int-cast', '-Wno-int-to-pointer-cast',
+                    '-Wno-format', '-Wno-unused-variable', '-Wno-unused-parameter',
+                    '-Wno-unused-but-set-variable', '-Wno-sign-compare',
+                    '-ffunction-sections', '-fdata-sections', HOST_GC_LINKER_FLAG,
+                    '-DCONFIG_IDF_TARGET_ARCH_XTENSA=1',
+                    '-DCONFIG_ELF_LOADER_BUS_ADDRESS_MIRROR=1', *flags,
+                    '-I', str(COMPONENT / 'tests/host/include'),
+                    '-I', str(COMPONENT / 'include'),
+                    str(COMPONENT / 'tests/host/test_section_end.c'),
+                    str(COMPONENT / 'src/esp_elf_validate.c'),
+                    str(COMPONENT / 'src/arch/esp_elf_xtensa.c'),
+                    '-o', str(output),
+                ], check=True)
+                subprocess.run([str(output)], check=True)
+
     def test_xtensa_relocation_mapping_and_bounds(self):
         output = Path(self.build.name) / 'test_xtensa_relocate'
         subprocess.run([

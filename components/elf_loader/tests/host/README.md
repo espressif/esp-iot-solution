@@ -28,12 +28,26 @@ with `CONFIG_ELF_DYNAMIC_LOAD_SHARED_OBJECT` both on and off (#789); Xtensa
 `.got.loc` allocation and PLT literal relocation without remapping intervening
 `.rodata` (#686), including an optional test which cross-builds a real
 four-import Xtensa shared library, validates it and runs the actual ELF loader
-and relocation loop without executing target code; and C++ callback ordering,
+and relocation loop without executing target code; C++ callback ordering,
 legacy `.ctors`/`.dtors`, one-time initialization, and validation of malformed
-callback arrays (#796). These checks run with the Xtensa and RISC-V host
-configurations. The host Python runner selects the appropriate GNU or macOS
-linker option for dead-section removal. ESP32-S2 MMU span arithmetic is also
-tested for unaligned allocation bases and multi-page executable pools.
+callback arrays (#796); and one-past-the-end section addresses in
+`R_XTENSA_RELATIVE` relocations (#854). The #854 checks run the real Xtensa
+section loader, relocation loop and Xtensa handler through both
+`esp_elf_relocate()` and `esp_elf_relocate_source()`, with and without the
+cache-offset alias, and cover empty and adjacent sections, `.text` alignment
+padding, true `.text` ends, non-text ends that coincide with the physical
+`.text` base, and unmappable values that must fail without overwriting the
+relocation word. They also check that a non-empty section with
+`addr == 0` is treated as not loaded, that a `.text`-defined `_etext`
+relocated by GLOB_DAT/JMP_SLOT keeps the instruction-bus alias at the section
+end for both a gap and an exactly adjacent next section, and that a `.got.loc`
+immediately after `.text` keeps its first byte on the data bus for
+GLOB_DAT/JMP_SLOT even though that byte shares `.text`'s one-past-end address.
+The RISC-V host configuration
+separately covers the segment mapper's one-past-the-end address. The host Python runner
+selects the appropriate GNU or macOS linker option for dead-section removal.
+ESP32-S2 MMU span arithmetic is also tested for unaligned allocation bases and
+multi-page executable pools.
 
 Lifecycle tests cover explicit finalization, idempotence, legacy sentinels, never-executed images, finalized-image rejection and reentrancy. Allocation and MMU checks verify retention until deinitialization. `idf_runtime` covers the two-phase lifecycle on ESP32-S3 and ESP32-P4 hardware.
 

@@ -239,15 +239,35 @@ int main(void)
     assert(esp_elf_map_sym(&got_elf, 0x1040) == (uintptr_t)(got_elf.ptext + 0x40));
     assert(esp_elf_map_sym(&got_elf, 0x1020) == got_elf.sec[ELF_SEC_RODATA].addr);
     assert(esp_elf_map_sym(&got_elf, 0x1020) != (uintptr_t)(got_elf.ptext + 0x20));
-    assert(esp_elf_map_sym(&got_elf, 0x1030) == 0);
-    assert(esp_elf_map_sym(&got_elf, 0x104c) == 0);
+    assert(esp_elf_map_sym(&got_elf, 0x1010) == (uintptr_t)(got_elf.ptext + 0x10));
+    assert(esp_elf_map_sym(&got_elf, 0x1030) ==
+           got_elf.sec[ELF_SEC_RODATA].addr + 0x10);
+    assert(esp_elf_map_sym(&got_elf, 0x104c) ==
+           got_elf.sec[ELF_SEC_GOT_LOC].addr + sizeof(got_image.got_loc));
+    assert(esp_elf_map_sym(&got_elf, 0x1011) == 0);
+    assert(esp_elf_map_sym(&got_elf, 0x1031) == 0);
+    assert(esp_elf_map_sym(&got_elf, 0x104d) == 0);
     assert(memcmp((const void *)got_elf.sec[ELF_SEC_RODATA].addr,
                   got_image.rodata, sizeof(got_image.rodata)) == 0);
     /* R_XTENSA_RELATIVE (type 5) must be able to write a .got.loc word. */
     elf32_rela_t rela = { .info = ELF_R_INFO(0, 5), .offset = 0x1040 };
-    assert(esp_elf_arch_relocate(&got_elf, &rela, NULL, 0) == 0);
+    assert(esp_elf_arch_relocate(&got_elf, &rela, NULL, 0, -1) == 0);
     assert(((uint32_t *)(void *)(got_elf.ptext + 0x40))[0] ==
            (uint32_t)got_elf.sec[ELF_SEC_RODATA].addr);
+
+    /* A relative relocation value equal to the end of .rodata must map to
+     * rodata.addr + rodata.size instead of being replaced with zero. */
+    ((uint32_t *)(void *)(got_elf.ptext + 0x40))[1] = 0x1030;
+    rela.offset = 0x1044;
+    assert(esp_elf_arch_relocate(&got_elf, &rela, NULL, 0, -1) == 0);
+    assert(((uint32_t *)(void *)(got_elf.ptext + 0x40))[1] ==
+           (uint32_t)(got_elf.sec[ELF_SEC_RODATA].addr + 0x10));
+
+    /* An unmappable relative value must fail without modifying the word. */
+    ((uint32_t *)(void *)(got_elf.ptext + 0x40))[2] = 0x2000;
+    rela.offset = 0x1048;
+    assert(esp_elf_arch_relocate(&got_elf, &rela, NULL, 0, -1) == -EINVAL);
+    assert(((uint32_t *)(void *)(got_elf.ptext + 0x40))[2] == 0x2000);
     esp_elf_deinit(&got_elf);
 
     /* A non-word-aligned .text and .got.loc must be padded safely without
@@ -257,6 +277,9 @@ int main(void)
     esp_elf_t partial = {0};
     assert(call_load_section(&partial, (const uint8_t *)&got_image) == 0);
     assert(partial.text_alloc_size == 0x48);
+    assert(partial.sec[ELF_SEC_TEXT].size == 3);
+    assert(esp_elf_map_sym(&partial, 0x1003) == (uintptr_t)(partial.ptext + 3));
+    assert(esp_elf_map_sym(&partial, 0x1004) == 0);
     assert(memcmp(partial.ptext, got_image.text, 3) == 0);
     assert(partial.ptext[3] == 0);
     assert(memcmp(partial.ptext + 0x40, got_image.got_loc, 7) == 0);
