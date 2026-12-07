@@ -1,5 +1,9 @@
 # ChangeLog
 
+## v0.8.0~1 (2026-12-07)
+
+* Update the ESP32-P4 PPA rotation patch and ESP-IDF compatibility guidance.
+
 ## v0.8.0 (2026-11-23)
 
 * Use pull-based `lv_tick_set_cb()` on LVGL v9 to eliminate periodic `esp_timer` interrupts while preserving pause/resume tick freeze semantics (LVGL v8 retains the periodic timer).

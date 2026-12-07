@@ -802,40 +802,9 @@ esp_lv_adapter_deinit();
 - **ESP-IDF**：>= 5.5.5
 - **LVGL**：>= 8, < 10（支持 v8 和 v9）
 
-### ESP-IDF 补丁说明
+### ESP32-P4 PPA 旋转
 
-#### PPA 卡死问题修复（ESP32-P4）
-
-如果您在 ESP32-P4 上使用 `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` 模式并启用屏幕旋转时遇到画面卡死问题，需要应用以下补丁：
-
-**适用版本**：ESP-IDF `tags/v6.0` (commit `662a3be354759d9487bf4b1a629fadb766cb1800`)
-
-**补丁文件**：`0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch`
-
-**应用方法**：
-
-在 ESP-IDF 仓库根目录下执行：
-
-```bash
-cd $IDF_PATH
-git apply /path/to/esp_lvgl_adapter/0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch
-```
-
-**问题说明**：
-- 该补丁修复了 ESP32-P4 在 `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` 模式下使能旋转时，PPA 硬件加速导致画面卡死的问题
-- 仅影响同时满足以下条件的场景：
-  - 使用 ESP32-P4 芯片
-  - 使用 `TRIPLE_PARTIAL` 防撕裂模式
-  - 启用了屏幕旋转（90°/270°）
-- 其他配置组合或芯片不需要此补丁
-
-**验证补丁是否已应用**：
-
-检查 `components/esp_driver_ppa/src/ppa_srm.c` 文件中是否包含以下代码：
-
-```c
-ppa_ll_srm_bypass_mb_order(platform->hal.dev, true);
-```
+在 ESP32-P4 上使用 PPA 进行 90° 或 270° 屏幕旋转时，推荐使用 [ESP-IDF v6.1.1](https://github.com/espressif/esp-idf/releases/tag/v6.1.1) 或其他包含 SRM 旋转修复的版本。固定使用旧版本的项目可参阅 [补丁适用版本及用法](README.md#esp32-p4-ppa-rotation)。
 
 ---
 

@@ -820,39 +820,14 @@ esp_lv_adapter_deinit();
 - **ESP-IDF**: >= 5.5.5
 - **LVGL**: >= 8, < 10 (v8/v9 supported)
 
-### ESP-IDF Patches
+### ESP32-P4 PPA Rotation
 
-#### PPA Freeze Fix (ESP32-P4)
+For 90° or 270° display rotation using PPA on ESP32-P4, use [ESP-IDF v6.1.1](https://github.com/espressif/esp-idf/releases/tag/v6.1.1) or another release that includes the [SRM rotation fix](https://github.com/espressif/esp-idf/commit/469aa16c3502c6860dbc70511dcb2f922bc6c57d).
 
-If you encounter display freeze when using `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` mode with screen rotation enabled on ESP32-P4, you need to apply the following patch:
+For projects pinned to `v5.5.5`, `v5.5.6`, `v6.0` through `v6.0.3`, or `v6.1`, apply the [bundled patch](0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch) in the ESP-IDF checkout.
 
-**Target Version**: ESP-IDF `tags/v6.0` (commit `662a3be354759d9487bf4b1a629fadb766cb1800`)
-
-**Patch File**: `0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch`
-
-**How to Apply**:
-
-In your ESP-IDF repository root directory:
-
-```bash
-cd $IDF_PATH
-git apply /path/to/esp_lvgl_adapter/0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch
-```
-
-**Issue Description**:
-- This patch fixes a display freeze issue on ESP32-P4 when using `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` mode with rotation enabled, caused by PPA hardware acceleration
-- Only affects scenarios that meet ALL of the following conditions:
-  - Using ESP32-P4 chip
-  - Using `TRIPLE_PARTIAL` tear avoidance mode
-  - Screen rotation enabled (90°/270°)
-- Not required for other configuration combinations or chips
-
-**Verify Patch Applied**:
-
-Check if `components/esp_driver_ppa/src/ppa_srm.c` contains the following code:
-
-```c
-ppa_ll_srm_bypass_mb_order(platform->hal.dev, true);
+```sh
+git -C "$IDF_PATH" apply /path/to/0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch
 ```
 
 ---
