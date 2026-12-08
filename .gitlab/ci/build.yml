@@ -630,6 +630,16 @@ build_example_display_lcd_rgb_avoid_tearing:
   variables:
     EXAMPLE_DIR: examples/display/lcd/rgb_avoid_tearing
 
+build_example_display_lcd_rgb_parlio_vsync:
+  extends:
+    - .build_examples_template
+    - .rules:build:example_display_lcd_rgb_parlio_vsync
+  variables:
+    IMAGE: espressif/idf:release-v6.1
+    EXAMPLE_DIR: examples/display/lcd/rgb_parlio_vsync
+    IDF_TARGET: esp32s31
+    EXAMPLE_APPEND_ARGS: "-t esp32s31"
+
 build_example_display_gui_lvgl_dummy_draw:
   extends:
     - .build_examples_template
