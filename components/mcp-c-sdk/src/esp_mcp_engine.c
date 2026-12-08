@@ -124,10 +124,10 @@ static void esp_mcp_req_id_unlock(esp_mcp_t *mcp)
 
 static esp_err_t esp_mcp_emit_message(esp_mcp_t *mcp, const char *session_id, const char *jsonrpc_message)
 {
-    if (!mcp || !mcp->mgr_ctx || !jsonrpc_message) {
+    if (!mcp || !mcp->mgr_handle || !jsonrpc_message) {
         return ESP_ERR_INVALID_ARG;
     }
-    return esp_mcp_mgr_emit_message((esp_mcp_mgr_handle_t)mcp->mgr_ctx, session_id, jsonrpc_message);
+    return esp_mcp_mgr_emit_message(mcp->mgr_handle, session_id, jsonrpc_message);
 }
 
 static int esp_mcp_log_level_rank(const char *level)
@@ -184,7 +184,7 @@ static const char *esp_mcp_normalize_log_level(const char *level)
 
 static void esp_mcp_handle_elicitation_complete_notification(esp_mcp_t *mcp, const cJSON *params)
 {
-    if (!mcp || !params || !cJSON_IsObject(params) || !mcp->mgr_ctx) {
+    if (!mcp || !params || !cJSON_IsObject(params) || !mcp->mgr_handle) {
         return;
     }
 
@@ -232,7 +232,7 @@ static void esp_mcp_handle_elicitation_complete_notification(esp_mcp_t *mcp, con
         return;
     }
 
-    (void)esp_mcp_mgr_perform_handle((esp_mcp_mgr_handle_t)mcp->mgr_ctx,
+    (void)esp_mcp_mgr_perform_handle(mcp->mgr_handle,
                                      (const uint8_t *)bridged_json,
                                      (uint16_t)bridged_len);
     cJSON_free(bridged_json);
@@ -4751,8 +4751,8 @@ static esp_err_t esp_mcp_parse_json_message(esp_mcp_t *mcp, const cJSON *json)
                     cJSON_free(resp_json);
                     return ESP_ERR_INVALID_SIZE;
                 }
-                if (mcp->mgr_ctx) {
-                    (void)esp_mcp_mgr_perform_handle((esp_mcp_mgr_handle_t)mcp->mgr_ctx, (const uint8_t *)resp_json, (uint16_t)rlen);
+                if (mcp->mgr_handle) {
+                    (void)esp_mcp_mgr_perform_handle(mcp->mgr_handle, (const uint8_t *)resp_json, (uint16_t)rlen);
                 }
                 cJSON_free(resp_json);
             }
@@ -4877,8 +4877,8 @@ static esp_err_t esp_mcp_parse_json_message(esp_mcp_t *mcp, const cJSON *json)
                         snprintf(mcp->cancelled_request_id, sizeof(mcp->cancelled_request_id), "%d", rid->valueint);
                         snprintf(cancel_req_id, sizeof(cancel_req_id), "%d", rid->valueint);
                     }
-                    if (cancel_req_id[0] && mcp->mgr_ctx) {
-                        (void)esp_mcp_mgr_cancel_pending_request((esp_mcp_mgr_handle_t)mcp->mgr_ctx,
+                    if (cancel_req_id[0] && mcp->mgr_handle) {
+                        (void)esp_mcp_mgr_cancel_pending_request(mcp->mgr_handle,
                                                                  cancel_req_id,
                                                                  mcp->request_session_id[0] ? mcp->request_session_id : NULL);
                     }
@@ -5347,7 +5347,7 @@ static esp_err_t esp_mcp_emit_server_request_with_request_id(esp_mcp_t *mcp,
     const esp_mcp_session_state_t *session_state = NULL;
     ESP_RETURN_ON_FALSE(mcp && method, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
     ESP_RETURN_ON_FALSE(request_id && request_id[0], ESP_ERR_INVALID_ARG, TAG, "Invalid request id");
-    ESP_RETURN_ON_FALSE(mcp->mgr_ctx, ESP_ERR_INVALID_STATE, TAG, "Manager context not set");
+    ESP_RETURN_ON_FALSE(mcp->mgr_handle, ESP_ERR_INVALID_STATE, TAG, "Manager context not set");
     ESP_RETURN_ON_ERROR(esp_mcp_parse_request_capability_hints(params_json, &hints), TAG, "Invalid params_json");
     esp_mcp_session_state_t session_snapshot = {0};
     session_state = esp_mcp_copy_session_state(mcp, session_id, &session_snapshot) ? &session_snapshot : NULL;
@@ -5413,7 +5413,7 @@ static esp_err_t esp_mcp_emit_server_request_with_request_id(esp_mcp_t *mcp,
         return ret;
     }
     if (cb) {
-        ret = esp_mcp_mgr_track_pending_request((esp_mcp_mgr_handle_t)mcp->mgr_ctx,
+        ret = esp_mcp_mgr_track_pending_request(mcp->mgr_handle,
                                                 request_id,
                                                 session_id,
                                                 method,
@@ -5436,7 +5436,7 @@ static esp_err_t esp_mcp_emit_server_request_with_request_id(esp_mcp_t *mcp,
         }
     }
     if (ret != ESP_OK && cb) {
-        (void)esp_mcp_mgr_cancel_pending_request((esp_mcp_mgr_handle_t)mcp->mgr_ctx, request_id, session_id);
+        (void)esp_mcp_mgr_cancel_pending_request(mcp->mgr_handle, request_id, session_id);
     }
     cJSON_free(request_json);
     if (ret == ESP_OK && out_request_id && out_request_id_len > 0) {

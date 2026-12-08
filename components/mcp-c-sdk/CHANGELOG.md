@@ -1,5 +1,11 @@
 # ChangeLog
 
+## [v2.2.1]
+
+### Fixed
+
+- Prevent pointer truncation in MCP manager and transport handles on 64-bit Linux. Keep the `uint32_t` handle types on 32-bit targets for source and ABI compatibility.
+
 ## [v2.2.0]
 
 ### Added

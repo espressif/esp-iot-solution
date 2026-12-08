@@ -26,7 +26,11 @@ extern "C" {
  * the MCP protocol over various transport layers (HTTP, BLE, etc.).
  * Created by esp_mcp_mgr_init() and used for all subsequent MCP transport operations.
  */
+#if UINTPTR_MAX > UINT32_MAX
+typedef uintptr_t esp_mcp_mgr_handle_t;
+#else
 typedef uint32_t esp_mcp_mgr_handle_t;
+#endif
 
 /**
  * @brief MCP transport handle type
@@ -35,7 +39,11 @@ typedef uint32_t esp_mcp_mgr_handle_t;
  * A transport defines how MCP protocol messages are transmitted (e.g., HTTP, BLE).
  * Created by the transport's new() function and used for transport-specific operations.
  */
+#if UINTPTR_MAX > UINT32_MAX
+typedef uintptr_t esp_mcp_transport_handle_t;
+#else
 typedef uint32_t esp_mcp_transport_handle_t;
+#endif
 
 /**
  * @brief Response callback type for outbound requests
