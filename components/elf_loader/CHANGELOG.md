@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+* Map an address exactly one past an unambiguous loaded-section end to
+  `sec.addr + sec.size`, so `R_XTENSA_RELATIVE` relocations of end iterators
+  and `arr + N` pointers stay valid. A section starting at the same virtual
+  address still wins; the preceding section's end is inherently ambiguous in
+  an address-only relative relocation. Keep the ELF `.text` range for mapping
+  and use the word-aligned span only for the executable allocation and cache
+  operations. `GLOB_DAT` / `JMP_SLOT` now choose the bus from the section that
+  defines the symbol, so a `.text` end keeps the instruction-bus alias while a
+  following `.got.loc` start that shares that address keeps its data-bus
+  address. Fail the relocation with `-EINVAL`
+  when the in-place address cannot be mapped instead of writing a null
+  pointer (#854).
 * Add `g_esp_elf_static_symbol_registry` so host tooling can inspect which compiled symbol tables the loader actually exports and in what order.
 * Make libc and ESP-IDF export tables link-visible alongside the customer table,
   so offline tooling can inspect the firmware's compiled symbol exports.

@@ -331,7 +331,9 @@ static int esp_elf_load_section(esp_elf_t *elf, const elf_source_t *src,
 
                 elf->sec[ELF_SEC_TEXT].v_addr  = shdr[i].addr;
                 text_size = shdr[i].size;
-                elf->sec[ELF_SEC_TEXT].size    = ELF_ALIGN(text_size, 4);
+                /* Keep the ELF range for symbol and relocation mapping; the
+                 * word-aligned span below is only the allocation/copy size. */
+                elf->sec[ELF_SEC_TEXT].size    = text_size;
                 elf->sec[ELF_SEC_TEXT].offset  = shdr[i].offset;
 
                 ESP_LOGD(TAG, ".text   offset is 0x%lx size is 0x%x",
@@ -438,7 +440,7 @@ static int esp_elf_load_section(esp_elf_t *elf, const elf_source_t *src,
     elf->ptext = esp_elf_malloc((uint32_t)text_alloc_span, true);
     if (!elf->ptext) {
         ESP_LOGE(TAG, "Failed to malloc %"PRIu32" bytes for text section",
-                 (uint32_t)elf->sec[ELF_SEC_TEXT].size);
+                 (uint32_t)text_alloc_span);
         return -ENOMEM;
     }
 
@@ -756,32 +758,97 @@ void elf_reset_symbol_resolver(void)
 }
 
 /**
+ * @brief Map an ELF address to the loaded address of that byte.
+ *
+ * An address equal to a section's end is a valid one-past-the-end pointer
+ * (for example, the end iterator of a range-based for loop over the last
+ * object in a section) and maps to sec.addr + sec.size. Addresses contained
+ * by a section take precedence over the end of an adjacent section, so a
+ * section that starts where another ends still resolves to the section that
+ * starts there. Empty sections never claim an address.
+ *
+ * @param elf     - ELF object pointer
+ * @param sym     - ELF symbol address
+ * @param mapped  - Receives the mapped address on success, zero on failure
+ * @param section - Receives the matched section index, or -1 when no section
+ *                  matched (including segment mode); may be NULL
+ *
+ * @return 0 on success or -EINVAL if the address cannot be mapped.
+ */
+int esp_elf_map_sym_checked(esp_elf_t *elf, uintptr_t sym, uintptr_t *mapped,
+                            int *section)
+{
+    if (section) {
+        *section = -1;
+    }
+
+    if (!mapped) {
+        return -EINVAL;
+    }
+
+    *mapped = 0;
+
+    if (!elf) {
+        return -EINVAL;
+    }
+
+#if CONFIG_ELF_LOADER_BUS_ADDRESS_MIRROR
+    /* Prefer a section that actually contains the address. */
+    for (int i = 0; i < ELF_SECS; i++) {
+        const esp_elf_sec_t *sec = &elf->sec[i];
+        if (sec->addr && sec->size && sym >= sec->v_addr &&
+                sym - sec->v_addr < sec->size) {
+            *mapped = sym - sec->v_addr + sec->addr;
+            if (section) {
+                *section = i;
+            }
+            return 0;
+        }
+    }
+    /* Otherwise accept the one-past-the-end address of a loaded section. */
+    for (int i = 0; i < ELF_SECS; i++) {
+        const esp_elf_sec_t *sec = &elf->sec[i];
+        if (sec->addr && sec->size && sym >= sec->v_addr &&
+                sym - sec->v_addr == sec->size) {
+            *mapped = sec->addr + sec->size;
+            if (section) {
+                *section = i;
+            }
+            return 0;
+        }
+    }
+#else
+    if (elf->psegment && elf->segment_size && sym >= elf->svaddr &&
+            sym - elf->svaddr <= elf->segment_size) {
+        *mapped = (uintptr_t)(elf->psegment + (sym - elf->svaddr));
+        return 0;
+    }
+#endif
+
+    return -EINVAL;
+}
+
+/**
  * @brief Map symbol's address of ELF to physic space.
+ *
+ * One-past-the-end addresses of loaded sections are mapped as well. Use
+ * esp_elf_map_sym_checked() when a mapped address of zero must be
+ * distinguished from an unmappable address.
  *
  * @param elf - ELF object pointer
  * @param sym - ELF symbol address
  *
- * @return ESP_OK if success or other if failed.
+ * @return Mapped address or 0 if the address cannot be mapped.
  */
 uintptr_t esp_elf_map_sym(esp_elf_t *elf, uintptr_t sym)
 {
-    if (!elf) {
+    uintptr_t mapped = 0;
+
+    if (esp_elf_map_sym_checked(elf, sym, &mapped, NULL)) {
         return 0;
     }
-#if CONFIG_ELF_LOADER_BUS_ADDRESS_MIRROR
-    for (int i = 0; i < ELF_SECS; i++) {
-        if (elf->sec[i].addr && sym >= elf->sec[i].v_addr &&
-                sym - elf->sec[i].v_addr < elf->sec[i].size) {
-            return sym - elf->sec[i].v_addr + elf->sec[i].addr;
-        }
-    }
-#else
-    if (elf->psegment && sym >= elf->svaddr &&
-            sym - elf->svaddr < elf->segment_size) {
-        return (uintptr_t)(elf->psegment + (sym - elf->svaddr));
-    }
-#endif
-    return 0;
+
+    return mapped;
 }
 
 #if CONFIG_ELF_DYNAMIC_LOAD_SHARED_OBJECT
@@ -1003,6 +1070,20 @@ static int esp_elf_relocate_source_impl(esp_elf_t *elf, const elf_source_t *src)
 
     ESP_LOGI(TAG, "elf->entry=%p", elf->entry);
 
+    /* A symbol defined by .text must be relocated through its own section:
+     * the section end can share its address with the first byte of an
+     * adjacent .rodata or .got.loc section, which stays on the data bus.
+     * Locate .text once, using the same rule as esp_elf_load_section(). */
+    int text_shndx = -1;
+    for (uint32_t i = 0; shstrab && i < ehdr.shnum; i++) {
+        if (stype(&shdr[i], SHT_PROGBITS) &&
+                sflags(&shdr[i], SHF_ALLOC | SHF_EXECINSTR) &&
+                !strcmp(ELF_TEXT, shstrab + shdr[i].name)) {
+            text_shndx = (int)i;
+            break;
+        }
+    }
+
     /* Relocation section data */
 
     for (uint32_t i = 0; i < ehdr.shnum; i++) {
@@ -1052,6 +1133,7 @@ static int esp_elf_relocate_source_impl(esp_elf_t *elf, const elf_source_t *src)
             for (uint32_t j = 0; j < nr_reloc; j++) {
                 int type;
                 uintptr_t addr = 0;
+                bool module_symbol = false;
 
                 const elf32_sym_t *sym = &symtab[ELF_R_SYM(rela[j].info)];
 
@@ -1065,10 +1147,12 @@ static int esp_elf_relocate_source_impl(esp_elf_t *elf, const elf_source_t *src)
                     if (sym->shndx != SHN_UNDEF &&
                             (ELF_ST_BIND(sym->info) == STB_LOCAL || !comm_name[0])) {
                         addr = esp_elf_map_sym(elf, sym->value);
+                        module_symbol = true;
                     } else if (comm_name[0]) {
                         addr = elf_find_sym(comm_name);
                         if (!addr && sym->shndx != SHN_UNDEF) {
                             addr = esp_elf_map_sym(elf, sym->value);
+                            module_symbol = true;
                         }
                     }
 
@@ -1085,12 +1169,14 @@ static int esp_elf_relocate_source_impl(esp_elf_t *elf, const elf_source_t *src)
 
                     if (sym->value) {
                         addr = esp_elf_map_sym(elf, sym->value);
+                        module_symbol = true;
                     } else {
                         addr = elf_find_sym(func_name);
                     }
 
                     if (!addr && sym->shndx != SHN_UNDEF) {
                         addr = esp_elf_map_sym(elf, sym->value);
+                        module_symbol = sym->value != 0;
                     }
                     if (!addr && !(sym->shndx == SHN_UNDEF &&
                                    ELF_ST_BIND(sym->info) == STB_WEAK)) {
@@ -1103,7 +1189,13 @@ static int esp_elf_relocate_source_impl(esp_elf_t *elf, const elf_source_t *src)
                     ESP_LOGD(TAG, "Find function %s addr=%x", func_name, addr);
                 }
 
-                ret = esp_elf_arch_relocate(elf, &rela[j], sym, addr);
+                /* Report the defining section only when the address came from
+                 * the module image, so host preemption keeps its target. */
+                int sym_section = (module_symbol && text_shndx >= 0 &&
+                                   sym->shndx == (uint32_t)text_shndx) ?
+                                  ELF_SEC_TEXT : -1;
+
+                ret = esp_elf_arch_relocate(elf, &rela[j], sym, addr, sym_section);
                 if (ret) {
                     ESP_LOGE(TAG, "Failed to relocate symbol, ret=%d", ret);
                     esp_elf_free(rela_buf);

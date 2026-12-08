@@ -49,9 +49,11 @@ void esp_elf_free(void *ptr)
 }
 
 int esp_elf_arch_relocate(esp_elf_t *elf, const elf32_rela_t *rela,
-                          const elf32_sym_t *sym, uint32_t addr)
+                          const elf32_sym_t *sym, uint32_t addr,
+                          int sym_section)
 {
     (void)sym;
+    (void)sym_section;
     observed_symbol = addr;
     uint32_t *where = (uint32_t *)esp_elf_map_sym(elf, rela->offset);
     assert(where);
@@ -126,9 +128,11 @@ static void run_case(struct test_image *image, bool success, uint32_t expected_a
     int ret = esp_elf_relocate(&elf, (const uint8_t *)image, sizeof(*image));
     if (success) {
         assert(ret == 0);
-        uint32_t expected = local ?
-                            (uint32_t)(uintptr_t)(elf.psegment + image->symtab[1].value - elf.svaddr) :
-                            expected_addr;
+        uint32_t expected = expected_addr;
+        if (local) {
+            uintptr_t offset = (uintptr_t)image->symtab[1].value - elf.svaddr;
+            expected = (uint32_t)((uintptr_t)elf.psegment + offset);
+        }
         assert(observed_symbol == expected);
         assert(((uint32_t *)elf.psegment)[1] == expected);
     } else {
@@ -158,6 +162,14 @@ int main(void)
     image.symtab[1].name = STR_LOCAL;
     image.symtab[1].shndx = 1;
     image.symtab[1].value = 0x9999;
+    run_case(&image, false, 0, false);
+
+    /* A defined local symbol may legitimately sit at the end of the loaded
+     * segment; one byte past that end is still outside the image. */
+    image.symtab[1].info = ELF_ST_INFO(STB_LOCAL, STT_OBJECT);
+    image.symtab[1].value = 0x1040;
+    run_case(&image, true, 0, true);
+    image.symtab[1].value = 0x1041;
     run_case(&image, false, 0, false);
 
     /* A named STB_LOCAL symbol must never resolve to a host export with

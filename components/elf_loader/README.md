@@ -161,6 +161,27 @@ For embedded ELF images, use the component's `elf_embed_aligned_binary(target
 file BINARY|TEXT)` CMake helper to guarantee input alignment on released
 ESP-IDF versions, where `target_add_binary_data(... ALIGN 4)` is ignored.
 
+A relocation may legitimately reference the address one past the end of a
+loaded section, for example the end iterator of a range-based for loop over the
+last object in `.rodata` or an `arr + N` pointer. The loader maps such an
+address to `sec.addr + sec.size`. This applies to the Xtensa section loader
+(`CONFIG_ELF_LOADER_BUS_ADDRESS_MIRROR=y`); the RISC-V segment loader accepts
+the end of its contiguous allocation covering the `PT_LOAD` ranges. A section
+that starts at the same virtual address takes precedence, so a pointer to the
+first byte of an adjacent section still resolves to that section. The two
+cases are indistinguishable in an address-only `R_XTENSA_RELATIVE`, so the
+earlier section's end iterator is only guaranteed when it does not coincide
+with another section's start; preserving every shared boundary would require
+section ownership or an adjacent runtime layout. A `.text` end that belongs to
+the text section is remapped to the instruction-bus alias when cache offset is
+enabled. `R_XTENSA_GLOB_DAT` / `R_XTENSA_JMP_SLOT` choose the bus from the
+section that defines the symbol rather than from the address value, so a
+`.text` symbol keeps the instruction-bus alias even at the section end, while
+a `.got.loc` or `.rodata` symbol whose first byte shares that address stays on
+the data bus. Xtensa `R_XTENSA_RELATIVE` relocation fails with `-EINVAL` when the
+in-place address cannot be mapped, rather than storing a null pointer that
+would crash later when the application walks off the section (#854).
+
 When dynamic shared object loading is enabled, an ELF shared library without
 an entry point can be loaded and queried with `dlsym()`. Such a library cannot
 be executed with `esp_elf_request()`.
