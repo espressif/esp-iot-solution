@@ -1,5 +1,11 @@
 # ChangeLog
 
+## v4.2.4 - 2026-12-05
+
+### Fix:
+
+* Fixed reads past the `BUTTON_LONG_PRESS_START` and `BUTTON_LONG_PRESS_UP` callback arrays on every tick a button is held past its last long press threshold. [#858](https://github.com/espressif/esp-iot-solution/issues/858)
+
 ## v4.2.3 - 2026-10-26
 
 ### Feature:
