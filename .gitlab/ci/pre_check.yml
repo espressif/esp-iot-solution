@@ -22,6 +22,17 @@ check_elf_loader_host:
   script:
     - CC=cc python3 -m unittest discover -s components/elf_loader/tests/host -p test_elf_validate.py -v
 
+check_mcp_c_sdk_host:
+  extends:
+    - .pre_check_template
+    - .rules:pre_check:mcp_c_sdk_host
+  image: espressif/idf:release-v6.1
+  tags: ["build"]
+  script:
+    - idf.py --preview -C components/mcp-c-sdk/test_apps/host set-target linux
+    - idf.py -C components/mcp-c-sdk/test_apps/host build
+    - components/mcp-c-sdk/test_apps/host/build/mcp_handles_host_test.elf
+
 # Exercise the actual ELF32 parser with instrumented code and reproducible
 # mutations independently of firmware builds or connected hardware.
 check_elf_loader_ubsan:

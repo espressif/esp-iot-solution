@@ -4,7 +4,7 @@ This directory contains unit tests for the MCP C SDK component.
 
 ## 64-bit Linux handle regression
 
-With ESP-IDF 6.2 and its Linux target build dependencies installed, run the
+With ESP-IDF 6.1 and its Linux target build dependencies installed, run the
 following from this directory:
 
 ```sh
