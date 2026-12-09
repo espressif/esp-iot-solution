@@ -146,14 +146,19 @@ int __wrap_esp_image_verify(esp_image_load_mode_t mode, const esp_partition_pos_
 
 esp_err_t __wrap_esp_image_verify(esp_image_load_mode_t mode, const esp_partition_pos_t *part, esp_image_metadata_t *data)
 {
+    if (part == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     bootloader_custom_ota_image_type_t image_type = bootloader_custom_ota_get_header_type(part);
 
     if (image_type == OTA_IMAGE_TYPE_1) {
 #ifndef BOOTLOADER_BUILD
-        ESP_LOGW(TAG, "OTA into standard image, even when custom bootloder is enabled");
-#else //in BOOTLOADER_BUILD
-        return __real_esp_image_verify(mode, part, data);
+        if (mode != ESP_IMAGE_VERIFY_SILENT) {
+            ESP_LOGW(TAG, "OTA into standard image, even when custom bootloader is enabled");
+        }
 #endif
+        return __real_esp_image_verify(mode, part, data);
     } else if (image_type == OTA_IMAGE_TYPE_2 || image_type == OTA_IMAGE_TYPE_3) {
         bootloader_custom_ota_config_t *custom_ota_config = bootloader_custom_ota_get_config_param();
 

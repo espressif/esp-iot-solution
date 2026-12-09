@@ -1,5 +1,9 @@
 # ChangeLog
 
+## v0.8.1-dev - 2026-12-09
+
+- Fix app-side `esp_image_verify()` (when `CONFIG_BOOTLOADER_COMPRESSED_ENABLED` is enabled) skipping `__real_esp_image_verify()` and returning `ESP_OK` for standard ESP-IDF images (`OTA_IMAGE_TYPE_1`); app builds now run native ESP-IDF image verification and return its result (affecting `esp_ota_end()`, `esp_ota_set_boot_partition()`, rollback checks, and bootloader OTA staging verification).
+
 ## v0.8.0 - 2026-11-11
 
 - The ddelta v3 header CRC covers the whole base firmware file (`base_len` plus `base_crc32`). A mismatch is rejected before the other app slot is erased. Patches packed by cmake_utilities before 1.4.1 still record a 4KB length and only check that prefix. Require `cmake_utilities` >=1.4.1.
