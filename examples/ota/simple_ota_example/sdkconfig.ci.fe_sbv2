@@ -1,0 +1,19 @@
+# CI configuration: Flash Encryption + Secure Boot V2 (compressed OTA).
+# Signing binaries at build time is disabled so CI does not require a key.
+# ESP32 requires chip revision >= 3 to enable Secure Boot V2.
+# Partition table offset 0x14000 accommodates the ~56 KB bootloader + 4 KB
+# Secure Boot V2 signature block even on targets with 0x2000 bootloader offset
+# (ESP32-C5/P4/S31) without shifting the 64 KB-aligned ota_0 offset (0x20000).
+CONFIG_ESP32_REV_MIN_3=y
+CONFIG_SECURE_FLASH_ENC_ENABLED=y
+CONFIG_SECURE_FLASH_ENCRYPTION_MODE_DEVELOPMENT=y
+# Example partition table has no nvs_keys partition or HMAC eFuse key configured.
+CONFIG_NVS_ENCRYPTION=n
+CONFIG_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_V2_ENABLED=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n
+# ESP32-C61 on IDF 5.5 only has ECDSA V2 and gates it under SECURE_BOOT_V2_ECDSA_INSECURE.
+# RSA-capable targets still default to SECURE_SIGNED_APPS_RSA_SCHEME.
+CONFIG_SECURE_BOOT_INSECURE=y
+CONFIG_SECURE_BOOT_V2_FORCE_ENABLE_ECDSA=y
+CONFIG_PARTITION_TABLE_OFFSET=0x14000

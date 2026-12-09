@@ -7,7 +7,6 @@
 #include <string.h>
 #include <stdbool.h>
 #include <inttypes.h>
-#include <inttypes.h>
 
 #include "esp_log.h"
 #include "esp_rom_md5.h"
@@ -23,6 +22,7 @@
 #include "bootloader_custom_utility.h"
 
 #include "bootloader_custom_image_format.h"
+#include "bootloader_custom_malloc.h"
 
 #ifdef CONFIG_BOOTLOADER_DECOMPRESSOR_XZ
 #include "bootloader_decompressor_xz.h"
@@ -58,7 +58,7 @@ static const bootloader_custom_ota_engine_t storage_engines[] = {
 };
 
 static bootloader_custom_ota_config_t custom_ota_config;
-static bootloader_custom_ota_header_t custom_ota_header;
+static bootloader_custom_ota_header_t __attribute__((aligned(4))) custom_ota_header;
 static const bootloader_custom_ota_engine_t *custom_ota_engines[MAX_ENGINE];
 
 static bootloader_custom_ota_params_t custom_ota_params;
@@ -227,21 +227,11 @@ static int bootloader_custom_ota_engines_start()
     return ret;
 }
 
-bootloader_custom_ota_config_t *bootloader_custom_ota_get_config_param(void)
-{
-    return &custom_ota_config;
-}
-
-bootloader_custom_ota_header_t *bootloader_custom_ota_get_header_param(void)
-{
-    return &custom_ota_header;
-}
-
 #if CONFIG_ENABLE_LEGACY_ESP_BOOTLOADER_PLUS_V2_SUPPORT
-static esp_err_t bootloader_custom_ota_clear_storage_header()
+static esp_err_t bootloader_custom_ota_clear_storage_header(uint32_t part_offset)
 {
 #define SEC_SIZE    (1024 * 4)
-    return bootloader_flash_erase_range(custom_ota_config.src_addr, SEC_SIZE);
+    return bootloader_flash_erase_range(part_offset, SEC_SIZE);
 }
 
 static bool bootloader_custom_search_partition_pos(uint8_t type, uint8_t subtype, esp_partition_pos_t *pos)
@@ -290,14 +280,17 @@ int bootloader_custom_ota_main(bootloader_state_t *bs, int boot_index)
     pos = bs->ota[boot_index]; // Get the partition pos of the current partition
 
     // Check if this is standard image compiled from IDF
-    if (bootloader_custom_ota_get_header_type(&pos) == OTA_IMAGE_TYPE_1) {
+    bootloader_custom_ota_image_type_t image_type = bootloader_custom_ota_get_header_type(&pos);
+    if (image_type == OTA_IMAGE_TYPE_1) {
         // If standard IDF image, quick boot from this boot index
+        bootloader_custom_malloc_seal();
         return boot_index;
     }
 
     const int saved_boot_index = boot_index;
     // If not boot from the last partition, just do the quick boot from this boot index
     if ((boot_index + 1) != bs->app_count) {
+        bootloader_custom_malloc_seal();
         return boot_index;
     }
     // If not returned above, the partition `pos` is of the downloaded compressed image.
@@ -313,13 +306,16 @@ int bootloader_custom_ota_main(bootloader_state_t *bs, int boot_index)
 
     if (!bootloader_custom_search_partition_pos(PART_TYPE_DATA, BOOTLOADER_CUSTOM_OTA_PARTITION_SUBTYPE, &pos)) {
         ESP_LOGE(TAG, "no custom OTA storage partition!");
+        bootloader_custom_malloc_seal();
         return boot_index;
     }
+    bootloader_custom_ota_image_type_t image_type = bootloader_custom_ota_get_header_type(&pos);
 #endif // CONFIG_ENABLE_LEGACY_ESP_BOOTLOADER_PLUS_V2_SUPPORT
 
     ESP_LOGI(TAG, "bootloader plus version: %d.%d.%d", BOOTLOADER_SUPPORT_PLUS_VER_MAJOR, BOOTLOADER_SUPPORT_PLUS_VER_MINOR, BOOTLOADER_SUPPORT_PLUS_VER_PATCH);
 
-    custom_ota_config.src_addr = pos.offset;
+    const uint32_t header_off = (image_type == OTA_IMAGE_TYPE_2) ? APP_IMAGE_HEADER_LEN_DEFAULT : 0U;
+    custom_ota_config.src_addr = pos.offset + header_off;
     custom_ota_config.src_size = pos.size;
     custom_ota_config.src_offset = 0;
 
@@ -331,12 +327,18 @@ int bootloader_custom_ota_main(bootloader_state_t *bs, int boot_index)
     }
 #else
     if (err_ret == CUSTOM_OTA_IMAGE_TYPE_INVALID) {
+        bootloader_custom_malloc_seal();
         return boot_index;
-    } else if (err_ret == ESP_FAIL) {
+    } else if (err_ret != ESP_OK) {
         ESP_LOGE(TAG, "image verify err!");
         goto exit;
     }
 #endif
+
+    if (!bootloader_custom_ota_read_and_verify_header(custom_ota_config.src_addr, &custom_ota_header)) {
+        ESP_LOGE(TAG, "read custom OTA header err!");
+        goto exit;
+    }
 
 #ifndef CONFIG_ENABLE_LEGACY_ESP_BOOTLOADER_PLUS_V2_SUPPORT
     if (custom_ota_header.delta_type == DIFF_DDELTA) {
@@ -401,7 +403,8 @@ int bootloader_custom_ota_main(bootloader_state_t *bs, int boot_index)
     wdt_hal_context_t rtc_wdt_ctx = RWDT_HAL_CONTEXT_DEFAULT();
 
     if ((custom_ota_config.dst_addr % FLASH_SECTOR_SIZE) != 0 || (custom_ota_config.dst_size % FLASH_SECTOR_SIZE != 0)) {
-        return ESP_ERR_INVALID_SIZE;
+        ESP_LOGE(TAG, "OTA destination partition is not sector-aligned");
+        goto exit;
     }
     uint32_t end = custom_ota_config.dst_addr + custom_ota_config.dst_size;
     for (uint32_t start = custom_ota_config.dst_addr; start < end;) {
@@ -447,6 +450,7 @@ int bootloader_custom_ota_main(bootloader_state_t *bs, int boot_index)
     }
 
 #ifndef CONFIG_ENABLE_LEGACY_ESP_BOOTLOADER_PLUS_V2_SUPPORT
+    bootloader_custom_malloc_seal();
     return ota_index;
 
 exit:
@@ -463,15 +467,17 @@ exit:
             ESP_LOGE(TAG, "erase patch header error");
         }
     }
+    bootloader_custom_malloc_seal();
     return last_run_index;
 #else // NOT CONFIG_ENABLE_LEGACY_ESP_BOOTLOADER_PLUS_V2_SUPPORT
     boot_index = ota_index;
 
 exit:
     // Erase custom OTA binary header to avoid doing OTA again in the next reboot.
-    if (bootloader_custom_ota_clear_storage_header() != ESP_OK) {
+    if (bootloader_custom_ota_clear_storage_header(pos.offset) != ESP_OK) {
         ESP_LOGE(TAG, "erase compressed OTA header error!");
     }
+    bootloader_custom_malloc_seal();
     return boot_index;
 #endif // CONFIG_ENABLE_LEGACY_ESP_BOOTLOADER_PLUS_V2_SUPPORT
 }
