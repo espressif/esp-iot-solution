@@ -150,7 +150,7 @@ static bool bootloader_custom_base_crc_ok(void)
     uint32_t base_len = 0;
     uint32_t expect = 0;
     uint32_t crc = 0;
-    uint8_t buf[256];
+    uint8_t __attribute__((aligned(4))) buf[256];
     bool allow_decrypt = bootloader_custom_flash_encryption_enabled();
 #ifdef CONFIG_BOOTLOADER_WDT_ENABLE
     wdt_hal_context_t rtc_wdt_ctx = RWDT_HAL_CONTEXT_DEFAULT();
@@ -187,7 +187,7 @@ static bool bootloader_custom_base_crc_ok(void)
             crc = esp_rom_crc32_le(crc, buf, n);
             off += n;
         } else {
-            uint8_t tmp[4] = {0};
+            uint8_t __attribute__((aligned(4))) tmp[4] = {0};
             if (bootloader_flash_read(addr, tmp, 4, allow_decrypt) != ESP_OK) {
                 return false;
             }
@@ -224,6 +224,15 @@ static int bootloader_custom_ota_engines_start()
         return -1;
     }
 #endif
+
+    /* Flush any trailing buffered bytes into the already-erased destination slot.
+     * In 2-slot mode this slot held the previous firmware, so return -2; in 3-slot
+     * ddelta mode the base slot is intact and callers treat any < 0 as failure. */
+    if (bootloader_storage_flash_flush() != ESP_OK) {
+        ESP_LOGE(TAG, "OTA storage flush failed");
+        return -2;
+    }
+
     return ret;
 }
 

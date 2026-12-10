@@ -21,10 +21,8 @@ static const char *TAG = "boot_com";
 
 /*
  * When flash encryption is off, read through the ROM SPI path (allow_decrypt
- * = false). The cache-mapped path shares a single MMU window with the
- * destination RMW in bootloader_storage_flash_write; on ESP32-P4 that
- * interleaving can return stale data mid-stream and surface as
- * "XZ-compressed data is corrupt" even though the MD5 check passed.
+ * = false) so source reads avoid unnecessary cache-mapped MMU window churn
+ * during OTA flash writes.
  */
 int bootloader_decompressor_read(void *buf, unsigned int size)
 {

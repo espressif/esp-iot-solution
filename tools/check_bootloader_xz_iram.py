@@ -16,8 +16,10 @@ Invariants verified directly from bootloader.map (no external toolchain needed):
           iram_loader_seg, O-group only in iram_seg.
   I1:     O-group symbols defined in .iram.text are never referenced by any
           object contributing code to .iram_loader.text.
-  I2:     Every symbol referenced by L-group (bootloader_custom_loader.*)
-          resolves outside .iram.text (iram_loader_seg, dram_seg, or ROM).
+  I2:     Every symbol transitively reachable from L-group
+          (bootloader_custom_loader.*) via --cref resolves outside .iram.text
+          (iram_loader_seg, dram_seg, or ROM), including post-load Secure Boot
+          V2 verification helpers (esp_rom_ecdsa.*, bootloader_ecdsa.*).
   I3:     iram_seg does not overlap iram_loader_seg, non-ESP32 iram_seg is
           expanded (>= 0x6000), and the resulting XZ heap span below
           bootloader_iram_seg_start is at least --min-heap-span bytes.
@@ -96,20 +98,23 @@ def _parse_int(value: str) -> int:
 def _infer_target(map_path: Path, text: str) -> str | None:
     path_str = map_path.as_posix().lower()
     m = re.search(r'(?:^|/)build_([a-z0-9]+)(?:_|/)', path_str)
-    if m:
+    if m and m.group(1) in _TARGETS:
         return m.group(1)
     for target in _TARGETS:
         if re.search(rf'(?:^|/){re.escape(target)}(?:/|$)', path_str):
             return target
-    # Fallback: check IDF_TARGET_* or target-specific objects/ld scripts in map text.
+    # Fallback: check target-specific objects, ROM ld scripts, or linker defs in map text.
     for pat in (
         r'project_elf_src_([a-z0-9]+)\.c\.obj',
         r'bootloader_(esp32[a-z0-9]*)\.c\.obj',
-        r'\b(esp32[a-z0-9]*)\.rom\.ld\b',
+        r'\b(esp32[a-z0-9]*)\.rom(?:\.[a-z0-9_]+)?\.ld\b',
+        r'\bIDF_TARGET_(ESP32[A-Z0-9]*)\b',
     ):
         m = re.search(pat, text)
-        if m and m.group(1) in _TARGETS:
-            return m.group(1)
+        if m:
+            cand = m.group(1).lower()
+            if cand in _TARGETS:
+                return cand
     return None
 
 
@@ -405,21 +410,48 @@ def check_map(
             + '; '.join(i1_violations)
         )
 
-    # I2: Every symbol referenced by L-group MUST NOT reside in .iram.text.
-    l_group_objs = {obj for obj in loader_objs if _is_l_group_obj(obj)}
-    i2_violations: list[str] = []
+    # I2: Every symbol transitively reachable from L-group via --cref MUST NOT
+    # reside in .iram.text (catches both direct L-group mistakes and SDK
+    # post-load verification helpers such as esp_rom_ecdsa / bootloader_ecdsa).
+    code_sym_defs: dict[str, tuple[str, int, str]] = {}
+    for out_sec in ('.iram_loader.text', '.iram.text'):
+        for sym, (addr, def_obj) in sym_defs.get(out_sec, {}).items():
+            code_sym_defs[sym] = (out_sec, addr, def_obj)
+
+    obj_edges: dict[str, list[tuple[str, str, int, str]]] = {}
     for sym, files in cref.items():
-        if sym not in iram_syms:
+        if sym not in code_sym_defs:
             continue
-        addr, def_obj = iram_syms[sym]
+        out_sec, addr, def_obj = code_sym_defs[sym]
         for ref_obj in files:
             if ref_obj == def_obj:
                 continue
-            if ref_obj in l_group_objs:
-                i2_violations.append(f'{ref_obj} -> {sym} ({addr:#x}, {def_obj})')
+            obj_edges.setdefault(ref_obj, []).append((sym, out_sec, addr, def_obj))
+
+    l_group_objs = sorted(obj for obj in loader_objs if _is_l_group_obj(obj))
+    visited_objs: set[str] = set(l_group_objs)
+    bfs_queue: list[tuple[str, list[str]]] = [(obj, [obj]) for obj in l_group_objs]
+    i2_violations: list[str] = []
+    seen_i2_targets: set[tuple[str, str]] = set()
+
+    while bfs_queue:
+        cur_obj, chain = bfs_queue.pop(0)
+        for sym, out_sec, addr, def_obj in sorted(obj_edges.get(cur_obj, [])):
+            if out_sec == '.iram.text':
+                target_key = (sym, def_obj)
+                if target_key not in seen_i2_targets:
+                    seen_i2_targets.add(target_key)
+                    chain_str = ' -> '.join(chain)
+                    i2_violations.append(
+                        f'{chain_str} -> {sym} ({addr:#x}, {def_obj})'
+                    )
+            elif out_sec == '.iram_loader.text' and def_obj not in visited_objs:
+                visited_objs.add(def_obj)
+                bfs_queue.append((def_obj, chain + [f'{sym}@{def_obj}']))
+
     if i2_violations:
         raise AssertionError(
-            f'{map_path}: I2 violation (L-group references symbol in iram_seg): '
+            f'{map_path}: I2 violation (L-group transitively reaches symbol in iram_seg): '
             + '; '.join(i2_violations)
         )
 
@@ -453,16 +485,20 @@ def check_map(
                 f'{map_path}: I3 violation: iram_seg len {iram_len:#x} < 0x6000 '
                 f'(iram_seg expansion did not apply)'
             )
-        if target in _HEAP_PARAMS:
-            dram_low, i_d_offset, top_gap = _HEAP_PARAMS[target]
-            heap_end = iram_org - i_d_offset - top_gap
-            heap_span = heap_end - dram_low
-            if heap_span < min_heap_span:
-                raise AssertionError(
-                    f'{map_path}: I3 violation: XZ heap span {heap_span} B '
-                    f'[{dram_low:#x}, {heap_end:#x}) < minimum {min_heap_span} B'
-                )
-            heap_info = f'heap={heap_span / 1024:.1f}KB'
+        if target not in _HEAP_PARAMS:
+            raise AssertionError(
+                f'{map_path}: I3 violation: cannot verify XZ heap span for unknown/unsupported '
+                f'target {target!r} (known non-ESP32 targets: {", ".join(sorted(_HEAP_PARAMS))})'
+            )
+        dram_low, i_d_offset, top_gap = _HEAP_PARAMS[target]
+        heap_end = iram_org - i_d_offset - top_gap
+        heap_span = heap_end - dram_low
+        if heap_span < min_heap_span:
+            raise AssertionError(
+                f'{map_path}: I3 violation: XZ heap span {heap_span} B '
+                f'[{dram_low:#x}, {heap_end:#x}) < minimum {min_heap_span} B'
+            )
+        heap_info = f'heap={heap_span / 1024:.1f}KB'
 
     # I4: Headroom check for iram_loader_seg, iram_seg, and dram_seg.
     loader_used = loader_text_end - loader_org

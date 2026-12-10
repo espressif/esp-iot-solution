@@ -90,7 +90,7 @@ function(_bootloader_support_plus_retarget_static_ld target_name build_dir out_s
     else()
         set(ld_name "bootloader.ld")
     endif()
-    set(ld_copy "${build_dir}/ld/${ld_name}")
+    set(ld_copy "${build_dir}/bsp_ld/${ld_name}")
 
     get_target_property(opts __idf_main INTERFACE_LINK_OPTIONS)
     if(NOT opts OR opts STREQUAL "opts-NOTFOUND")
@@ -119,15 +119,18 @@ function(_bootloader_support_plus_retarget_static_ld target_name build_dir out_s
             set(consumed_pair FALSE)
 
             if(opt MATCHES "^SHELL:-T[ \t]+(.+)$")
-                set(cand "${CMAKE_MATCH_1}")
+                string(STRIP "${CMAKE_MATCH_1}" cand)
+                string(REGEX REPLACE "^\"(.*)\"$" "\\1" cand "${cand}")
                 if(cand MATCHES "^(.*/)?bootloader(\\.rev3)?\\.ld$")
                     set(matched_script "${cand}")
                 endif()
             elseif(opt STREQUAL "-T" AND idx LESS last_idx)
                 math(EXPR next_idx "${idx} + 1")
                 list(GET opts ${next_idx} next_opt)
-                if(next_opt MATCHES "^(.*/)?bootloader(\\.rev3)?\\.ld$")
-                    set(matched_script "${next_opt}")
+                string(STRIP "${next_opt}" next_cand)
+                string(REGEX REPLACE "^\"(.*)\"$" "\\1" next_cand "${next_cand}")
+                if(next_cand MATCHES "^(.*/)?bootloader(\\.rev3)?\\.ld$")
+                    set(matched_script "${next_cand}")
                     set(consumed_pair TRUE)
                 endif()
             endif()
@@ -190,6 +193,139 @@ function(_bootloader_support_plus_retarget_static_ld target_name build_dir out_s
     set(${out_copy} "${ld_copy}" PARENT_SCOPE)
 endfunction()
 
+# Retarget generated bootloader linker script -T options on IDF >= 6.0 (CMake v1
+# and v2) to patched copies under ${out_dir} so IDF's preprocessed scripts and
+# their Ninja depfiles are never modified in place.
+function(_bootloader_support_plus_retarget_generated_ld bootloader_elf target_name build_dir out_dir out_sources)
+    set(ld_target "")
+    get_target_property(lib_iface ${bootloader_elf} LIBRARY_INTERFACE)
+    if(lib_iface AND NOT lib_iface STREQUAL "lib_iface-NOTFOUND" AND TARGET "${lib_iface}")
+        set(ld_target "${lib_iface}")
+    elseif(TARGET __idf_main)
+        set(ld_target __idf_main)
+    else()
+        message(FATAL_ERROR
+            "bootloader_support_plus: neither LIBRARY_INTERFACE on ${bootloader_elf} "
+            "nor __idf_main found; cannot retarget bootloader linker scripts")
+    endif()
+
+    get_target_property(opts ${ld_target} INTERFACE_LINK_OPTIONS)
+    if(NOT opts OR opts STREQUAL "opts-NOTFOUND")
+        set(opts "")
+    endif()
+    get_target_property(link_dirs ${ld_target} INTERFACE_LINK_DIRECTORIES)
+    if(NOT link_dirs OR link_dirs STREQUAL "link_dirs-NOTFOUND")
+        set(link_dirs "")
+    endif()
+    get_target_property(link_deps ${ld_target} INTERFACE_LINK_DEPENDS)
+    if(NOT link_deps OR link_deps STREQUAL "link_deps-NOTFOUND")
+        set(link_deps "")
+    endif()
+
+    get_filename_component(build_dir_abs "${build_dir}" ABSOLUTE)
+    set(new_opts "")
+    set(seen_names "")
+    set(resolved_sources "")
+    set(skip_next FALSE)
+    list(LENGTH opts opts_len)
+    math(EXPR last_idx "${opts_len} - 1")
+
+    if(opts_len GREATER 0)
+        foreach(idx RANGE 0 ${last_idx})
+            if(skip_next)
+                set(skip_next FALSE)
+                continue()
+            endif()
+            list(GET opts ${idx} opt)
+            set(matched_script "")
+            set(consumed_pair FALSE)
+
+            if(opt MATCHES "^SHELL:-T[ \t]+(.+)$")
+                string(STRIP "${CMAKE_MATCH_1}" cand)
+                string(REGEX REPLACE "^\"(.*)\"$" "\\1" cand "${cand}")
+                if(cand MATCHES "^(.*/)?bootloader(\\.(memory|sections|rev3))?\\.ld$")
+                    set(matched_script "${cand}")
+                endif()
+            elseif(opt STREQUAL "-T" AND idx LESS last_idx)
+                math(EXPR next_idx "${idx} + 1")
+                list(GET opts ${next_idx} next_opt)
+                string(STRIP "${next_opt}" next_cand)
+                string(REGEX REPLACE "^\"(.*)\"$" "\\1" next_cand "${next_cand}")
+                if(next_cand MATCHES "^(.*/)?bootloader(\\.(memory|sections|rev3))?\\.ld$")
+                    set(matched_script "${next_cand}")
+                    set(consumed_pair TRUE)
+                endif()
+            endif()
+
+            if(matched_script)
+                if(consumed_pair)
+                    set(skip_next TRUE)
+                endif()
+                get_filename_component(ld_name "${matched_script}" NAME)
+                # Drop rev < 3 bootloader.ld on ESP32-P4 when single-file scripts are used.
+                if(target_name STREQUAL "esp32p4" AND ld_name STREQUAL "bootloader.ld")
+                    continue()
+                endif()
+
+                # Resolve the untouched SDK/preprocessed source path for LINK_DEPENDS.
+                set(src_path "")
+                if(IS_ABSOLUTE "${matched_script}")
+                    set(src_path "${matched_script}")
+                endif()
+                if(NOT src_path)
+                    foreach(dep IN LISTS link_deps)
+                        get_filename_component(dep_name "${dep}" NAME)
+                        if(dep_name STREQUAL "${ld_name}")
+                            set(src_path "${dep}")
+                            break()
+                        endif()
+                    endforeach()
+                endif()
+                if(NOT src_path)
+                    foreach(dir IN LISTS link_dirs)
+                        get_filename_component(dir_abs "${dir}" ABSOLUTE)
+                        string(FIND "${dir_abs}/" "${build_dir_abs}/" in_build)
+                        if(in_build EQUAL 0)
+                            set(src_path "${dir_abs}/${ld_name}")
+                            break()
+                        endif()
+                    endforeach()
+                endif()
+                if(NOT src_path)
+                    foreach(dir IN LISTS link_dirs)
+                        if(EXISTS "${dir}/${ld_name}")
+                            set(src_path "${dir}/${ld_name}")
+                            break()
+                        endif()
+                    endforeach()
+                endif()
+                if(src_path)
+                    list(APPEND resolved_sources "${src_path}")
+                endif()
+
+                if(NOT "${ld_name}" IN_LIST seen_names)
+                    list(APPEND seen_names "${ld_name}")
+                    list(APPEND new_opts "SHELL:-T ${out_dir}/${ld_name}")
+                endif()
+            else()
+                list(APPEND new_opts "${opt}")
+            endif()
+        endforeach()
+    endif()
+
+    if(NOT seen_names)
+        message(FATAL_ERROR
+            "bootloader_support_plus: no bootloader linker script -T entry found "
+            "on target '${ld_target}'")
+    endif()
+
+    list(REMOVE_DUPLICATES resolved_sources)
+    set_property(TARGET ${ld_target} PROPERTY INTERFACE_LINK_OPTIONS ${new_opts})
+    message(STATUS "bootloader_support_plus: retargeted (${seen_names}) -> ${out_dir}")
+
+    set(${out_sources} "${resolved_sources}" PARENT_SCOPE)
+endfunction()
+
 # Attach the unified bootloader linker-script patch step once the bootloader
 # ELF target exists. CMake v2 creates that target only after components are
 # included, and IDF 5.5 attaches bootloader.ld to __idf_main after project().
@@ -200,6 +336,7 @@ function(_bootloader_support_plus_attach_loader_rules)
     get_property(build_dir GLOBAL PROPERTY _BSP_LD_PATCH_BUILD_DIR)
     get_property(idf_target GLOBAL PROPERTY _BSP_LD_PATCH_IDF_TARGET)
     get_property(is_idf6 GLOBAL PROPERTY _BSP_LD_PATCH_IS_IDF6)
+    get_property(loader_dram_shift GLOBAL PROPERTY _BSP_LD_PATCH_LOADER_DRAM_SHIFT)
 
     if(NOT patch_script OR NOT EXISTS "${patch_script}")
         message(FATAL_ERROR
@@ -224,20 +361,33 @@ function(_bootloader_support_plus_attach_loader_rules)
             "cannot patch bootloader linker script")
     endif()
 
+    set(patched_ld_dir "${build_dir}/bsp_ld")
     set(static_ld_source "")
     set(static_ld_copy "")
+    set(generated_ld_sources "")
     if(NOT is_idf6)
         _bootloader_support_plus_retarget_static_ld(
             "${idf_target}" "${build_dir}" static_ld_source static_ld_copy)
+        set_property(TARGET ${bootloader_elf} APPEND PROPERTY LINK_DEPENDS "${static_ld_source}")
+    else()
+        _bootloader_support_plus_retarget_generated_ld(
+            "${bootloader_elf}" "${idf_target}" "${build_dir}" "${patched_ld_dir}" generated_ld_sources)
+        foreach(gen_ld IN LISTS generated_ld_sources)
+            set_property(TARGET ${bootloader_elf} APPEND PROPERTY LINK_DEPENDS "${gen_ld}")
+        endforeach()
     endif()
+
+    set_property(TARGET ${bootloader_elf} APPEND PROPERTY LINK_DEPENDS "${patch_script}")
 
     add_custom_command(TARGET ${bootloader_elf} PRE_LINK
         COMMAND ${CMAKE_COMMAND}
             "-DBUILD_DIR=${build_dir}"
+            "-DOUT_DIR=${patched_ld_dir}"
             "-DIDF_TARGET=${idf_target}"
             "-DSTATIC_LD_SOURCE=${static_ld_source}"
             "-DSTATIC_LD_COPY=${static_ld_copy}"
             "-DIRAM_SEG_EXTRA=0x4000"
+            "-DLOADER_DRAM_SHIFT=${loader_dram_shift}"
             -P "${patch_script}"
         VERBATIM
         COMMENT "Patch bootloader linker script (expand iram_seg, place L-group in iram_loader_seg)")
@@ -248,10 +398,16 @@ if(BOOTLOADER_BUILD)
     # Unified bootloader linker placement (IDF v5.x and v6.x, all targets)
     # ---------------------------------------------------------------
     # Only L-group code (bootloader_custom_loader.c, reachable after app
-    # segments are loaded into RAM) is placed inside .iram_loader.text.
-    # O-group OTA/XZ/ddelta/malloc code runs strictly before app load and
-    # falls into .iram.text (> iram_seg), which is expanded downward by
-    # 16 KB on non-ESP32 targets (ESP32 already has a 63 KB iram_seg).
+    # segments are loaded into RAM) and IDF's ECDSA verification patches
+    # (esp_rom_ecdsa.* on C5/C61/H2/P4, bootloader_ecdsa.* on C6) are placed
+    # inside .iram_loader.text. On IDF >= 5.4 targets with a 28 KB loader
+    # segment that actually need headroom under ESP_ROM_ECDSA_VERIFY_PATCH +
+    # ECDSA V2 (ESP32-P4: 2 KB; ESP32-C5/C61: 1 KB), shift that amount zero-sum
+    # from dram_seg to iram_loader_seg so bootloader_iram_loader_seg_start stays
+    # unchanged (ESP32-H2 fits comfortably without shrinking dram_seg). O-group
+    # OTA/XZ/ddelta/malloc code runs strictly before app load and falls into
+    # .iram.text (> iram_seg), which is expanded downward by 16 KB on non-ESP32
+    # targets (ESP32 already has a 63 KB iram_seg).
     #
     # On IDF < 6.0, the static SDK bootloader[.rev3].ld is copied to the
     # build directory and patched via PRE_LINK without touching the SDK.
@@ -278,11 +434,31 @@ if(BOOTLOADER_BUILD)
             else()
                 set(_bsp_is_idf6 FALSE)
             endif()
+            # Targets with ESP_ROM_ECDSA_VERIFY_PATCH pull ~1.9-2.1 KB of
+            # esp_rom_ecdsa.c into .iram_loader.text when ECDSA V2 is selected.
+            # Restrict the zero-sum dram_seg -> iram_loader_seg rebalance to the
+            # specific IDF >= 5.4 targets whose 28 KB loader segment actually
+            # needs it (keeps bootloader_iram_loader_seg_start / SRAM_DRAM_END
+            # exact, while preserving full 20 KB dram_seg on ESP32-H2 and IDF 5.3):
+            #   - ESP32-P4 (IDF 5.5/6.0 28 KB loader): +2 KB (0x800); IDF >= 6.1
+            #     has a 32 KB loader and is skipped in patch_bootloader_ld.cmake.
+            #   - ESP32-C5 / ESP32-C61: +1 KB (0x400) for balanced loader/DRAM headroom.
+            set(_bsp_loader_dram_shift "0")
+            if(CONFIG_ESP_ROM_ECDSA_VERIFY_PATCH
+                AND CONFIG_SECURE_SIGNED_APPS_ECDSA_V2_SCHEME
+                AND "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_GREATER_EQUAL "5.4")
+                if(CONFIG_IDF_TARGET_ESP32P4)
+                    set(_bsp_loader_dram_shift "0x800")
+                elseif(CONFIG_IDF_TARGET_ESP32C5 OR CONFIG_IDF_TARGET_ESP32C61)
+                    set(_bsp_loader_dram_shift "0x400")
+                endif()
+            endif()
             set_property(GLOBAL PROPERTY _BSP_LD_PATCH_SCHEDULED YES)
             set_property(GLOBAL PROPERTY _BSP_LD_PATCH_SCRIPT "${_bsp_patch_script}")
             set_property(GLOBAL PROPERTY _BSP_LD_PATCH_BUILD_DIR "${CMAKE_BINARY_DIR}")
             set_property(GLOBAL PROPERTY _BSP_LD_PATCH_IDF_TARGET "${CONFIG_IDF_TARGET}")
             set_property(GLOBAL PROPERTY _BSP_LD_PATCH_IS_IDF6 "${_bsp_is_idf6}")
+            set_property(GLOBAL PROPERTY _BSP_LD_PATCH_LOADER_DRAM_SHIFT "${_bsp_loader_dram_shift}")
             cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}"
                 CALL _bootloader_support_plus_attach_loader_rules)
         endif()

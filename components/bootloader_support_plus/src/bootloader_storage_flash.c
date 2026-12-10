@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <inttypes.h>
+#include <stdbool.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -14,196 +16,170 @@
 
 #ifdef CONFIG_BOOTLOADER_WDT_ENABLE
 static wdt_hal_context_t rtc_wdt_ctx = RWDT_HAL_CONTEXT_DEFAULT();
-static bool rtc_wdt_ctx_enabled = false;
+static uint32_t s_write_count = 0;
 #endif
 
 #ifndef MIN
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #endif
 
-#define BYTE_STREAM_BUFFER_SIZE (4 * 1024) // Note: The length must not small than DELTA_BLOCK_SIZE/XZ_IOBUF_SIZE
+/* Coalesce arbitrary-length OTA output (from XZ or ddelta) in RAM and only
+ * program flash in 32-byte-aligned chunks. Under Flash Encryption, XTS-AES
+ * encrypts in 32-byte blocks and bootloader_flash_write() rejects unaligned
+ * addresses/sizes; flash read-modify-write without sector erase would corrupt
+ * already-programmed ciphertext blocks. */
+#define FLASH_WRITE_BUFFER_SIZE (4 * 1024)
+#define FLASH_WRITE_ALIGN_SIZE  (32U)
 
 static const char *TAG = "boot_flash";
 
 static bootloader_custom_ota_config_t *custom_ota_config;
+static uint8_t *s_write_buf;
+static size_t s_buf_used;
 
-#define BOOTLOADER_STORAGE_FLASH_STREAM_SUPPORT
-
-#ifdef BOOTLOADER_STORAGE_FLASH_STREAM_SUPPORT
-typedef struct {
-    size_t left_addr;
-    size_t left_size;
-    size_t mid_off;
-    size_t mid_size;
-    size_t right_off;
-    size_t right_size;
-    uint8_t *stream_buffer;
-} esp_byte_stream_obj_t;
-
-static esp_byte_stream_obj_t *byte_stream;
-
-/**
- * When reading flash in bootloader, src_addr, dest_addr and read_size have to be 4-byte aligned.
- * When writing flash in bootloader, src_addr and write_size have to be 4-byte aligned. If write_encrypted is set, dest_addr and size must be 32-byte aligned.
- * In order to remove the above restrictions on reading and writing flash, we use the help function to realize the streaming reading and writing of flash.
- * Large operations are split into (up to) 3 parts:
- * - Left padding: 4 bytes up to the first 4-byte aligned destination offset.
- * - Middle part
- * - Right padding: 4 bytes from the last 4-byte aligned offset covered.
- * Note: This is not a thread safe function.
- */
-static size_t bootloader_storage_flash_stream_read(size_t src_addr, size_t size, bool allow_decrypt)
+static esp_err_t flash_write_aligned_chunk(size_t len)
 {
-    size_t actual_read_size = 0;
-
-    byte_stream->left_addr = src_addr & ~3U;
-    byte_stream->left_size = MIN(((src_addr + 3) & ~3U) - src_addr, size);
-    byte_stream->mid_off = byte_stream->left_size;
-    byte_stream->mid_size = (size - byte_stream->left_size) & ~3U;
-    byte_stream->right_off = byte_stream->left_size + byte_stream->mid_size;
-    byte_stream->right_size = size - byte_stream->mid_size - byte_stream->left_size;
-
-    if (byte_stream->left_size > 0) {
-        actual_read_size += 4;
-    }
-
-    actual_read_size += byte_stream->mid_size;
-
-    if (byte_stream->right_size > 0) {
-        actual_read_size += 4;
-    }
-
-    ESP_LOGD(TAG, "src_addr: %u, size: %u, left_addr: %u, actual_read_size: %u",
-             (unsigned)src_addr, (unsigned)size, (unsigned)byte_stream->left_addr,
-             (unsigned)actual_read_size);
-    /* Honor allow_decrypt so RMW of the destination does not share the
-     * cache-mapped MMU window with source reads when encryption is off. */
-    bootloader_custom_sync_int_cache();
-    if (bootloader_flash_read(byte_stream->left_addr, byte_stream->stream_buffer,
-                              actual_read_size, allow_decrypt) != ESP_OK) {
-        ESP_LOGE(TAG, "read origin old err");
-        return 0;
-    }
-    return actual_read_size;
-}
-
-esp_err_t bootloader_storage_flash_write(size_t dest_addr, void *src, size_t size, bool allow_decrypt)
-{
-    size_t actual_read_size = 0;
-    if (size == 0) {
+    if (len == 0) {
         return ESP_OK;
     }
 
-    if (!src) {
+    if ((len % FLASH_WRITE_ALIGN_SIZE) != 0 ||
+            len > custom_ota_config->dst_size - custom_ota_config->dst_offset) {
+        ESP_LOGE(TAG, "invalid aligned flash write len=%u", (unsigned)len);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    uint32_t dest_addr = custom_ota_config->dst_addr + custom_ota_config->dst_offset;
+    if ((dest_addr % FLASH_WRITE_ALIGN_SIZE) != 0) {
+        ESP_LOGE(TAG, "unaligned flash write addr=0x%" PRIx32, dest_addr);
         return ESP_ERR_INVALID_ARG;
     }
 
-    actual_read_size = bootloader_storage_flash_stream_read(dest_addr, size, allow_decrypt);
-    if (actual_read_size == ESP_OK) {
-        ESP_LOGE(TAG, "read to stream buf err");
-        return ESP_FAIL;
+    bool encryption = bootloader_custom_flash_encryption_enabled();
+    ESP_LOGD(TAG, "write addr=0x%" PRIx32 ", len=%u, enc=%d", dest_addr, (unsigned)len, (int)encryption);
+
+    /* Write back dirty L1 DCache lines (ESP32-P4) before ROM SPI flash write.
+     * Note: when encryption == true, bootloader_flash_write() may encrypt
+     * s_write_buf[0..len) in place; those bytes are discarded immediately after. */
+    bootloader_custom_sync_int_cache();
+    esp_err_t err = bootloader_flash_write(dest_addr, s_write_buf, len, encryption);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "flash write failed at 0x%" PRIx32 " len=%u err=0x%x",
+                 dest_addr, (unsigned)len, (unsigned)err);
+        return err;
     }
 
-    memcpy(byte_stream->stream_buffer + (dest_addr - byte_stream->left_addr), src, size);
+    custom_ota_config->dst_offset += (uint32_t)len;
 
-    bootloader_custom_sync_int_cache();
-    return bootloader_flash_write(byte_stream->left_addr, byte_stream->stream_buffer, actual_read_size, allow_decrypt);
+#ifdef CONFIG_BOOTLOADER_WDT_ENABLE
+    if ((s_write_count % 25U) == 0U) { // Each full flush writes 4 KB; feed the watchdog every 25 writes (~100 KB).
+        if (wdt_hal_is_enabled(&rtc_wdt_ctx)) {
+            wdt_hal_write_protect_disable(&rtc_wdt_ctx);
+            wdt_hal_feed(&rtc_wdt_ctx);
+            wdt_hal_write_protect_enable(&rtc_wdt_ctx);
+        }
+    }
+    s_write_count++;
+#endif
+
+    return ESP_OK;
 }
 
 int bootloader_storage_flash_init(bootloader_custom_ota_params_t *params)
 {
-    custom_ota_config = params->config;
+    if (params == NULL || params->config == NULL) {
+        return -1;
+    }
 
-    /*
-    *In bootloader, If write_encrypted is set, dest_addr and size must be 32-byte aligned.
-    *The stream buffer used to avoid the restriction on byte alignment and realize byte streaming reading/writing.
-    */
-    byte_stream = (esp_byte_stream_obj_t *)bootloader_custom_malloc(sizeof(esp_byte_stream_obj_t));
-    byte_stream->stream_buffer = (uint8_t *)bootloader_custom_malloc(BYTE_STREAM_BUFFER_SIZE + 64);
+    if ((params->config->dst_addr % FLASH_WRITE_ALIGN_SIZE) != 0 ||
+            (params->config->dst_size % FLASH_WRITE_ALIGN_SIZE) != 0 ||
+            params->config->dst_size == 0) {
+        ESP_LOGE(TAG, "OTA destination partition is not 32-byte aligned");
+        return -1;
+    }
+
+    custom_ota_config = params->config;
+    s_buf_used = 0;
+#ifdef CONFIG_BOOTLOADER_WDT_ENABLE
+    s_write_count = 0;
+#endif
+
+    if (s_write_buf == NULL) {
+        s_write_buf = (uint8_t *)bootloader_custom_malloc(FLASH_WRITE_BUFFER_SIZE);
+        if (s_write_buf == NULL) {
+            ESP_LOGE(TAG, "alloc flash write buffer failed");
+            return -1;
+        }
+    }
 
     return 0;
 }
 
 int bootloader_storage_flash_input(void *buf, int size)
 {
-    bool encryption = false;
-    static uint32_t write_count = 0;
-
-    if (size < 0) {
+    if (size <= 0 || buf == NULL) {
         return 0;
     }
-    if ((uint32_t)size > custom_ota_config->dst_size - custom_ota_config->dst_offset) {
+
+    if (custom_ota_config == NULL || s_write_buf == NULL) {
+        ESP_LOGE(TAG, "storage flash not initialized");
+        return 0;
+    }
+
+    if (s_buf_used > custom_ota_config->dst_size ||
+            custom_ota_config->dst_offset > custom_ota_config->dst_size - s_buf_used ||
+            (size_t)size > (size_t)(custom_ota_config->dst_size - custom_ota_config->dst_offset) - s_buf_used) {
         ESP_LOGE(TAG, "write exceeds destination partition");
         return 0;
     }
 
-    if (bootloader_custom_flash_encryption_enabled()) {
-        encryption = true;
-    }
-    if (bootloader_storage_flash_write(custom_ota_config->dst_addr + custom_ota_config->dst_offset, buf, size, encryption) != ESP_OK) {
-        ESP_LOGE(TAG, "error");
-        return 0;
-    }
-    custom_ota_config->dst_offset += size;
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t remaining = (size_t)size;
 
-#ifdef CONFIG_BOOTLOADER_WDT_ENABLE
-    if (!(write_count % 25)) { // The current buffer for writing data is 4KB, so a maximum of 4KB can be written at one time. We feed the watchdog here every 25 times
-        rtc_wdt_ctx_enabled = wdt_hal_is_enabled(&rtc_wdt_ctx);
-        if (true == rtc_wdt_ctx_enabled) {
-            wdt_hal_write_protect_disable(&rtc_wdt_ctx);
-            wdt_hal_feed(&rtc_wdt_ctx);
-            wdt_hal_write_protect_enable(&rtc_wdt_ctx);
+    while (remaining > 0) {
+        size_t space = FLASH_WRITE_BUFFER_SIZE - s_buf_used;
+        size_t chunk = MIN(space, remaining);
+
+        memcpy(s_write_buf + s_buf_used, src, chunk);
+        s_buf_used += chunk;
+        src += chunk;
+        remaining -= chunk;
+
+        if (s_buf_used == FLASH_WRITE_BUFFER_SIZE) {
+            if (flash_write_aligned_chunk(FLASH_WRITE_BUFFER_SIZE) != ESP_OK) {
+                return 0;
+            }
+            s_buf_used = 0;
         }
     }
-    write_count++;
-#endif
-
-    return size;
-}
-#else // Not BOOTLOADER_STORAGE_FLASH_STREAM_SUPPORT
-
-int bootloader_storage_flash_init(bootloader_custom_ota_params_t *params)
-{
-    custom_ota_config = params->config;
-
-    return 0;
-}
-
-int bootloader_storage_flash_input(void *buf, int size)
-{
-    bool encryption = false;
-    static uint32_t write_count = 0;
-
-    if (size < 0) {
-        return 0;
-    }
-    if ((uint32_t)size > custom_ota_config->dst_size - custom_ota_config->dst_offset) {
-        ESP_LOGE(TAG, "write exceeds destination partition");
-        return 0;
-    }
-
-    uint32_t dst_addr = custom_ota_config->dst_addr + custom_ota_config->dst_offset;
-    ESP_LOGD(TAG, "write buffer %x to %x, len %d", buf, dst_addr, size);
-    if (bootloader_custom_flash_encryption_enabled()) {
-        encryption = true;
-    }
-    bootloader_custom_sync_int_cache();
-    bootloader_flash_write(custom_ota_config->dst_addr + custom_ota_config->dst_offset, buf, size, encryption);
-    custom_ota_config->dst_offset += size;
-
-#ifdef CONFIG_BOOTLOADER_WDT_ENABLE
-    if (!(write_count % 25)) { // The current buffer for writing data is 4KB, so a maximum of 4KB can be written at one time. We feed the watchdog here every 25 times
-        rtc_wdt_ctx_enabled = wdt_hal_is_enabled(&rtc_wdt_ctx);
-        if (true == rtc_wdt_ctx_enabled) {
-            wdt_hal_write_protect_disable(&rtc_wdt_ctx);
-            wdt_hal_feed(&rtc_wdt_ctx);
-            wdt_hal_write_protect_enable(&rtc_wdt_ctx);
-        }
-    }
-    write_count++;
-#endif
 
     return size;
 }
 
-#endif // end BOOTLOADER_STORAGE_FLASH_STREAM_SUPPORT
+esp_err_t bootloader_storage_flash_flush(void)
+{
+    if (custom_ota_config == NULL || s_write_buf == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_buf_used == 0) {
+        return ESP_OK;
+    }
+
+    size_t aligned_len = (s_buf_used + (FLASH_WRITE_ALIGN_SIZE - 1U)) & ~(size_t)(FLASH_WRITE_ALIGN_SIZE - 1U);
+    if (aligned_len > FLASH_WRITE_BUFFER_SIZE) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    if (aligned_len > s_buf_used) {
+        memset(s_write_buf + s_buf_used, 0xFF, aligned_len - s_buf_used);
+    }
+
+    esp_err_t err = flash_write_aligned_chunk(aligned_len);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    s_buf_used = 0;
+    return ESP_OK;
+}

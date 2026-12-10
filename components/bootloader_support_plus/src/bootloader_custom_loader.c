@@ -14,9 +14,11 @@
  * Secure Boot V2 permanent enable or Flash Encryption first-boot partition
  * encryption).
  *
- * INVARIANT: Functions in this file MUST NOT call any symbol located in
- * iram_seg (including O-group OTA/XZ/ddelta/malloc helpers). Keep this unit
- * completely stateless and self-contained.
+ * INVARIANT: Functions in this file (and every symbol transitively reachable
+ * from them, verified by I2 in tools/check_bootloader_xz_iram.py) MUST NOT
+ * reside in iram_seg (including O-group OTA/XZ/ddelta/malloc helpers and SDK
+ * ECDSA verification patches, which patch_bootloader_ld.cmake also places in
+ * iram_loader_seg). Keep this unit completely stateless and self-contained.
  */
 
 #include <string.h>
@@ -216,7 +218,10 @@ esp_err_t __wrap_esp_image_verify(esp_image_load_mode_t mode, const esp_partitio
             uint32_t image_len = data_off + header.length;
 #if defined(CONFIG_SECURE_BOOT_V2_ENABLED)
             uint32_t packed_len = ALIGN_UP(sizeof(bootloader_custom_ota_header_t) + header.length, FLASH_SECTOR_SIZE);
-            uint32_t signed_len = header_off + packed_len + sizeof(ets_secure_boot_signature_t);
+            /* Secure Boot V2 appends a single 4 KB signature sector (sizeof(ets_secure_boot_signature_t) == 4096
+             * on all targets). Use FLASH_SECTOR_SIZE directly so IDF v5.2 (where esp_secure_boot.h does not
+             * expose ets_secure_boot_signature_t) and IDF v6.2+ (which removed bootloader_signature.h) both build. */
+            uint32_t signed_len = header_off + packed_len + FLASH_SECTOR_SIZE;
             if (signed_len > image_len) {
                 image_len = signed_len;
             }
