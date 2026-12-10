@@ -16,6 +16,7 @@ extern "C" {
 #endif
 
 #include "esp_mcp_data.h"
+#include "esp_mcp_mgr.h"
 #include "esp_mcp_property.h"
 #include "esp_mcp_tool.h"
 
@@ -195,7 +196,7 @@ typedef struct esp_mcp_s {
     void *prompts;                   /*!< Prompt registry (opaque) */
     void *completion;                /*!< Completion provider (opaque) */
     void *tasks;                     /*!< Task store (opaque) */
-    void *mgr_ctx;                   /*!< Back-pointer to manager context (opaque) */
+    esp_mcp_mgr_handle_t mgr_handle;  /*!< Back-reference to the manager */
     esp_mcp_mbuf_t mbuf;              /*!< Message buffer for responses */
     SemaphoreHandle_t mutex;          /*!< Mutex to serialize request handling */
     SemaphoreHandle_t resource_sub_mutex; /*!< Protects resource_subscriptions[] and count */

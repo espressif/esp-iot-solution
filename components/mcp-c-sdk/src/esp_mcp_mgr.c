@@ -211,15 +211,15 @@ static esp_err_t esp_mcp_mgr_delete(esp_mcp_mgr_t *mcp_ctx)
     return ESP_OK;
 }
 
-/** Clear engine back-pointer when tearing down a context that never completed esp_mcp_mgr_init. */
+/** Clear the engine reference when tearing down its manager. */
 static void esp_mcp_mgr_detach_engine_if_bound(esp_mcp_mgr_t *mcp_ctx)
 {
     if (!mcp_ctx || !mcp_ctx->config.instance) {
         return;
     }
     esp_mcp_t *engine = (esp_mcp_t *)mcp_ctx->config.instance;
-    if (engine->mgr_ctx == (void *)mcp_ctx) {
-        engine->mgr_ctx = NULL;
+    if (engine->mgr_handle == (esp_mcp_mgr_handle_t)mcp_ctx) {
+        engine->mgr_handle = 0;
     }
 }
 
@@ -488,10 +488,12 @@ esp_err_t esp_mcp_mgr_init(esp_mcp_mgr_config_t config, esp_mcp_mgr_handle_t *ha
 
     mcp_ctx->config = config;
 
-    // Best-effort back pointer for engine -> manager notifications
+    esp_mcp_mgr_handle_t mgr_handle = (esp_mcp_mgr_handle_t)mcp_ctx;
+
+    // Back-reference for engine -> manager notifications
     if (mcp_ctx->config.instance) {
         esp_mcp_t *engine = (esp_mcp_t *)mcp_ctx->config.instance;
-        engine->mgr_ctx = (void *)mcp_ctx;
+        engine->mgr_handle = mgr_handle;
     }
 
     const esp_mcp_transport_t *transport = &mcp_ctx->config.transport;
@@ -502,7 +504,7 @@ esp_err_t esp_mcp_mgr_init(esp_mcp_mgr_config_t config, esp_mcp_mgr_handle_t *ha
         return ESP_ERR_NO_MEM;
     }
 
-    transport->init((esp_mcp_mgr_handle_t)mcp_ctx, &mcp_ctx->transport_handle);
+    transport->init(mgr_handle, &mcp_ctx->transport_handle);
     if (!mcp_ctx->transport_handle) {
         ESP_LOGE(TAG, "Failed to initialize transport");
         transport->delete_config(mcp_ctx->transport_config);
@@ -511,7 +513,7 @@ esp_err_t esp_mcp_mgr_init(esp_mcp_mgr_config_t config, esp_mcp_mgr_handle_t *ha
         return ESP_ERR_INVALID_STATE;
     }
 
-    *handle = (esp_mcp_mgr_handle_t)mcp_ctx;
+    *handle = mgr_handle;
 
     return ESP_OK;
 }
@@ -521,12 +523,7 @@ esp_err_t esp_mcp_mgr_deinit(esp_mcp_mgr_handle_t handle)
     esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
     ESP_RETURN_ON_FALSE(mcp_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid MCP handle");
 
-    if (mcp_ctx->config.instance) {
-        esp_mcp_t *engine = (esp_mcp_t *)mcp_ctx->config.instance;
-        if (engine->mgr_ctx == (void *)mcp_ctx) {
-            engine->mgr_ctx = NULL;
-        }
-    }
+    esp_mcp_mgr_detach_engine_if_bound(mcp_ctx);
 
     const esp_mcp_transport_t *transport = &mcp_ctx->config.transport;
     if (transport->delete_config) {

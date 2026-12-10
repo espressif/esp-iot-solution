@@ -2,6 +2,20 @@
 
 This directory contains unit tests for the MCP C SDK component.
 
+## 64-bit Linux handle regression
+
+With ESP-IDF 6.1 and its Linux target build dependencies installed, run the
+following from this directory:
+
+```sh
+idf.py --preview -C host set-target linux
+idf.py -C host build
+./host/build/mcp_handles_host_test.elf
+```
+
+The test uses a custom transport to exercise manager initialization, start,
+engine notifications, stop, and teardown on the host.
+
 ## Test Coverage
 
 The test application covers all public APIs:

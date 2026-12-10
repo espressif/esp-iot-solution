@@ -4216,6 +4216,18 @@
     - <<: *if-dev-push
       changes: *patterns-components_elf_loader_host
 
+.rules:pre_check:mcp_c_sdk_host:
+  rules:
+    - <<: *if-protected
+    - <<: *if-label-pre_check
+    - <<: *if-trigger-job
+    - <<: *if-dev-push
+      changes: *patterns-components_mcp_c_sdk
+    - <<: *if-dev-push
+      changes:
+        - ".gitlab/ci/pre_check.yml"
+        - ".gitlab/ci/rules.yml"
+
 .rules:pre_check:components:
   rules:
     - <<: *if-protected
