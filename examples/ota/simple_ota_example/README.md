@@ -4,6 +4,8 @@
 # Simple OTA example
 ## Overview
 
+This example requires ESP-IDF v5.3 or newer (matching `bootloader_support_plus` >= 0.9.0). Projects that must stay on ESP-IDF v5.0–v5.2 should pin `bootloader_support_plus` `<=0.8.0`.
+
 ESP32-P4 requires ESP-IDF v5.5.5 or newer and chip revision 3 or newer. `CONFIG_ESP32P4_SELECTS_REV_LESS_V3` is not supported.
 
 ESP32-S31 requires ESP-IDF v6.1 or newer. On IDF 6.1 it is a preview target, so select it with `idf.py --preview set-target esp32s31`.

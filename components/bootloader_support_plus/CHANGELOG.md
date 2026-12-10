@@ -1,8 +1,13 @@
 # ChangeLog
 
-## v0.8.1-dev - 2026-12-09
+## v0.9.0 - 2026-12-15
 
+- Raise the minimum supported ESP-IDF version to v5.3 (`idf: ">=5.3"`), dropping support for EOL ESP-IDF v5.0–v5.2 (including ESP32-S3's 16 KiB bootloader `dram_seg` on IDF v5.2). Projects that must stay on ESP-IDF v5.0–v5.2 should pin `bootloader_support_plus` `<=0.8.0` or upgrade ESP-IDF.
 - Fix app-side `esp_image_verify()` (when `CONFIG_BOOTLOADER_COMPRESSED_ENABLED` is enabled) skipping `__real_esp_image_verify()` and returning `ESP_OK` for standard ESP-IDF images (`OTA_IMAGE_TYPE_1`); app builds now run native ESP-IDF image verification and return its result (affecting `esp_ota_end()`, `esp_ota_set_boot_partition()`, rollback checks, and bootloader OTA staging verification).
+- Fix `iram_loader_seg` overflow when enabling Flash Encryption and Secure Boot V2 (with or without ddelta) across ESP-IDF v5.x and v6.x by isolating loader-phase verification (`bootloader_custom_loader.c`) and IDF's ECDSA verification patches (`esp_rom_ecdsa.*`, `bootloader_ecdsa.*`) in `.iram_loader.text` (with a zero-sum internal `dram_seg`/`iram_loader_seg` rebalance on IDF >= 5.4 28 KB loader targets that require it under `ESP_ROM_ECDSA_VERIFY_PATCH` + ECDSA V2: 2 KB on ESP32-P4, 1 KB on ESP32-C5/C61; ESP32-H2 keeps its full 20 KB `dram_seg`) and moving OTA/XZ/ddelta code into a 16 KB downward-expanded `iram_seg` on non-ESP32 targets while preserving the standard 3-segment bootloader image and app/bootloader RAM boundary.
+- Fix Flash Encryption and Secure Boot V2 image verification in `__wrap_esp_image_verify()`: populate `image_data->image_len` for `CONFIG_SECURE_FLASH_ENCRYPT_ONLY_IMAGE_LEN_IN_APP_PART`, enable ECDSA V2 signature verification alongside RSA, reduce the MD5 verification stack buffer from 4 KB to 1 KB, and force-link wrapper symbols (`-Wl,-u`) so link order cannot drop them.
+- Fix separate-bus (ESP32-C2/C3/S3) bootloader XZ heap ceiling calculation to stay below the expanded `iram_seg` DRAM alias, seal the bump heap on OTA exit, and fix the sector-alignment guard in `bootloader_custom_ota_main()` returning an error code as a boot slot index instead of rolling back.
+- Fix Flash Encryption OTA write failures with ddelta patches and non-32-byte-aligned compressed images (`size % 32 == 16`) by replacing 4-byte flash read-modify-write in `bootloader_storage_flash.c` with a 4 KB RAM write-coalescing buffer and flushing any trailing partial block padded with `0xFF` on 32-byte boundaries.
 
 ## v0.8.0 - 2026-11-11
 

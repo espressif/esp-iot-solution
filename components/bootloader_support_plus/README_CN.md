@@ -12,20 +12,20 @@ bootloader support plus 是乐鑫基于 [ESP-IDF](https://github.com/espressif/e
 - 支持在 bootloader 阶段对`差分压缩`固件进行`解压缩`和`差分解码`，并加载还原后的固件。
 - 可直接使用 ESP-IDF 中原生的 OTA 接口，例如 [esp_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/ota.html#api-reference)、[esp_https_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/esp_https_ota.html#api-reference)。
 
-下表总结了适配 `bootloader support plus` 的乐鑫芯片以及其对应的 ESP-IDF 版本：
+下表总结了适配 `bootloader support plus` 的乐鑫芯片以及其对应的 ESP-IDF 版本（自 v0.9.0 起最低支持 **ESP-IDF v5.3**；仍需停留在 ESP-IDF v5.0–v5.2 的工程请固定使用 `bootloader_support_plus` `<=0.8.0`）：
 
-| Chip     | ESP-IDF Release/v5.0                                         | ESP-IDF Release/v5.1                                  | ESP-IDF Release/v5.4+                 | ESP-IDF Release/v5.5+                 |
-| -------- | ------------------------------------------------------------ | ------------------------------------------------------------ |------------------------------ |----------------------------- |
-| ESP32 | Supported | Supported | Supported | Supported |
-| ESP32-S3 | N/A | Supported | Supported | Supported |
-| ESP32-C2 | Supported | Supported | Supported | Supported |
-| ESP32-C3 | Supported | Supported | Supported | Supported |
-| ESP32-C5 | N/A | N/A | Supported | Supported |
-| ESP32-C6 | N/A | Supported | Supported | Supported |
-| ESP32-H2 | N/A | Supported | Supported | Supported |
-| ESP32-C61 | N/A | N/A  | N/A | Supported |
-| ESP32-P4 | N/A | N/A | N/A | v5.5.5+，rev ≥ 3 |
-| ESP32-S31 | N/A | N/A | N/A | v6.1+ |
+| Chip      | ESP-IDF Release/v5.3 | ESP-IDF Release/v5.4 | ESP-IDF Release/v5.5+ |
+| --------- | -------------------- | -------------------- | --------------------- |
+| ESP32     | Supported            | Supported            | Supported             |
+| ESP32-S3  | Supported            | Supported            | Supported             |
+| ESP32-C2  | Supported            | Supported            | Supported             |
+| ESP32-C3  | Supported            | Supported            | Supported             |
+| ESP32-C5  | N/A                  | Supported            | Supported             |
+| ESP32-C6  | Supported            | Supported            | Supported             |
+| ESP32-H2  | Supported            | Supported            | Supported             |
+| ESP32-C61 | N/A                  | N/A                  | Supported             |
+| ESP32-P4  | N/A                  | N/A                  | v5.5.5+，rev ≥ 3      |
+| ESP32-S31 | N/A                  | N/A                  | v6.1+                 |
 
 ## 压缩更新
 

@@ -31,6 +31,15 @@ else()
     list(APPEND requires "app_update" "esp_partition")
 endif()
 
+# Minimum supported ESP-IDF version is v5.3 (ESP-IDF v5.0-v5.2 have reached EOL;
+# projects that must stay on older IDF versions should pin bootloader_support_plus <= 0.8.0).
+if("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_LESS "5.3")
+    message(FATAL_ERROR
+        "bootloader_support_plus >= 0.9.0 requires ESP-IDF >= 5.3 "
+        "(this build is ${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}). "
+        "Upgrade ESP-IDF or pin bootloader_support_plus <= 0.8.0.")
+endif()
+
 # ESP32-P4 is supported from IDF v5.5.5 and only for chip revision >= 3.
 # CONFIG_ESP32P4_SELECTS_REV_LESS_V3 selects the rev < 3 memory map.
 if(CONFIG_IDF_TARGET_ESP32P4)

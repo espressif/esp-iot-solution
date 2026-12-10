@@ -12,20 +12,20 @@
 - Decompress and decode a differentially compressed (ddelta) firmware in the bootloader and load the restored image.
 - Use native ESP-IDF OTA APIs directly, such as [esp_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/ota.html#api-reference) and [esp_https_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/esp_https_ota.html#api-reference).
 
-The following table shows the Espressif SoCs that are compatible with `bootloader support plus` and their corresponding ESP-IDF versions:
+The following table shows the Espressif SoCs that are compatible with `bootloader support plus` and their corresponding ESP-IDF versions (starting from v0.9.0, the minimum supported ESP-IDF version is **v5.3**; projects that must stay on ESP-IDF v5.0–v5.2 should pin `bootloader_support_plus` `<=0.8.0`):
 
-| Chip     | ESP-IDF Release/v5.0                                         | ESP-IDF Release/v5.1                                  | ESP-IDF Release/v5.4+                 | ESP-IDF Release/v5.5+                 |
-| -------- | ------------------------------------------------------------ | ------------------------------------------------------------ |------------------------------ |------------------------------ |
-| ESP32 | Supported | Supported | Supported | Supported |
-| ESP32-S3 | N/A | Supported | Supported | Supported |
-| ESP32-C2 | Supported | Supported | Supported | Supported |
-| ESP32-C3 | Supported | Supported | Supported | Supported |
-| ESP32-C5 | N/A | N/A | Supported | Supported |
-| ESP32-C6 | N/A | Supported | Supported | Supported |
-| ESP32-H2 | N/A | Supported | Supported | Supported |
-| ESP32-C61 | N/A | N/A  | N/A | Supported |
-| ESP32-P4 | N/A | N/A | N/A | v5.5.5+, rev ≥ 3 |
-| ESP32-S31 | N/A | N/A | N/A | v6.1+ (preview: `idf.py --preview set-target esp32s31`) |
+| Chip      | ESP-IDF Release/v5.3 | ESP-IDF Release/v5.4 | ESP-IDF Release/v5.5+ |
+| --------- | -------------------- | -------------------- | --------------------- |
+| ESP32     | Supported            | Supported            | Supported             |
+| ESP32-S3  | Supported            | Supported            | Supported             |
+| ESP32-C2  | Supported            | Supported            | Supported             |
+| ESP32-C3  | Supported            | Supported            | Supported             |
+| ESP32-C5  | N/A                  | Supported            | Supported             |
+| ESP32-C6  | Supported            | Supported            | Supported             |
+| ESP32-H2  | Supported            | Supported            | Supported             |
+| ESP32-C61 | N/A                  | N/A                  | Supported             |
+| ESP32-P4  | N/A                  | N/A                  | v5.5.5+, rev ≥ 3      |
+| ESP32-S31 | N/A                  | N/A                  | v6.1+ (preview: `idf.py --preview set-target esp32s31`) |
 
 ## Compressed update
 

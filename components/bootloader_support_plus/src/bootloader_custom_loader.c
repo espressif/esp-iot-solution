@@ -219,8 +219,8 @@ esp_err_t __wrap_esp_image_verify(esp_image_load_mode_t mode, const esp_partitio
 #if defined(CONFIG_SECURE_BOOT_V2_ENABLED)
             uint32_t packed_len = ALIGN_UP(sizeof(bootloader_custom_ota_header_t) + header.length, FLASH_SECTOR_SIZE);
             /* Secure Boot V2 appends a single 4 KB signature sector (sizeof(ets_secure_boot_signature_t) == 4096
-             * on all targets). Use FLASH_SECTOR_SIZE directly so IDF v5.2 (where esp_secure_boot.h does not
-             * expose ets_secure_boot_signature_t) and IDF v6.2+ (which removed bootloader_signature.h) both build. */
+             * on all targets). Use FLASH_SECTOR_SIZE directly so both IDF v5.x and IDF v6.2+ (which removed
+             * bootloader_signature.h) build without depending on internal signature struct headers. */
             uint32_t signed_len = header_off + packed_len + FLASH_SECTOR_SIZE;
             if (signed_len > image_len) {
                 image_len = signed_len;

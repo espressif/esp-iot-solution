@@ -156,12 +156,12 @@
 #   IDF 6.0/6.0.1 patches generated bootloader[.rev3].ld;
 #   IDF 6.0.2+ patches generated bootloader.memory.ld + bootloader.sections.ld.
 # Pin v5.5.5 and v6.0.1 so those layouts are not only covered by floating
-# release branches. ESP32-P4 is built only when IDF_VERSION >= 5.5.5.
-# ESP32-S31 is built only when IDF_VERSION >= 6.1 (release-v6.1 in this matrix).
+# release branches. Minimum supported IDF version for bootloader_support_plus
+# 0.9.0+ is v5.3 (v5.0-v5.2 have reached EOL). ESP32-P4 is built only when
+# IDF_VERSION >= 5.5.5; ESP32-S31 is built only when IDF_VERSION >= 6.1.
 .build_idf_active_release_version_with_idf6_ota:
   parallel:
     matrix:
-      - IMAGE: espressif/idf:release-v5.2
       - IMAGE: espressif/idf:release-v5.3
       - IMAGE: espressif/idf:release-v5.4
       - IMAGE: espressif/idf:v5.5.5
