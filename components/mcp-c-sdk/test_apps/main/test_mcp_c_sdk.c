@@ -17,6 +17,9 @@
 #include "unity.h"
 #include "cJSON.h"
 #include "esp_http_client.h"
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+#include "esp_http_server.h"
+#endif
 #include "esp_mcp_engine.h"
 #include "esp_mcp_mgr.h"
 #include "esp_mcp_tool.h"
@@ -1148,6 +1151,105 @@ TEST_CASE("test_http_client_auth_api_accepts_http_client_transport", "[mcp][http
                       esp_mcp_mgr_set_auth_callback(handle, test_http_auth_callback, NULL));
     TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_bearer_token(handle, NULL));
     TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_auth_callback(handle, NULL, NULL));
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+#endif
+
+TEST_CASE("test_http_server_bearer_token_api_rejects_invalid_and_non_server_transport", "[mcp][http][auth]")
+{
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(0, "token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_clear_server_bearer_token(0));
+
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+
+    int test_config = 12345;
+    esp_mcp_mgr_config_t config = {
+        .transport = mock_transport,
+        .config = &test_config,
+        .instance = mcp
+    };
+
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(handle, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(handle, ""));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle, "token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(handle));
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+
+#if CONFIG_MCP_TRANSPORT_HTTP_CLIENT
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+    esp_http_client_config_t http_cfg = {
+        .url = "http://example.com",
+        .timeout_ms = 1000,
+    };
+    esp_mcp_mgr_config_t client_cfg = {
+        .transport = esp_mcp_transport_http_client,
+        .config = &http_cfg,
+        .instance = mcp
+    };
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(client_cfg, &handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle, "token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+#endif
+}
+
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+TEST_CASE("test_http_server_bearer_token_api_modes_boundaries_and_lifecycle", "[mcp][http][auth]")
+{
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+
+    httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
+    http_cfg.server_port = 0;
+    http_cfg.ctrl_port = 0;
+    esp_mcp_mgr_config_t config = {
+        .transport = esp_mcp_transport_http_server,
+        .config = &http_cfg,
+        .instance = mcp
+    };
+
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(handle, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(handle, ""));
+
+#if !CONFIG_MCP_HTTP_AUTH_ENABLE || CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle, "runtime-token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(handle));
+#else
+    char token_buf[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN + 4] = {0};
+    memset(token_buf, 'a', ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN);
+    token_buf[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN] = '\0';
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, "x"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, token_buf));
+    memset(token_buf, 'z', ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN);
+
+    token_buf[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN] = 'b';
+    token_buf[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN + 1] = '\0';
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, esp_mcp_mgr_set_server_bearer_token(handle, token_buf));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(handle));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(handle));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, "after-clear"));
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, "while-running"));
+    ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_set_server_bearer_token(handle, "after-stop"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_clear_server_bearer_token(handle));
+#endif
 
     ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));

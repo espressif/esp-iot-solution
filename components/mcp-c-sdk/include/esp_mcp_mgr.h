@@ -618,6 +618,11 @@ esp_err_t esp_mcp_mgr_post_initialized(esp_mcp_mgr_handle_t handle, const char *
 esp_err_t esp_mcp_mgr_open_stream(esp_mcp_mgr_handle_t handle);
 
 /**
+ * @brief Maximum byte length of a runtime HTTP server Bearer token (excluding null terminator)
+ */
+#define ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN 128
+
+/**
  * @brief Configure a static bearer token for the built-in HTTP client transport
  *
  * Passing NULL clears the configured token.
@@ -631,6 +636,46 @@ esp_err_t esp_mcp_mgr_open_stream(esp_mcp_mgr_handle_t handle);
  *      - ESP_ERR_NO_MEM: Out of memory
  */
 esp_err_t esp_mcp_mgr_set_bearer_token(esp_mcp_mgr_handle_t handle, const char *bearer_token);
+
+/**
+ * @brief Set or rotate the shared Bearer token for the built-in HTTP server transport
+ *
+ * Copies @p bearer_token into the server transport's fixed internal buffer (up to
+ * ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN bytes plus null terminator) without heap allocation.
+ * On success, replaces any previous Kconfig or runtime token, increments the credential
+ * generation, and invalidates existing sessions and SSE streams tied to the previous
+ * credential. On failure, the currently active credential is preserved unchanged.
+ *
+ * @param[in] handle MCP transport manager handle
+ * @param[in] bearer_token Non-empty null-terminated Bearer token string
+ *                         (at most ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN bytes)
+ * @return
+ *      - ESP_OK: Token updated successfully
+ *      - ESP_ERR_INVALID_ARG: Invalid handle, NULL token, or empty token
+ *      - ESP_ERR_INVALID_SIZE: Token length exceeds ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN
+ *      - ESP_ERR_NOT_SUPPORTED: Underlying transport is not the built-in HTTP server,
+ *                               HTTP Bearer auth is disabled, or JWT verification mode is enabled
+ *      - ESP_ERR_INVALID_STATE: Transport instance is stopping, stopped, or not initialized
+ */
+esp_err_t esp_mcp_mgr_set_server_bearer_token(esp_mcp_mgr_handle_t handle, const char *bearer_token);
+
+/**
+ * @brief Clear the shared Bearer token for the built-in HTTP server transport
+ *
+ * Wipes the server transport's stored Bearer token without heap allocation, increments
+ * the credential generation, and invalidates existing sessions and SSE streams. After
+ * clearing, protected HTTP endpoints reject all Bearer tokens without falling back to
+ * the Kconfig token until a new token is set via esp_mcp_mgr_set_server_bearer_token().
+ *
+ * @param[in] handle MCP transport manager handle
+ * @return
+ *      - ESP_OK: Token cleared successfully
+ *      - ESP_ERR_INVALID_ARG: Invalid handle
+ *      - ESP_ERR_NOT_SUPPORTED: Underlying transport is not the built-in HTTP server,
+ *                               HTTP Bearer auth is disabled, or JWT verification mode is enabled
+ *      - ESP_ERR_INVALID_STATE: Transport instance is stopping, stopped, or not initialized
+ */
+esp_err_t esp_mcp_mgr_clear_server_bearer_token(esp_mcp_mgr_handle_t handle);
 
 /**
  * @brief Configure an auth callback for the built-in HTTP client transport
