@@ -60,6 +60,7 @@ typedef struct {
 typedef struct {
     uint8_t channel;
     uint8_t is_init;
+    uint16_t last_read_vol;
     button_data_t btns[ADC_BUTTON_MAX_BUTTON];  /* all button on the channel */
     uint64_t last_time;  /* the last time of adc sample */
 } btn_adc_channel_t;
@@ -268,23 +269,22 @@ static uint32_t get_adc_voltage(adc_unit_t unit_id, uint8_t channel)
 uint8_t button_adc_get_key_level(button_driver_t *button_driver)
 {
     button_adc_obj *adc_btn = __containerof(button_driver, button_adc_obj, base);
-    static uint16_t vol = 0;
+    uint16_t vol;
     uint32_t ch = adc_btn->ch;
     uint32_t index = adc_btn->index;
-    ESP_RETURN_ON_FALSE(ch < ADC_BUTTON_CHANNEL_MAX(adc_btn->unit_id), 0, TAG, "channel out of range");
-    ESP_RETURN_ON_FALSE(index < ADC_BUTTON_MAX_BUTTON, 0, TAG, "button_index out of range");
 
     int ch_index = find_channel(adc_btn->unit_id, ch);
     ESP_RETURN_ON_FALSE(ch_index >= 0, 0, TAG, "The button_index is not init");
+    btn_adc_channel_t* p_ch = &g_button.unit[adc_btn->unit_id].ch[ch_index];
 
     /** It starts only when the elapsed time is more than 1ms */
-    if ((esp_timer_get_time() - g_button.unit[adc_btn->unit_id].ch[ch_index].last_time) > 1000) {
-        vol = get_adc_voltage(adc_btn->unit_id, ch);
-        g_button.unit[adc_btn->unit_id].ch[ch_index].last_time = esp_timer_get_time();
+    if ((esp_timer_get_time() - p_ch->last_time) > 1000) {
+        p_ch->last_read_vol = get_adc_voltage(adc_btn->unit_id, ch);
+        p_ch->last_time = esp_timer_get_time();
     }
+    vol = p_ch->last_read_vol;
 
-    if (vol <= g_button.unit[adc_btn->unit_id].ch[ch_index].btns[index].max &&
-            vol >= g_button.unit[adc_btn->unit_id].ch[ch_index].btns[index].min) {
+    if (vol <= p_ch->btns[index].max && vol >= p_ch->btns[index].min) {
         return BUTTON_ACTIVE;
     }
     return BUTTON_INACTIVE;
