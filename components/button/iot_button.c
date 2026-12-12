@@ -98,6 +98,7 @@ static portMUX_TYPE s_pending_wake_mux = portMUX_INITIALIZER_UNLOCKED;
 #define LONG_TICKS        (CONFIG_BUTTON_LONG_PRESS_TIME_MS /TICKS_INTERVAL)
 #define SERIAL_TICKS      (CONFIG_BUTTON_LONG_PRESS_HOLD_SERIAL_TIME_MS /TICKS_INTERVAL)
 #define TOLERANCE         (CONFIG_BUTTON_PERIOD_TIME_MS*4)
+#define INACTIVE_TICKS    (CONFIG_BUTTON_POWER_SAVE_INACTIVE_TIME_MS / TICKS_INTERVAL)
 
 #define CALL_EVENT_CB(ev)                                                   \
     if (btn->cb_info[ev]) {                                                 \
@@ -207,7 +208,7 @@ static void button_handler(button_dev_t *btn)
         }
         break;
 
-    case 3:
+    case PRESS_REPEAT_UP_CHECK:
         if (btn->button_level != BUTTON_ACTIVE) {
             btn->event = (uint8_t)BUTTON_PRESS_UP;
             CALL_EVENT_CB(BUTTON_PRESS_UP);
@@ -336,6 +337,7 @@ static void button_process_pending_wake_disable(void)
 
 static void button_cb(void *args)
 {
+    static uint32_t inactive_ticks = 0;
     button_dev_t *target;
     /*!< When all buttons enter the BUTTON_NONE_PRESS state, the system enters low-power mode */
     bool enter_power_save_flag = true;
@@ -349,20 +351,25 @@ static void button_cb(void *args)
         }
     }
     if (enter_power_save_flag) {
-        /*!< Stop esp timer for power save */
-        if (g_is_timer_running) {
-            esp_timer_stop(g_button_timer_handle);
-            g_is_timer_running = false;
-        }
-        for (target = g_head_handle; target; target = target->next) {
-            if (target->driver->enable_power_save && target->driver->enter_power_save) {
-                target->driver->enter_power_save(target->driver);
+        if (++inactive_ticks > INACTIVE_TICKS) {
+            inactive_ticks = 0;
+            /*!< Stop esp timer for power save */
+            if (g_is_timer_running) {
+                esp_timer_stop(g_button_timer_handle);
+                g_is_timer_running = false;
+            }
+            for (target = g_head_handle; target; target = target->next) {
+                if (target->driver->enable_power_save && target->driver->enter_power_save) {
+                    target->driver->enter_power_save(target->driver);
+                }
+            }
+            /*!< Notify the user that the Button has entered power save mode by calling this callback function. */
+            if (power_save_usr_cfg.enter_power_save_cb) {
+                power_save_usr_cfg.enter_power_save_cb(power_save_usr_cfg.usr_data);
             }
         }
-        /*!< Notify the user that the Button has entered power save mode by calling this callback function. */
-        if (power_save_usr_cfg.enter_power_save_cb) {
-            power_save_usr_cfg.enter_power_save_cb(power_save_usr_cfg.usr_data);
-        }
+    } else {
+        inactive_ticks = 0;
     }
 }
 
