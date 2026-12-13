@@ -746,11 +746,15 @@ esp_err_t iot_button_delete(button_handle_t btn_handle)
     }
     ESP_LOGD(TAG, "remain btn number=%d", number);
 
-    if (0 == number && g_is_timer_running) { /**<  if all button is deleted, stop the timer */
-        esp_timer_stop(g_button_timer_handle);
-        esp_timer_delete(g_button_timer_handle);
-        g_button_timer_handle = NULL;
-        g_is_timer_running = false;
+    if (0 == number) { 
+        if(g_is_timer_running) {
+            esp_timer_stop(g_button_timer_handle);
+            g_is_timer_running = false;
+        }
+        if(g_button_timer_handle) {
+            esp_timer_delete(g_button_timer_handle);
+            g_button_timer_handle = NULL;
+        }
     }
     return ESP_OK;
 }
