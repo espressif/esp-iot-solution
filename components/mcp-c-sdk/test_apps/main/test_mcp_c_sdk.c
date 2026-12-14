@@ -1255,6 +1255,53 @@ TEST_CASE("test_http_server_bearer_token_api_modes_boundaries_and_lifecycle", "[
     ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
 }
+
+TEST_CASE("test_http_server_bearer_token_independent_instances_and_idempotency", "[mcp][http][auth]")
+{
+    esp_mcp_t *mcp1 = NULL;
+    esp_mcp_t *mcp2 = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp1));
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp2));
+
+    httpd_config_t http_cfg1 = HTTPD_DEFAULT_CONFIG();
+    http_cfg1.server_port = 8081;
+    http_cfg1.ctrl_port = 32769;
+    esp_mcp_mgr_config_t config1 = {
+        .transport = esp_mcp_transport_http_server,
+        .config = &http_cfg1,
+        .instance = mcp1
+    };
+
+    httpd_config_t http_cfg2 = HTTPD_DEFAULT_CONFIG();
+    http_cfg2.server_port = 8082;
+    http_cfg2.ctrl_port = 32770;
+    esp_mcp_mgr_config_t config2 = {
+        .transport = esp_mcp_transport_http_server,
+        .config = &http_cfg2,
+        .instance = mcp2
+    };
+
+    esp_mcp_mgr_handle_t handle1 = 0;
+    esp_mcp_mgr_handle_t handle2 = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config1, &handle1));
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config2, &handle2));
+
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle1, "instance1-token"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle1, "instance1-token"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle2, "instance2-token"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(handle1));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle2, "instance2-token-v2"));
+#else
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle1, "instance1-token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle2, "instance2-token"));
+#endif
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle2));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle1));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp2));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp1));
+}
 #endif
 
 TEST_CASE("test_mcp_register_unregister_endpoint", "[mcp]")

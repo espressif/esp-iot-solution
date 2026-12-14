@@ -4556,7 +4556,10 @@ esp_err_t esp_mcp_clear_session_state(esp_mcp_t *mcp, const char *session_id)
         }
         i++;
     }
-    esp_mcp_resource_subscriptions_trim_unlocked(mcp);
+    if (mcp->resource_subscriptions_count == 0) {
+        free(mcp->resource_subscriptions);
+        mcp->resource_subscriptions = NULL;
+    }
     esp_mcp_resource_sub_unlock(mcp);
     esp_mcp_req_id_lock(mcp);
     esp_mcp_forget_request_ids_for_session(mcp, session_id);

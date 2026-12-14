@@ -141,6 +141,7 @@ struct esp_mcp_http_item_s {
 #if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
     char bearer_token[SERVER_BEARER_TOKEN_MAX_LEN + 1];
     bool bearer_token_active;
+    bool use_kconfig_bearer_token;
 #endif
 #if CONFIG_MCP_HTTP_CORS_ENABLE
     /** Staging for Access-Control-Allow-Origin (httpd stores header value pointer; httpd task only). */
@@ -1840,10 +1841,13 @@ esp_mcp_http_check_authorization(httpd_req_t *req,
 #else
         if (token[0] != '\0' && mcp_http->sse_mutex &&
                 xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
+            const char *active_token = mcp_http->use_kconfig_bearer_token
+                                       ? CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN
+                                       : mcp_http->bearer_token;
             bool active = (!mcp_http->sse_teardown && !mcp_http->stopping && !mcp_http->stopped &&
-                           mcp_http->bearer_token_active && mcp_http->bearer_token[0] != '\0');
+                           mcp_http->bearer_token_active && active_token[0] != '\0');
             gen = mcp_http->cred_generation;
-            ok = active && esp_mcp_ct_streq(token, mcp_http->bearer_token);
+            ok = active && esp_mcp_ct_streq(token, active_token);
             xSemaphoreGive(mcp_http->sse_mutex);
         }
         if (ok) {
@@ -2163,9 +2167,13 @@ static esp_err_t esp_mcp_http_resolve_session_id(httpd_req_t *req,
                                                  esp_mcp_http_server_item_t *mcp_http,
                                                  uint64_t auth_gen,
                                                  bool allow_retired_transient,
-                                                 char out_session_id[SESSION_ID_LEN])
+                                                 char out_session_id[SESSION_ID_LEN],
+                                                 bool *out_is_transient)
 {
     ESP_RETURN_ON_FALSE(req && mcp_http && out_session_id, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
+    if (out_is_transient) {
+        *out_is_transient = false;
+    }
     bool provided = esp_mcp_http_extract_session_id(req, out_session_id);
     if (!mcp_http->sse_mutex || xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
@@ -2191,6 +2199,9 @@ static esp_err_t esp_mcp_http_resolve_session_id(httpd_req_t *req,
     } else if (auth_gen != mcp_http->cred_generation) {
         if (allow_retired_transient) {
             esp_mcp_http_generate_session_id(out_session_id);
+            if (out_is_transient) {
+                *out_is_transient = true;
+            }
             ret = ESP_OK;
         } else {
             ret = ESP_ERR_INVALID_STATE;
@@ -3151,7 +3162,7 @@ static esp_err_t esp_mcp_http_get_handler(httpd_req_t *req)
     }
 
     char session_id[SESSION_ID_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, auth_gen, false, session_id),
+    ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, auth_gen, false, session_id, NULL),
                         TAG,
                         "Session id resolve failed");
     esp_mcp_http_session_update_protocol_version(mcp_http, session_id, proto_hdr);
@@ -3580,7 +3591,8 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "MCP-Session-Id or sessionId query required");
         return ESP_ERR_INVALID_ARG;
     }
-    ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, auth_gen, !sse_only, session_id),
+    bool is_transient_session = false;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, auth_gen, !sse_only, session_id, &is_transient_session),
                         TAG,
                         "Session id resolve failed");
     esp_mcp_http_session_update_protocol_version(mcp_http, session_id, proto_hdr);
@@ -3670,6 +3682,9 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
     (void)esp_mcp_mgr_set_request_context(mcp_http->handle, session_id, auth_subject, true);
     esp_mcp_mgr_req_handle(mcp_http->handle, endpoint_name, (const uint8_t *)mbuf, (uint16_t)total_len, &outbuf, &outlen);
     (void)esp_mcp_mgr_set_request_context(mcp_http->handle, NULL, NULL, false);
+    if (is_transient_session) {
+        (void)esp_mcp_mgr_clear_session_state(mcp_http->handle, session_id);
+    }
     free(mbuf);
 
     if (outbuf && outlen > 0) {
@@ -3939,10 +3954,10 @@ static esp_err_t esp_mcp_http_delete_handler(httpd_req_t *req)
     return httpd_resp_send(req, NULL, 0);
 }
 
-static void esp_mcp_http_teardown_and_wait(esp_mcp_http_server_item_t *mcp_http)
+static esp_err_t esp_mcp_http_teardown_and_wait(esp_mcp_http_server_item_t *mcp_http)
 {
     if (!mcp_http || !mcp_http->sse_mutex) {
-        return;
+        return ESP_ERR_INVALID_ARG;
     }
     int sockfds[SSE_MAX_CLIENTS];
     size_t sockfd_count = 0;
@@ -3966,8 +3981,8 @@ static void esp_mcp_http_teardown_and_wait(esp_mcp_http_server_item_t *mcp_http)
 
     esp_mcp_http_close_sockfds(httpd, sockfds, sockfd_count);
 
+    bool drained = false;
     for (int i = 0; i < 500; i++) {
-        bool drained = false;
         if (xSemaphoreTake(mcp_http->sse_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             drained = (mcp_http->active_async_reqs == 0 &&
                        mcp_http->sse_clients == NULL &&
@@ -3979,6 +3994,7 @@ static void esp_mcp_http_teardown_and_wait(esp_mcp_http_server_item_t *mcp_http)
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    return drained ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 #if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
@@ -3989,6 +4005,7 @@ static void esp_mcp_http_wipe_bearer_token(esp_mcp_http_server_item_t *mcp_http)
         wipe[i] = '\0';
     }
     mcp_http->bearer_token_active = false;
+    mcp_http->use_kconfig_bearer_token = false;
 }
 #endif
 
@@ -4008,7 +4025,8 @@ static esp_err_t esp_mcp_http_server_init(esp_mcp_mgr_handle_t handle, esp_mcp_t
         mcp_http->bearer_token[klen] = '\0';
         mcp_http->bearer_token_active = true;
     } else if (klen > SERVER_BEARER_TOKEN_MAX_LEN) {
-        ESP_LOGE(TAG, "Kconfig bearer token exceeds %d bytes, ignoring", SERVER_BEARER_TOKEN_MAX_LEN);
+        mcp_http->bearer_token_active = true;
+        mcp_http->use_kconfig_bearer_token = true;
     }
 #endif
     mcp_http->sse_mutex = xSemaphoreCreateMutex();
@@ -4026,7 +4044,8 @@ static esp_err_t esp_mcp_http_server_deinit(esp_mcp_transport_handle_t handle)
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
     ESP_RETURN_ON_FALSE(mcp_http, ESP_ERR_INVALID_ARG, TAG, "Invalid handle");
 
-    esp_mcp_http_teardown_and_wait(mcp_http);
+    esp_err_t ret = esp_mcp_http_teardown_and_wait(mcp_http);
+    ESP_RETURN_ON_ERROR(ret, TAG, "HTTP server deinit teardown timed out");
 
     if (mcp_http->sse_mutex && xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
         esp_mcp_sse_client_t *client = mcp_http->sse_clients;
@@ -4190,9 +4209,11 @@ static esp_err_t esp_mcp_http_server_stop(esp_mcp_transport_handle_t handle)
     httpd_handle_t httpd = mcp_http->httpd;
     xSemaphoreGive(mcp_http->sse_mutex);
 
-    esp_mcp_http_teardown_and_wait(mcp_http);
+    esp_err_t ret = esp_mcp_http_teardown_and_wait(mcp_http);
+    ESP_RETURN_ON_ERROR(ret, TAG, "HTTP server teardown timed out");
 
-    esp_err_t ret = httpd_stop(httpd);
+    ret = httpd_stop(httpd);
+    ESP_RETURN_ON_ERROR(ret, TAG, "HTTP server stop failed: %s", esp_err_to_name(ret));
 
     esp_mcp_http_session_t *stale_sessions = NULL;
     if (xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
@@ -4205,8 +4226,6 @@ static esp_err_t esp_mcp_http_server_stop(esp_mcp_transport_handle_t handle)
         xSemaphoreGive(mcp_http->sse_mutex);
     }
     esp_mcp_http_session_clear_expired(mcp_http, stale_sessions);
-
-    ESP_RETURN_ON_ERROR(ret, TAG, "HTTP server stop failed: %s", esp_err_to_name(ret));
 
     return ESP_OK;
 }
@@ -4537,6 +4556,19 @@ static esp_err_t esp_mcp_http_server_apply_bearer_update(esp_mcp_http_server_ite
     if (mcp_http->sse_teardown || mcp_http->stopping || mcp_http->stopped) {
         xSemaphoreGive(mcp_http->sse_mutex);
         return ESP_ERR_INVALID_STATE;
+    }
+
+    if (token) {
+        const char *current_token = mcp_http->use_kconfig_bearer_token
+                                    ? CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN
+                                    : mcp_http->bearer_token;
+        if (mcp_http->bearer_token_active && esp_mcp_ct_streq(token, current_token)) {
+            xSemaphoreGive(mcp_http->sse_mutex);
+            return ESP_OK;
+        }
+    } else if (!mcp_http->bearer_token_active) {
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_OK;
     }
 
     esp_mcp_http_wipe_bearer_token(mcp_http);
