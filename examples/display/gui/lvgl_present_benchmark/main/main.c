@@ -26,7 +26,7 @@ static const char *TAG = "lvgl_bench";
 /* LVGL worker: prio 6, no core affinity, 1ms min delay. */
 #define LVGL_BENCHMARK_TICK_MS 1
 #define LVGL_BENCHMARK_TASK_PRIO 6
-#define LVGL_BENCHMARK_TASK_STACK 8192
+#define LVGL_BENCHMARK_TASK_STACK 24576
 
 #define APP_BENCH_QUIESCE_TIMEOUT_MS 2000
 
@@ -45,10 +45,10 @@ typedef struct {
 } benchmark_result_t;
 
 static const benchmark_mode_t s_modes[] = {
-    // {ESP_DISPLAY_PRESENT_MODE_NONE, 0},
+    {ESP_DISPLAY_PRESENT_MODE_NONE, 0},
     {ESP_DISPLAY_PRESENT_MODE_DOUBLE_FULL, 0},
     {ESP_DISPLAY_PRESENT_MODE_TRIPLE_FULL, 0},
-    // {ESP_DISPLAY_PRESENT_MODE_DOUBLE_DIRECT, 0},
+    {ESP_DISPLAY_PRESENT_MODE_DOUBLE_DIRECT, 0},
     {ESP_DISPLAY_PRESENT_MODE_DOUBLE_PARTIAL, 0},
     {ESP_DISPLAY_PRESENT_MODE_TRIPLE_PARTIAL, 0},
     {ESP_DISPLAY_PRESENT_MODE_TE_SYNC, 1},
@@ -212,6 +212,12 @@ static esp_err_t run_case(
         (void)esp_display_presenter_delete(presenter);
         return ret;
     }
+    ret = esp_display_presenter_reset_metrics(presenter);
+    if (ret != ESP_OK) {
+        ESP_ERROR_CHECK(esp_lv_present_stop());
+        ESP_ERROR_CHECK(esp_display_presenter_delete(presenter));
+        return ret;
+    }
     s_result = (benchmark_result_t) {
         0
     };
@@ -229,6 +235,8 @@ static esp_err_t run_case(
     const bool complete = pump_lvgl_until_complete(
                               CONFIG_APP_LVGL_BENCH_TIMEOUT_SECONDS * 1000U);
     const int64_t elapsed_us = esp_timer_get_time() - start_us;
+    esp_display_presenter_metrics_t metrics;
+    ESP_ERROR_CHECK(esp_display_presenter_get_metrics(presenter, &metrics));
     const uint32_t frames = esp_lv_present_get_frame_count();
 
     if (!complete) {
@@ -244,6 +252,15 @@ static esp_err_t run_case(
         return ESP_ERR_TIMEOUT;
     }
 
+    ESP_LOGI(TAG, "METRICS mode=%s te_buffers=%u rotation=%d "
+             "frame_samples=%" PRIu64 " begin_commit_p99_us=%" PRIu64
+             " buffer_waits=%" PRIu64 " buffer_wait_us=%" PRIu64 " buffer_wait_max_us=%" PRIu64
+             " buffer_wait_timeouts=%" PRIu64 " scanout_available=%u"
+             " scanout_vsyncs=%" PRIu64 " scanout_supply_misses=%" PRIu64,
+             mode_name(test->mode), test->te_compose_buffers, (int)rotation,
+             metrics.frame_samples, metrics.frame_p99_us, metrics.buffer_waits, metrics.buffer_wait_us,
+             metrics.buffer_wait_max_us, metrics.buffer_wait_timeouts, (unsigned)metrics.scanout_available,
+             metrics.scanout_vsyncs, metrics.scanout_supply_misses);
     const double fps = elapsed_us > 0
                        ? (double)frames * 1000000.0 / (double)elapsed_us : 0.0;
     ESP_LOGI(TAG,
@@ -263,6 +280,7 @@ static void lvgl_benchmark_task(void *arg)
     unsigned round = 0;
     for (;;) {
         ++round;
+        size_t executed_cases = 0;
         printf("\r\n####################################################################\r\n");
         ESP_LOGI(TAG, "matrix round=%u start", round);
         for (size_t mode_index = 0;
@@ -297,7 +315,12 @@ static void lvgl_benchmark_task(void *arg)
                     continue;
                 }
                 ESP_ERROR_CHECK(ret);
+                ++executed_cases;
             }
+        }
+        if (executed_cases == 0) {
+            ESP_LOGE(TAG, "no benchmark cases executed in matrix round=%u", round);
+            ESP_ERROR_CHECK(ESP_ERR_NOT_SUPPORTED);
         }
         ESP_LOGI(TAG, "matrix round=%u complete", round);
 #ifndef CONFIG_APP_LVGL_BENCH_LOOP
@@ -314,6 +337,13 @@ void app_main(void)
     esp_lcd_panel_handle_t panel = NULL;
     esp_lcd_panel_io_handle_t io = NULL;
 
+#if CONFIG_EXAMPLE_LCD_INTERFACE_RGB && CONFIG_IDF_TARGET_ESP32S3
+    const bool rgb_bounce_buffer = true;
+#else
+    const bool rgb_bounce_buffer = false;
+#endif
+
+    const uint8_t bpp = hw_lcd_get_bits_per_pixel();
 #if CONFIG_EXAMPLE_LCD_INTERFACE_MIPI_DSI
     const esp_display_present_panel_t panel_type = ESP_DISPLAY_PRESENT_PANEL_MIPI_DSI;
     const bool swap_bytes = false;
@@ -325,7 +355,6 @@ void app_main(void)
     const bool swap_bytes = true;
 #endif
 
-    const uint8_t bpp = hw_lcd_get_bits_per_pixel();
     const int te_gpio = hw_lcd_get_te_gpio();
     display = (esp_display_present_target_config_t) {
         .hw = {
@@ -335,6 +364,7 @@ void app_main(void)
             : ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB565,
             .rotation = ESP_DISPLAY_PRESENT_ROTATE_0,
             .swap_bytes = swap_bytes,
+            .rgb_bounce_buffer = rgb_bounce_buffer,
             .te_enabled = (te_gpio != GPIO_NUM_NC),
             .te_sync = {
                 .gpio_num = te_gpio,

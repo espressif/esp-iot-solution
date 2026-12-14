@@ -1,5 +1,47 @@
 # Changelog
 
+## 2.0.0 — Unreleased
+
+- Consolidate the presenter facade, resource planner, and single internal
+  engine under `esp_display_present`, removing the superseded V2 component and
+  private-header dependencies from `esp_lv_present`.
+- Move former public geometry headers/types into internal headers; require
+  multi-framebuffer scanout for RGB/MIPI (rejecting `NONE` and single-FB
+  configurations), and have `AUTO` select double/triple `PARTIAL` against the
+  actual driver framebuffer pool. Add `.hw.rgb_bounce_buffer` to declare driver
+  bounce-buffer support on IDF versions without a framebuffer-info query.
+- Update same-name API behavior from 1.2.2 (see `COMPATIBILITY.md`):
+  - `create()`/`open()` and `esp_lv_present_stop()` leave the presenter unbound
+    (`released`) so the first rendering worker frame claims single-producer
+    ownership cleanly while concurrent producers are still rejected with
+    `ESP_ERR_INVALID_STATE`.
+  - `commit_frame()` is asynchronous and no longer waits for GRAM/Panel-IO
+    transfers to go idle (call `quiesce()` when idle completion is required).
+  - Post-`begin` `acquire_buffer()`/`submit_buffer()`/`commit_frame()` failures
+    retain the active frame until `cancel_frame()` is called.
+- Distinguish accepted transfer/copy errors (`ESP_DISPLAY_PRESENT_FAULT_TRANSFER_FAILED`)
+  from genuine timeouts (`ESP_DISPLAY_PRESENT_FAULT_TRANSFER_TIMEOUT`) and expose
+  `esp_display_presenter_get_fault_error()` for the original error.
+- Track missing regions per physical image instead of multi-generation frame
+  history, placing overflow coverage bitmaps in external PSRAM when available
+  while preserving seeded pixels and conservative repair.
+- Execute all FB copy/rotation work on the single `backend` worker (with inline
+  CPU single-tile 0°/180° PARTIAL and 180° FULL conversion), converge non-TE
+  Panel IO (`NONE`) on `CALLER` (1 D) or one `BACKGROUND` worker (2 D) with
+  bounded two-slot physical staging, and run single-image TE composition on the
+  `backend` worker while dual-image TE keeps a dedicated `pixel` worker.
+- Support optional SDK DMA2D (`esp_async_color_convert` / legacy `async_memcpy_dma2d`),
+  PPA SRM (including rotated/swapped `REGION` staging), and ESP-IDF 6.0 MIPI-DSI
+  `on_refresh_done` scanout (waiting an extra refresh boundary on
+  `CONFIG_ESP_REV_MIN_FULL >= 300` multi-FB switches) alongside ESP-IDF 6.1+
+  `on_frame_buf_complete` / `on_vsync`, plus 1-tick TE window polling fallback
+  when `esp_timer_stop_blocking()` is unavailable.
+- Update `esp_lv_present` (`^0.2.0`) with zero-copy FULL/DIRECT leasing (including
+  deferred DIRECT backpressure retries), zero-fallback pooled PARTIAL leasing,
+  and runtime `esp_lv_present_set_rotation()`.
+- See `COMPATIBILITY.md`, `docs/MODE_ARCHITECTURE.md`, and `STATE_MACHINE.md`
+  for current contracts.
+
 ## 1.2.4
 
 - Restore correct partial updates after a cancelled frame or rejected panel submission in framebuffer and TE_SYNC modes.

@@ -4,6 +4,28 @@
 # can still reference companion scripts in this folder.
 set(ELF_LOADER_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
+# Xtensa property tables (.xt.insn, .xt.lit, .xt.prop) are kept alive by KEEP() in the
+# toolchain's built-in linker script. Linkers that mark the tables of live sections
+# themselves report that KEEP() as a diagnostic, so tool/xtensa_linker_script.cmake
+# probes the toolchain in use and derives the script without it when needed.
+# The toolchain may change behind a symlink without making a configured build
+# dirty. Check it before the image rule and only relink when its state changes.
+function(__elf_loader_xtensa_link tag work_dir link_command_var link_deps_var)
+    idf_build_get_property(python PYTHON)
+    set(helper "${ELF_LOADER_CMAKE_DIR}/tool/xtensa_linker.py")
+    set(generator "${ELF_LOADER_CMAKE_DIR}/tool/xtensa_linker_script.cmake")
+    set(state "${CMAKE_BINARY_DIR}/elf_loader/xtensa_${tag}.json")
+    set(check_target "elf_loader_check_${tag}_linker")
+    add_custom_target(${check_target}
+        COMMAND "${python}" "${helper}" check "${state}" "${CMAKE_COMMAND}"
+                "${generator}" "${CMAKE_C_COMPILER}" ${ARGN}
+        BYPRODUCTS "${state}"
+        WORKING_DIRECTORY "${work_dir}"
+        VERBATIM)
+    set(${link_command_var} "${python}" "${helper}" link "${state}" "${CMAKE_C_COMPILER}" PARENT_SCOPE)
+    set(${link_deps_var} ${check_target} "${state}" PARENT_SCOPE)
+endfunction()
+
 # Trick to temporarily redefine project(). When functions are overridden in CMake, the originals can still be accessed
 # using an underscore prefixed function of the same name. The following lines make sure that project  calls
 # the original project(). See https://cmake.org/pipermail/cmake/2015-October/061751.html.
@@ -79,6 +101,14 @@ macro(project_elf project_name)
     endif()
     spaces2list(elf_libs)
 
+    set(elf_link_command "${CMAKE_C_COMPILER}")
+    set(elf_link_deps "")
+    if(CONFIG_IDF_TARGET_ARCH_XTENSA)
+        # Inspect the final arguments for a user script without linking the image's inputs in the probe.
+        __elf_loader_xtensa_link(elf "${CMAKE_CURRENT_BINARY_DIR}" elf_link_command elf_link_deps
+            ${cflags} -- ${elf_libs})
+    endif()
+
     if(ELF_LOADER_KEEP_DEBUG_ELF)
         set(elf_debug "${elf_app}.debug")
         set(elf_debug_command COMMAND ${CMAKE_COMMAND} -E copy ${elf_app} ${elf_debug})
@@ -90,11 +120,12 @@ macro(project_elf project_name)
     # Copy before stripping: both outputs are declared for incremental builds.
     add_custom_command(
         OUTPUT ${elf_app} ${elf_debug}
-        COMMAND ${CMAKE_C_COMPILER} ${cflags} ${elf_libs} -o ${elf_app}
+        COMMAND ${elf_link_command} ${cflags} ${elf_libs} -o ${elf_app}
         ${elf_debug_command}
         COMMAND ${CMAKE_STRIP} ${strip_flags} ${elf_app}
-        DEPENDS ${elf_dependencies}
+        DEPENDS ${elf_dependencies} ${elf_link_deps}
         COMMENT "Build ELF: ${elf_app}"
+        VERBATIM
     )
 
     add_custom_target(elf ALL DEPENDS ${elf_app} ${elf_debug})
@@ -155,6 +186,14 @@ macro(project_so project_name)
                                        --remove-section=.xtensa.info)
         elseif(CONFIG_IDF_TARGET_ARCH_RISCV)
             list(APPEND so_strip_flags --remove-section=.riscv.attributes)
+        endif()
+
+        # Link command only, derived with the flags of that command.
+        set(so_link_command "${CMAKE_C_COMPILER}")
+        set(so_link_deps "")
+        if(CONFIG_IDF_TARGET_ARCH_XTENSA)
+            __elf_loader_xtensa_link(so "${CMAKE_BINARY_DIR}" so_link_command so_link_deps
+                ${so_link_flags} -Wl,--allow-shlib-undefined)
         endif()
 
         # Get ESP-IDF compile definitions and include directories
@@ -269,14 +308,15 @@ macro(project_so project_name)
         # Save optional unstripped shared-library image after validation and
         # before stripping the deployable .so. Declare both build outputs.
         add_custom_command(OUTPUT ${so_output} ${so_debug}
-                COMMAND ${CMAKE_C_COMPILER} ${so_link_flags} -o ${so_output} ${so_obj_files} ${so_link_libs} -Wl,--allow-shlib-undefined
+                COMMAND ${so_link_command} ${so_link_flags} -o ${so_output} ${so_obj_files} ${so_link_libs} -Wl,--allow-shlib-undefined
                 COMMAND ${CMAKE_COMMAND} -DOUT=${so_output} -P ${ELF_LOADER_CMAKE_DIR}/check_shared_object.cmake
                 ${so_debug_command}
                 COMMAND ${CMAKE_COMMAND} -E echo "Linking ${so_output} completed"
                 COMMAND ${CMAKE_STRIP_SO} ${so_strip_flags} ${so_output}
-                DEPENDS ${so_dependencies} ${so_obj_files}
+                DEPENDS ${so_dependencies} ${so_obj_files} ${so_link_deps}
                 COMMENT "Build Shared Object: ${so_output}"
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+                VERBATIM
                 )
         add_custom_target(so ALL DEPENDS ${so_output} ${so_debug})
     endif()

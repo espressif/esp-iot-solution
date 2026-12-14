@@ -141,8 +141,27 @@ int main(void)
     assert(esp_elf_map_sym(&elf, 0x1000) == (uintptr_t)elf.psegment);
     assert(esp_elf_map_sym(&elf, 0x1020) == (uintptr_t)(elf.psegment + 0x20));
     assert(esp_elf_map_sym(&elf, 0x0fff) == 0);
-    assert(esp_elf_map_sym(&elf, 0x102c) == 0);
+    /* The end of the loaded segment is a valid one-past-the-end address. */
+    assert(esp_elf_map_sym(&elf, 0x102c) == (uintptr_t)(elf.psegment + elf.segment_size));
+    assert(esp_elf_map_sym(&elf, 0x102d) == 0);
+    uintptr_t mapped = 0;
+    int section = 0;
+    assert(esp_elf_map_sym_checked(&elf, 0x102c, &mapped, &section) == 0);
+    assert(mapped == (uintptr_t)(elf.psegment + elf.segment_size));
+    assert(section == -1);
+    assert(esp_elf_map_sym_checked(&elf, 0x102d, &mapped, &section) == -EINVAL);
+    assert(mapped == 0 && section == -1);
     esp_elf_free(elf.psegment);
+
+    /* An empty segment never claims its virtual base address. */
+    esp_elf_t empty = {
+        .psegment = (uint8_t *) &image,
+        .svaddr = 0x1000,
+        .segment_size = 0,
+    };
+    assert(esp_elf_map_sym(&empty, 0x1000) == 0);
+    assert(esp_elf_map_sym_checked(&empty, 0x1000, &mapped, &section) == -EINVAL);
+    assert(mapped == 0 && section == -1);
 
     /* A PT_LOAD read failure must release the segment allocation before
      * returning, so a failed relocation does not keep partial ownership. */

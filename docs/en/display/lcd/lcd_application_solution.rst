@@ -24,12 +24,33 @@ Furthermore, Espressif also supports the following features to further ensure a 
 
 - **Voice Wake-up and Recognition:** Integration of advanced voice recognition technology provides users with a more convenient way of interaction.
 
-The following is an overview of a flowchart scheme:
+.. list-table:: Typical LCD Configurations
+   :header-rows: 1
 
-
-.. image:: https://dl.espressif.com/AE/esp-iot-solution/lcd_program_architecture_en.png
-  :alt: Scheme Architecture Diagram
-  :align: center
+   * - Typical resolution
+     - Interface
+     - SoCs
+     - Example applications
+   * - 160 × 80
+     - SPI
+     - ESP32-C2
+     - Wearables
+   * - 320 × 240
+     - SPI
+     - ESP32-C3, ESP32-C6, ESP32-C61
+     - Appliance knob displays
+   * - 480 × 320
+     - SPI, QSPI, I80
+     - ESP32-S3, ESP32-S31
+     - Video peepholes and smart locks
+   * - 800 × 480
+     - RGB
+     - ESP32-S3, ESP32-S31, ESP32-P4
+     - Smart home control panels
+   * - 1280 × 800
+     - MIPI-DSI
+     - ESP32-P4
+     - Large displays
 
 Common Applications of LCDs:
 -----------------------------

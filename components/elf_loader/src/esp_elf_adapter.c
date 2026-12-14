@@ -105,8 +105,8 @@ uintptr_t elf_remap_text(esp_elf_t *elf, uintptr_t sym)
     uintptr_t mapped_sym;
     esp_elf_sec_t *sec = &elf->sec[ELF_SEC_TEXT];
 
-    if ((sym >= sec->addr) &&
-            (sym < (sec->addr + sec->size))) {
+    if (sec->addr && sec->size && sym >= sec->addr &&
+            sym - sec->addr < sec->size) {
 #ifdef CONFIG_ELF_LOADER_SET_MMU
         mapped_sym = sym + elf->text_off;
 #else

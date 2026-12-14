@@ -113,10 +113,14 @@ void esp_elf_close(elf_file_t *file);
 /**
  * @brief Map symbol's address of ELF to physic space.
  *
+ * The address one past the end of a loaded section is valid and maps to
+ * sec.addr + sec.size. An address contained by a section takes precedence
+ * over the end of an adjacent section.
+ *
  * @param elf - ELF object pointer
  * @param sym - ELF symbol address
  *
- * @return Mapped physic address.
+ * @return Mapped physic address, or 0 if the address cannot be mapped.
  */
 uintptr_t esp_elf_map_sym(esp_elf_t *elf, uintptr_t sym);
 

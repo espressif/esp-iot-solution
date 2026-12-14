@@ -65,17 +65,19 @@ static const char *TAG = "elf_arch";
 /**
  * @brief Relocates target architecture symbol of ELF
  *
- * @param elf  - ELF object pointer
- * @param rela - Relocated symbol data
- * @param sym  - ELF symbol table
- * @param addr - Jumping target address
+ * @param elf         - ELF object pointer
+ * @param rela        - Relocated symbol data
+ * @param sym         - ELF symbol table
+ * @param addr        - Jumping target address
+ * @param sym_section - ELF_SEC_TEXT if @p sym is defined by the loaded .text
+ *                      section, -1 otherwise
  *
  * @return ESP_OK if success or other if failed.
  */
 int esp_elf_arch_relocate(esp_elf_t *elf, const elf32_rela_t *rela,
-                          const elf32_sym_t *sym, uint32_t addr)
+                          const elf32_sym_t *sym, uint32_t addr,
+                          int sym_section)
 {
-    uint32_t val;
     uint32_t *where;
 
     assert(elf && rela);
@@ -100,25 +102,66 @@ int esp_elf_arch_relocate(esp_elf_t *elf, const elf32_rela_t *rela,
              ELF_R_TYPE(rela->info), where, (int)addr, (int)rela->offset);
 
     switch (ELF_R_TYPE(rela->info)) {
-    case R_XTENSA_RELATIVE:
-        val = esp_elf_map_sym(elf, *where);
+    case R_XTENSA_RELATIVE: {
+        uintptr_t mapped;
 #ifdef CONFIG_ELF_LOADER_CACHE_OFFSET
-        *where = elf_remap_text(elf, val);
+        int section = -1;
+        int ret = esp_elf_map_sym_checked(elf, *where, &mapped, &section);
 #else
-        *where  = val;
+        int ret = esp_elf_map_sym_checked(elf, *where, &mapped, NULL);
+#endif
+        if (ret) {
+            ESP_LOGE(TAG, "Can't map relative address 0x%x", (unsigned)*where);
+            return ret;
+        }
+#ifdef CONFIG_ELF_LOADER_CACHE_OFFSET
+        /* Only a value that belongs to .text uses the instruction-bus alias.
+         * A non-text section end can numerically coincide with .text's
+         * loaded base and must keep its data-bus address. Compute the alias
+         * from the remapped text base so the real one-past-the-end address
+         * is covered without widening elf_remap_text()'s half-open range. */
+        if (section == ELF_SEC_TEXT) {
+            const esp_elf_sec_t *text = &elf->sec[ELF_SEC_TEXT];
+            *where = (uint32_t)(elf_remap_text(elf, text->addr) +
+                                (mapped - text->addr));
+        } else {
+            *where = (uint32_t)mapped;
+        }
+#else
+        *where = (uint32_t)mapped;
 #endif
         break;
+    }
     case R_XTENSA_RTLD:
         break;
     case R_XTENSA_GLOB_DAT:
-    case R_XTENSA_JMP_SLOT:
+    case R_XTENSA_JMP_SLOT: {
         /* S + A: e.g. a C++ vtable is referenced at its address point, _ZTV... + 8 */
+        const esp_elf_sec_t *text = &elf->sec[ELF_SEC_TEXT];
+        if (sym_section == ELF_SEC_TEXT && sym && text->addr &&
+                sym->value >= text->v_addr &&
+                sym->value - text->v_addr <= text->size) {
+            /* The section that defines the symbol decides its bus, not the
+             * address value. A .text symbol keeps the instruction-bus alias
+             * even at the section end, whose address can coincide with the
+             * first byte of an adjacent .rodata or .got.loc section, which
+             * must stay on the data bus. */
+            const uintptr_t offset = sym->value - text->v_addr;
 #ifdef CONFIG_ELF_LOADER_CACHE_OFFSET
-        *where = elf_remap_text(elf, addr + rela->addend);
+            *where = (uint32_t)(elf_remap_text(elf, text->addr) + offset +
+                                rela->addend);
 #else
-        *where = addr + rela->addend;
+            *where = (uint32_t)(text->addr + offset + rela->addend);
 #endif
+        } else {
+#ifdef CONFIG_ELF_LOADER_CACHE_OFFSET
+            *where = elf_remap_text(elf, addr + rela->addend);
+#else
+            *where = addr + rela->addend;
+#endif
+        }
         break;
+    }
     default:
         ESP_LOGE(TAG, "info=%d is not supported", ELF_R_TYPE(rela->info));
         return -EINVAL;

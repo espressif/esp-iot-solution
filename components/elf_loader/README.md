@@ -161,6 +161,27 @@ For embedded ELF images, use the component's `elf_embed_aligned_binary(target
 file BINARY|TEXT)` CMake helper to guarantee input alignment on released
 ESP-IDF versions, where `target_add_binary_data(... ALIGN 4)` is ignored.
 
+A relocation may legitimately reference the address one past the end of a
+loaded section, for example the end iterator of a range-based for loop over the
+last object in `.rodata` or an `arr + N` pointer. The loader maps such an
+address to `sec.addr + sec.size`. This applies to the Xtensa section loader
+(`CONFIG_ELF_LOADER_BUS_ADDRESS_MIRROR=y`); the RISC-V segment loader accepts
+the end of its contiguous allocation covering the `PT_LOAD` ranges. A section
+that starts at the same virtual address takes precedence, so a pointer to the
+first byte of an adjacent section still resolves to that section. The two
+cases are indistinguishable in an address-only `R_XTENSA_RELATIVE`, so the
+earlier section's end iterator is only guaranteed when it does not coincide
+with another section's start; preserving every shared boundary would require
+section ownership or an adjacent runtime layout. A `.text` end that belongs to
+the text section is remapped to the instruction-bus alias when cache offset is
+enabled. `R_XTENSA_GLOB_DAT` / `R_XTENSA_JMP_SLOT` choose the bus from the
+section that defines the symbol rather than from the address value, so a
+`.text` symbol keeps the instruction-bus alias even at the section end, while
+a `.got.loc` or `.rodata` symbol whose first byte shares that address stays on
+the data bus. Xtensa `R_XTENSA_RELATIVE` relocation fails with `-EINVAL` when the
+in-place address cannot be mapped, rather than storing a null pointer that
+would crash later when the application walks off the section (#854).
+
 When dynamic shared object loading is enabled, an ELF shared library without
 an entry point can be loaded and queried with `dlsym()`. Such a library cannot
 be executed with `esp_elf_request()`.
@@ -287,6 +308,36 @@ The build system will only build shared library target components and show the f
 Linking lib.so completed
 [100%] Built target so
 ```
+
+### Xtensa linker script
+
+`project_elf()` and `project_so()` use the toolchain's built-in shared linker
+script by default. The script retains the unreferenced Xtensa property tables
+(`.xt.insn`, `.xt.lit`, `.xt.prop`) with `KEEP()`. Newer Xtensa linkers mark the
+tables of live code themselves and report `KEEP should not be used for Xtensa property
+section` while the script still does; older linkers depend on `KEEP()` and stay silent.
+
+Before linking an Xtensa image, the build checks the resolved compiler and linker,
+including changes made by switching a toolchain symlink. On the first build or when
+the tools or probe inputs change, it links a small probe with the image's link flags and
+`LC_ALL=C`. Only when the linker reports that diagnostic, the built-in script is written
+to `build/elf_loader/xtensa_<image>.ld` with `KEEP()` removed from those three output
+sections, and the linker receives `-T` and the script path as separate arguments. The
+build regenerates a changed or deleted script before relinking its image. If the
+tools and inputs stay the same, the check leaves the image up to date. With a custom
+script passed through `ELF_LIBS` (for example, `-Wl,-T,custom.ld`), `project_elf()`
+uses the supplied script and skips the probe. Links using response files also skip
+the probe because those files can select a script. Silent linkers and RISC-V targets
+use the built-in script. A failed probe or an unusable listing also keeps the built-in
+script and emits a build warning. The probe log is kept in
+`build/elf_loader/xtensa_<image>.probe/probe.log`.
+
+The check runs on the Python that runs `idf.py` and on the CMake of the build. It needs
+no more than Python 3.6, the Python of ESP-IDF 4.4.3, and its probe script no more than
+CMake 3.12, so neither becomes a new requirement of the component. It also runs in the
+C locale of an image without `LANG`, where Python works in ASCII: the linker path is
+read in the bytes of the toolchain directory, and a log line names a path outside ASCII
+as those bytes, or as `\uXXXX` escapes when the locale cannot represent them.
 
 ### C++ ELF startup and shutdown
 

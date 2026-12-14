@@ -2,7 +2,7 @@ dependencies:
   idf:
     version: ">=6.0"
   lvgl/lvgl:
-    version: ">=9,<10"
+    version: ">=9.5,<10"
     public: true
   espressif/esp_display_present:
     version: "*"

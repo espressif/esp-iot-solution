@@ -28,12 +28,26 @@ with `CONFIG_ELF_DYNAMIC_LOAD_SHARED_OBJECT` both on and off (#789); Xtensa
 `.got.loc` allocation and PLT literal relocation without remapping intervening
 `.rodata` (#686), including an optional test which cross-builds a real
 four-import Xtensa shared library, validates it and runs the actual ELF loader
-and relocation loop without executing target code; and C++ callback ordering,
+and relocation loop without executing target code; C++ callback ordering,
 legacy `.ctors`/`.dtors`, one-time initialization, and validation of malformed
-callback arrays (#796). These checks run with the Xtensa and RISC-V host
-configurations. The host Python runner selects the appropriate GNU or macOS
-linker option for dead-section removal. ESP32-S2 MMU span arithmetic is also
-tested for unaligned allocation bases and multi-page executable pools.
+callback arrays (#796); and one-past-the-end section addresses in
+`R_XTENSA_RELATIVE` relocations (#854). The #854 checks run the real Xtensa
+section loader, relocation loop and Xtensa handler through both
+`esp_elf_relocate()` and `esp_elf_relocate_source()`, with and without the
+cache-offset alias, and cover empty and adjacent sections, `.text` alignment
+padding, true `.text` ends, non-text ends that coincide with the physical
+`.text` base, and unmappable values that must fail without overwriting the
+relocation word. They also check that a non-empty section with
+`addr == 0` is treated as not loaded, that a `.text`-defined `_etext`
+relocated by GLOB_DAT/JMP_SLOT keeps the instruction-bus alias at the section
+end for both a gap and an exactly adjacent next section, and that a `.got.loc`
+immediately after `.text` keeps its first byte on the data bus for
+GLOB_DAT/JMP_SLOT even though that byte shares `.text`'s one-past-end address.
+The RISC-V host configuration
+separately covers the segment mapper's one-past-the-end address. The host Python runner
+selects the appropriate GNU or macOS linker option for dead-section removal.
+ESP32-S2 MMU span arithmetic is also tested for unaligned allocation bases and
+multi-page executable pools.
 
 Lifecycle tests cover explicit finalization, idempotence, legacy sentinels, never-executed images, finalized-image rejection and reentrancy. Allocation and MMU checks verify retention until deinitialization. `idf_runtime` covers the two-phase lifecycle on ESP32-S3 and ESP32-P4 hardware.
 
@@ -101,6 +115,56 @@ that embeds the actual `idf_cpp_lifecycle` ELF. The ESP32-S3 and ESP32-P4
 `pytest-embedded`, checking constructor ordering, one-time initialization, and
 C++ destructor execution at unload. No hardware-dependent result is inferred
 from either the Host suite or a successful firmware build.
+
+Xtensa linker-script tests cover `tool/xtensa_linker_script.cmake` with a scripted
+compiler driver (`fixtures/xtensa_link_script/fake_gcc.py`, selected through
+`FAKE_GCC_*` environment variables) and a trimmed `ld --verbose` listing of a linker
+that reports `KEEP should not be used for Xtensa property section`. They verify that only
+`.xt.insn`, `.xt.lit` and `.xt.prop` lose `KEEP()`, that silent linkers, fixed scripts,
+unrelated diagnostics, failed probes and unusable listings keep the original link
+command, and that deriving identical contents preserves the file timestamp. The fixture
+project runs the actual `project_elf()` and `project_so()` macros with stand-ins for the ESP-IDF build
+functions. It covers comma-containing paths, independent linker changes, and toolchain
+symlink switches to older files under Ninja and Unix Makefiles. It checks that each
+switch probes and relinks both images. With a known linker path, idle builds query
+the driver and reuse the probe result. A bare linker name triggers a fresh probe
+even when an executable of that name is on `PATH`. Identical results keep the
+images up to date.
+Changed and deleted scripts are restored before relinking only the affected image.
+The link wrapper reports invalid state files, and the next check rebuilds the state.
+RISC-V links and ELF links with an explicit script or response file skip the probe.
+With an ESP Xtensa toolchain in
+`PATH` (or named by `XTENSA_ESP_ELF_GCC`), optional tests compare images linked with
+the built-in and derived scripts and verify the entry address selected by a custom script.
+
+The fixture project hands the build helper, `tool/xtensa_linker.py`, to the interpreter
+named by its `HOST_PYTHON` cache entry, which defaults to the one running the suite. Two
+tests run it with the standard-library interfaces of Python 3.6 and 3.7, the Python of
+ESP-IDF 4.4.3 and of 5.0 and 5.1: 3.6 predates
+`subprocess.run(capture_output=..., text=...)`, and both predate
+`Path.unlink(missing_ok=True)` and `shlex.join()`.
+`fixtures/xtensa_link_script/old_python.py` takes these away from the current interpreter
+and raises the errors of the older releases. To check the helper on another interpreter,
+name it in the `HOST_PYTHON` environment variable; the suite itself keeps its own Python:
+
+```sh
+HOST_PYTHON=/path/to/python3.6 python3 -m unittest discover -s components/elf_loader/tests/host \
+    -p 'test_elf_validate.py' -k XtensaLinkScriptCMakeTests
+```
+
+Three tests run the build helper in the C locale with `PYTHONUTF8` and
+`PYTHONCOERCECLOCALE` off, so that every release handles paths as Python 3.6 does in an
+image without `LANG`, that is as ASCII. Through the fixture project: with the toolchain
+below a path outside ASCII, the silent linker keeps the built-in script and an idle
+build does not probe again; with the build directory outside ASCII, the derived script
+is used, its log line is written, and the diagnostic of a later failed probe reaches
+the log. The third calls the helper with a probe process that prints such a path and
+fails: its diagnostic reaches the log and the image links with the built-in script.
+The tests skip when the C locale of the helper's Python is not ASCII. The scripted
+driver prints the linker path and its diagnostics in bytes, as the real one does.
+
+The fixture project configures from CMake 3.15, the oldest release that supports the
+macros. To run these tests with another release, put its `bin` directory first in `PATH`.
 
 The multi-import Xtensa relocation remains covered by the real-toolchain Host
 test. The simulated ESP32-S2 MMU-register test compiles the real S2 allocator

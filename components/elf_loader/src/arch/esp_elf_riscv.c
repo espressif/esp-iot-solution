@@ -71,17 +71,22 @@ static const char *TAG = "elf_arch";
 /**
  * @brief Relocates target architecture symbol of ELF
  *
- * @param elf  - ELF object pointer
- * @param rela - Relocated symbol data
- * @param sym  - ELF symbol table
- * @param addr - Jumping target address
+ * @param elf         - ELF object pointer
+ * @param rela        - Relocated symbol data
+ * @param sym         - ELF symbol table
+ * @param addr        - Jumping target address
+ * @param sym_section - ELF_SEC_TEXT if @p sym is defined by the loaded .text
+ *                      section, -1 otherwise; unused by the segment loader
  *
  * @return ESP_OK if success or other if failed.
  */
 int esp_elf_arch_relocate(esp_elf_t *elf, const elf32_rela_t *rela,
-                          const elf32_sym_t *sym, uint32_t addr)
+                          const elf32_sym_t *sym, uint32_t addr,
+                          int sym_section)
 {
     uint32_t *where;
+
+    (void)sym_section;
 
     assert(elf && rela);
 

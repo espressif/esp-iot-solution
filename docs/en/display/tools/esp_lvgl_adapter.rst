@@ -51,7 +51,7 @@ Alternatively, declare it in your component manifest:
 Requirements
 ^^^^^^^^^^^^
 
-- **ESP-IDF**: >= 5.5
+- **ESP-IDF**: >= 5.5.5
 - **LVGL**: 8.x or 9.x (auto-detected)
 - **Optional dependencies**: Required only if corresponding Kconfig options are enabled
 
@@ -664,51 +664,16 @@ Recommended cleanup order when shutting down UI:
 Compatibility
 -------------
 
-- **ESP-IDF**: >= 5.5
+- **ESP-IDF**: >= 5.5.5
 - **LVGL**: >= 8, < 10 (v8/v9 supported)
 
 
-ESP-IDF Patches
-^^^^^^^^^^^^^^^
+ESP32-P4 PPA Rotation
+^^^^^^^^^^^^^^^^^^^^^
 
-PPA Freeze Fix (ESP32-P4)
-"""""""""""""""""""""""""
+For 90° or 270° display rotation using PPA on ESP32-P4, use `ESP-IDF v6.1.1 <https://github.com/espressif/esp-idf/releases/tag/v6.1.1>`__ or another release that includes the SRM rotation fix.
 
-If you encounter display freeze when using ``ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL`` mode with screen rotation enabled on ESP32-P4, you need to apply the following patch:
-
-**Target Version**: ESP-IDF release/v5.5 (commit ``62beeae461bd3692c2028f96a93c84f11291e155``)
-
-**Patch File**: ``0001-bugfix-lcd-Fixed-PPA-freeze.patch``
-
-**How to Apply**:
-
-In your ESP-IDF repository root directory:
-
-.. code:: bash
-
-   cd $IDF_PATH
-   git apply /path/to/esp_lvgl_adapter/0001-bugfix-lcd-Fixed-PPA-freeze.patch
-
-
-**Issue Description**:
-
-- This patch fixes a display freeze issue on ESP32-P4 when using ``ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL`` mode with rotation enabled, caused by PPA hardware acceleration
-- Only affects scenarios that meet ALL of the following conditions:
-
-  - Using ESP32-P4 chip
-  - Using ``TRIPLE_PARTIAL`` tear avoidance mode
-  - Screen rotation enabled (90°/270°)
-
-- Not required for other configuration combinations or chips
-
-
-**Verify Patch Applied**:
-
-Check if ``components/esp_driver_ppa/src/ppa_srm.c`` contains the following code:
-
-.. code:: c
-
-   PPA.sr_byte_order.sr_macro_bk_ro_bypass = 1;
+The bundled patch supports ``v5.5.5``, ``v5.5.6``, ``v6.0`` through ``v6.0.3``, and ``v6.1``. See the component README for the apply command.
 
 
 Glossary
