@@ -32,6 +32,20 @@ check_mcp_c_sdk_host:
     - idf.py --preview -C components/mcp-c-sdk/test_apps/host set-target linux
     - idf.py -C components/mcp-c-sdk/test_apps/host build
     - components/mcp-c-sdk/test_apps/host/build/mcp_handles_host_test.elf
+    - |
+      set -euo pipefail
+      auth_app="$(pwd)/components/mcp-c-sdk/test_apps/host_http_auth"
+      for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off; do
+        build_dir="${auth_app}/build/${cfg}"
+        if [ "${cfg}" = "bearer_scope" ]; then
+          defaults="sdkconfig.defaults"
+        else
+          defaults="sdkconfig.defaults;sdkconfig.defaults.${cfg}"
+        fi
+        idf.py --preview -C "${auth_app}" -B "${build_dir}" -DSDKCONFIG="${build_dir}/sdkconfig" -DSDKCONFIG_DEFAULTS="${defaults}" set-target linux
+        idf.py -C "${auth_app}" -B "${build_dir}" -DSDKCONFIG="${build_dir}/sdkconfig" -DSDKCONFIG_DEFAULTS="${defaults}" build
+        "${build_dir}/mcp_http_auth_host_test.elf"
+      done
 
 # Exercise the actual ELF32 parser with instrumented code and reproducible
 # mutations independently of firmware builds or connected hardware.

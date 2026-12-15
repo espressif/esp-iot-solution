@@ -11,7 +11,12 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <esp_log.h>
 #include <esp_check.h>
 #include <esp_http_server.h>
@@ -20,9 +25,9 @@
 #include <esp_system.h>
 #include <esp_random.h>
 #include <cJSON.h>
+#include <mbedtls/bignum.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
-#include <mbedtls/bignum.h>
 #include <mbedtls/asn1.h>
 #include <mbedtls/asn1write.h>
 #include <freertos/FreeRTOS.h>
@@ -39,6 +44,7 @@ static const char *TAG = "esp_mcp_http_server";
 
 #define MAX_CONTENT_LEN (1024 * 1024)  // 1MB maximum content length
 #define MAX_TIMEOUT_COUNT 10            // Maximum consecutive timeouts before giving up
+#define ESP_MCP_HTTP_AUTH_DENY_DRAIN_LIMIT     (64 * 1024)    /* Bounded drain byte cap before rejected close */
 #if MAX_CONTENT_LEN > INT_MAX
 #error "MAX_CONTENT_LEN exceeds INT_MAX"
 #endif
@@ -110,6 +116,7 @@ typedef struct esp_mcp_sse_client_s {
 struct esp_mcp_http_item_s {
     esp_mcp_mgr_handle_t handle;     /*!< MCP handle */
     httpd_handle_t   httpd;      /*!< HTTP server handle */
+    bool uses_default_tcp_transport;
     volatile bool sse_teardown;
     SemaphoreHandle_t sse_mutex;
     esp_mcp_sse_client_t *sse_clients;
@@ -127,6 +134,11 @@ typedef enum {
     ESP_MCP_HTTP_ERROR_406,
     ESP_MCP_HTTP_ERROR_503,
 } esp_mcp_http_error_code_t;
+
+typedef enum {
+    ESP_MCP_HTTP_AUTH_DENIED = 0,
+    ESP_MCP_HTTP_AUTH_ALLOWED = 1,
+} esp_mcp_http_auth_decision_t;
 
 /**
  * Prefix of esp-idf httpd_req_aux (components/esp_http_server/src/esp_httpd_priv.h) through
@@ -477,22 +489,21 @@ static esp_err_t esp_mcp_http_origin_check(httpd_req_t *req, char *out_origin, s
 #if CONFIG_MCP_HTTP_CORS_ENABLE
 /** Response headers cross-origin scripts may read (fetch/XHR) when CORS is active. */
 #define ESP_MCP_HTTP_CORS_EXPOSE_HEADERS "MCP-Session-Id, MCP-Protocol-Version"
+#define ESP_MCP_HTTP_CORS_ALLOW_ORIGIN "Access-Control-Allow-Origin"
+#define ESP_MCP_HTTP_CORS_EXPOSE_FIELD "Access-Control-Expose-Headers"
 
 static void esp_mcp_http_cors_set_expose_headers(httpd_req_t *req)
 {
-    (void)httpd_resp_set_hdr(req, "Access-Control-Expose-Headers", ESP_MCP_HTTP_CORS_EXPOSE_HEADERS);
+    (void)httpd_resp_set_hdr(req, ESP_MCP_HTTP_CORS_EXPOSE_FIELD, ESP_MCP_HTTP_CORS_EXPOSE_HEADERS);
 }
 
 /**
- * Copy Origin into transport staging and set Allow-Origin header.
+ * Copy Origin into transport staging for the response.
  * Used from esp_mcp_http_validate_headers (httpd worker task only; staging is per esp_mcp_http_server_item_t).
  * esp_http_server stores the value pointer without copying or freeing it.
  */
-static esp_err_t esp_mcp_http_set_cors_allow_origin_hdr_staged(httpd_req_t *req,
-                                                               esp_mcp_http_server_item_t *mcp_http,
-                                                               const char *origin)
+static esp_err_t esp_mcp_http_stage_cors_origin(esp_mcp_http_server_item_t *mcp_http, const char *origin)
 {
-    ESP_RETURN_ON_FALSE(req && mcp_http && origin, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
     int n = snprintf(mcp_http->cors_allow_origin_staging,
                      sizeof(mcp_http->cors_allow_origin_staging),
                      "%s",
@@ -505,11 +516,21 @@ static esp_err_t esp_mcp_http_set_cors_allow_origin_hdr_staged(httpd_req_t *req,
         memset(mcp_http->cors_allow_origin_staging, 0, sizeof(mcp_http->cors_allow_origin_staging));
         return ESP_ERR_INVALID_SIZE;
     }
-    return httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", mcp_http->cors_allow_origin_staging);
+    return ESP_OK;
+}
+
+static esp_err_t esp_mcp_http_apply_staged_cors(httpd_req_t *req, const esp_mcp_http_server_item_t *mcp_http)
+{
+    if (mcp_http && mcp_http->cors_allow_origin_staging[0] != '\0') {
+        ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, ESP_MCP_HTTP_CORS_ALLOW_ORIGIN, mcp_http->cors_allow_origin_staging),
+                            TAG, "CORS Allow-Origin hdr");
+        esp_mcp_http_cors_set_expose_headers(req);
+    }
+    return ESP_OK;
 }
 #endif
 
-static esp_err_t esp_mcp_http_validate_headers(httpd_req_t *req)
+static esp_err_t esp_mcp_http_validate_headers_impl(httpd_req_t *req, bool defer_cors)
 {
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
 #if CONFIG_MCP_HTTP_CORS_ENABLE
@@ -526,16 +547,25 @@ static esp_err_t esp_mcp_http_validate_headers(httpd_req_t *req)
         return ESP_ERR_INVALID_ARG;
     }
 #if CONFIG_MCP_HTTP_CORS_ENABLE
+    esp_mcp_http_server_item_t *mcp_http = req->user_ctx ? (esp_mcp_http_server_item_t *)req->user_ctx : NULL;
     if (origin_buf[0] != '\0') {
-        esp_mcp_http_server_item_t *mcp_http = req->user_ctx ? (esp_mcp_http_server_item_t *)req->user_ctx : NULL;
         ESP_RETURN_ON_FALSE(mcp_http, ESP_ERR_INVALID_STATE, TAG, "Missing user_ctx for CORS");
-        ESP_RETURN_ON_ERROR(esp_mcp_http_set_cors_allow_origin_hdr_staged(req, mcp_http, origin_buf),
-                            TAG,
-                            "CORS Allow-Origin hdr");
-        esp_mcp_http_cors_set_expose_headers(req);
     }
+    if (mcp_http) {
+        ESP_RETURN_ON_ERROR(esp_mcp_http_stage_cors_origin(mcp_http, origin_buf), TAG, "Stage CORS origin");
+    }
+    if (!defer_cors) {
+        return esp_mcp_http_apply_staged_cors(req, mcp_http);
+    }
+#else
+    (void)defer_cors;
 #endif
     return ESP_OK;
+}
+
+static esp_err_t esp_mcp_http_validate_headers(httpd_req_t *req)
+{
+    return esp_mcp_http_validate_headers_impl(req, false);
 }
 
 #if CONFIG_MCP_HTTP_CORS_ENABLE
@@ -569,6 +599,64 @@ static esp_err_t esp_mcp_http_options_handler(httpd_req_t *req)
 #endif
 
 #if CONFIG_MCP_HTTP_AUTH_ENABLE
+typedef struct {
+    const char *field;
+    const char *value;
+} esp_mcp_http_response_header_t;
+
+static esp_err_t esp_mcp_http_send_auth_error(httpd_req_t *req,
+                                              const char *status,
+                                              const char *payload,
+                                              size_t payload_len,
+                                              const char *www_authenticate)
+{
+    const char *type = "application/json";
+    esp_mcp_http_response_header_t headers[4];
+    size_t header_count = 0;
+#if CONFIG_MCP_HTTP_CORS_ENABLE
+    const esp_mcp_http_server_item_t *mcp_http = req->user_ctx;
+    if ((req->method == HTTP_HEAD || req->method == HTTP_GET) &&
+            mcp_http && mcp_http->cors_allow_origin_staging[0] != '\0') {
+        headers[header_count++] = (esp_mcp_http_response_header_t) {
+            ESP_MCP_HTTP_CORS_ALLOW_ORIGIN, mcp_http->cors_allow_origin_staging
+        };
+        headers[header_count++] = (esp_mcp_http_response_header_t) {
+            ESP_MCP_HTTP_CORS_EXPOSE_FIELD, ESP_MCP_HTTP_CORS_EXPOSE_HEADERS
+        };
+    }
+#endif
+    if (www_authenticate && www_authenticate[0]) {
+        headers[header_count++] = (esp_mcp_http_response_header_t) {
+            "WWW-Authenticate", www_authenticate
+        };
+    }
+    if (req->content_len > 0) {
+        headers[header_count++] = (esp_mcp_http_response_header_t) {
+            "Connection", "close"
+        };
+    }
+    esp_err_t ret = httpd_resp_set_status(req, status);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = httpd_resp_set_type(req, type);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    for (size_t i = 0; i < header_count; i++) {
+        // Older ESP-IDF releases do not reject line breaks in header values.
+        if (strpbrk(headers[i].value, "\r\n")) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        ret = httpd_resp_set_hdr(req, headers[i].field, headers[i].value);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+    }
+    // HTTPD derives Content-Length from payload_len and skips the body for a NULL buffer.
+    return httpd_resp_send(req, req->method == HTTP_HEAD ? NULL : payload, (ssize_t)payload_len);
+}
+
 static esp_err_t esp_mcp_http_send_jsonrpc_error(httpd_req_t *req,
                                                  const char *http_status,
                                                  int code,
@@ -578,8 +666,8 @@ static esp_err_t esp_mcp_http_send_jsonrpc_error(httpd_req_t *req,
                                                  const char *www_authenticate)
 {
     ESP_RETURN_ON_FALSE(req && http_status && message, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
-    httpd_resp_set_status(req, http_status);
-    httpd_resp_set_type(req, "application/json");
+    /* Always render the JSON-RPC error payload so HEAD can declare the exact
+     * GET Content-Length (RFC 9110 §8.6) while sending zero body bytes (§9.3.2). */
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         return ESP_ERR_NO_MEM;
@@ -628,15 +716,41 @@ static esp_err_t esp_mcp_http_send_jsonrpc_error(httpd_req_t *req,
     char *payload = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     ESP_RETURN_ON_FALSE(payload, ESP_ERR_NO_MEM, TAG, "No mem");
-    if (www_authenticate && www_authenticate[0]) {
-        esp_err_t hdr_ret = httpd_resp_set_hdr(req, "WWW-Authenticate", www_authenticate);
-        if (hdr_ret != ESP_OK) {
-            free(payload);
-            return hdr_ret;
+    size_t payload_len = strlen(payload);
+
+    /* On keep-alive rejections (no request body, no closing FIN) and custom transports
+     * (where raw shutdown(SHUT_WR) is not issued before close_fn), temporarily enable
+     * TCP_NODELAY only if it was originally 0, and restore 0 afterwards so any
+     * caller-configured TCP_NODELAY=1 (e.g. from httpd open_fn) is preserved.
+     * On default-TCP closing rejections (req->content_len > 0), keep Nagle enabled so
+     * fragmented header/body writes coalesce and flush together when shutdown(SHUT_WR)
+     * queues FIN. */
+    esp_mcp_http_server_item_t *mcp_http = req->user_ctx ? (esp_mcp_http_server_item_t *)req->user_ctx : NULL;
+    bool need_nodelay_flush = (req->content_len == 0) ||
+                              (mcp_http && !mcp_http->uses_default_tcp_transport);
+    int sockfd = -1;
+    bool restore_nodelay_off = false;
+    if (need_nodelay_flush) {
+        sockfd = httpd_req_to_sockfd(req);
+        if (sockfd >= 0) {
+            int orig_nodelay = 0;
+            socklen_t optlen = sizeof(orig_nodelay);
+            if (getsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &orig_nodelay, &optlen) == 0 && orig_nodelay == 0) {
+                int nodelay = 1;
+                if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) == 0) {
+                    restore_nodelay_off = true;
+                }
+            }
         }
     }
-    esp_err_t ret = httpd_resp_send(req, payload, HTTPD_RESP_USE_STRLEN);
+
+    esp_err_t ret = esp_mcp_http_send_auth_error(req, http_status, payload, payload_len, www_authenticate);
     free(payload);
+
+    if (restore_nodelay_off) {
+        int nodelay = 0;
+        (void)setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    }
     return ret;
 }
 
@@ -1581,44 +1695,57 @@ static bool esp_mcp_ct_streq(const char *a, const char *b)
 }
 #endif
 
-static esp_err_t esp_mcp_http_check_authorization(httpd_req_t *req,
-                                                  bool *out_authenticated,
-                                                  char out_subject[AUTH_SUBJECT_LEN])
+static esp_mcp_http_auth_decision_t __attribute__((warn_unused_result))
+esp_mcp_http_check_authorization(httpd_req_t *req,
+                                 char out_subject[AUTH_SUBJECT_LEN],
+                                 esp_err_t *out_resp_err)
 {
-    ESP_RETURN_ON_FALSE(req && out_authenticated && out_subject, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
-    *out_authenticated = false;
-    out_subject[0] = '\0';
+    if (out_resp_err) {
+        *out_resp_err = ESP_OK;
+    }
+    if (out_subject) {
+        out_subject[0] = '\0';
+    }
+    if (!req || !out_subject || !out_resp_err) {
+        ESP_LOGE(TAG, "Invalid args");
+        if (out_resp_err) {
+            *out_resp_err = ESP_ERR_INVALID_ARG;
+        }
+        return ESP_MCP_HTTP_AUTH_DENIED;
+    }
 #if !CONFIG_MCP_HTTP_AUTH_ENABLE
-    *out_authenticated = true;
     snprintf(out_subject, AUTH_SUBJECT_LEN, "anonymous");
-    return ESP_OK;
+    return ESP_MCP_HTTP_AUTH_ALLOWED;
 #else
     size_t vlen = httpd_req_get_hdr_value_len(req, "Authorization");
     if (vlen == 0) {
         char www_auth[384] = {0};
         esp_mcp_http_build_www_authenticate(req, NULL, www_auth, sizeof(www_auth));
-        return esp_mcp_http_send_jsonrpc_error(req,
-                                               "401 Unauthorized",
-                                               -32001,
-                                               "Unauthorized",
-                                               "authScheme",
-                                               "Bearer",
-                                               www_auth);
+        *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                        "401 Unauthorized",
+                                                        -32001,
+                                                        "Unauthorized",
+                                                        "authScheme",
+                                                        "Bearer",
+                                                        www_auth);
+        return ESP_MCP_HTTP_AUTH_DENIED;
     }
     char *value = calloc(1, vlen + 1);
     if (!value) {
-        return ESP_ERR_NO_MEM;
+        *out_resp_err = ESP_ERR_NO_MEM;
+        return ESP_MCP_HTTP_AUTH_DENIED;
     }
     esp_err_t get_ret = httpd_req_get_hdr_value_str(req, "Authorization", value, vlen + 1);
     if (get_ret != ESP_OK) {
         free(value);
-        return esp_mcp_http_send_jsonrpc_error(req,
-                                               "401 Unauthorized",
-                                               -32001,
-                                               "Unauthorized",
-                                               "reason",
-                                               "missing_header",
-                                               NULL);
+        *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                        "401 Unauthorized",
+                                                        -32001,
+                                                        "Unauthorized",
+                                                        "reason",
+                                                        "missing_header",
+                                                        NULL);
+        return ESP_MCP_HTTP_AUTH_DENIED;
     }
     const char *prefix = "Bearer ";
     bool ok = false;
@@ -1633,13 +1760,14 @@ static esp_err_t esp_mcp_http_check_authorization(httpd_req_t *req,
             free(value);
             char www_auth[384] = {0};
             esp_mcp_http_build_www_authenticate(req, "insufficient_scope", www_auth, sizeof(www_auth));
-            return esp_mcp_http_send_jsonrpc_error(req,
-                                                   "403 Forbidden",
-                                                   -32003,
-                                                   "Forbidden",
-                                                   "reason",
-                                                   "scope_insufficient",
-                                                   www_auth);
+            *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                            "403 Forbidden",
+                                                            -32003,
+                                                            "Forbidden",
+                                                            "reason",
+                                                            "scope_insufficient",
+                                                            www_auth);
+            return ESP_MCP_HTTP_AUTH_DENIED;
         }
 #endif
         if (token[0] != '\0'
@@ -1655,13 +1783,14 @@ static esp_err_t esp_mcp_http_check_authorization(httpd_req_t *req,
                 free(value);
                 char www_auth[384] = {0};
                 esp_mcp_http_build_www_authenticate(req, "insufficient_scope", www_auth, sizeof(www_auth));
-                return esp_mcp_http_send_jsonrpc_error(req,
-                                                       "403 Forbidden",
-                                                       -32003,
-                                                       "Forbidden",
-                                                       "reason",
-                                                       "scope_insufficient",
-                                                       www_auth);
+                *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                                "403 Forbidden",
+                                                                -32003,
+                                                                "Forbidden",
+                                                                "reason",
+                                                                "scope_insufficient",
+                                                                www_auth);
+                return ESP_MCP_HTTP_AUTH_DENIED;
             }
 #else
             ok = true;
@@ -1674,17 +1803,78 @@ static esp_err_t esp_mcp_http_check_authorization(httpd_req_t *req,
         char www_auth[384] = {0};
         esp_mcp_http_build_www_authenticate(req, "invalid_token", www_auth, sizeof(www_auth));
         const char *public_reason = "invalid_token";
-        return esp_mcp_http_send_jsonrpc_error(req,
-                                               "403 Forbidden",
-                                               -32003,
-                                               "Forbidden",
-                                               "reason",
-                                               public_reason,
-                                               www_auth);
+        *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                        "403 Forbidden",
+                                                        -32003,
+                                                        "Forbidden",
+                                                        "reason",
+                                                        public_reason,
+                                                        www_auth);
+        return ESP_MCP_HTTP_AUTH_DENIED;
     }
-    *out_authenticated = true;
-    return ESP_OK;
+    return ESP_MCP_HTTP_AUTH_ALLOWED;
 #endif
+}
+
+static void esp_mcp_http_discard_arrived_body(const esp_mcp_http_server_item_t *mcp_http, httpd_req_t *req)
+{
+    int sockfd = httpd_req_to_sockfd(req);
+    if (sockfd < 0) {
+        return;
+    }
+
+    bool uses_default_tcp = mcp_http->uses_default_tcp_transport;
+    int restore_flags = -1;
+    if (uses_default_tcp) {
+        // Queue FIN after the response. HTTPD still owns closing the session.
+        (void)shutdown(sockfd, SHUT_WR);
+    } else {
+        int flags = fcntl(sockfd, F_GETFL, 0);
+        if (flags < 0) {
+            return;
+        }
+        if (!(flags & O_NONBLOCK)) {
+            if (fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+                return;
+            }
+            restore_flags = flags;
+        }
+    }
+
+    size_t remaining = req->content_len < ESP_MCP_HTTP_AUTH_DENY_DRAIN_LIMIT
+                       ? req->content_len : ESP_MCP_HTTP_AUTH_DENY_DRAIN_LIMIT;
+    char buf[256];
+    for (int attempt = 0; remaining && attempt < 256; ++attempt) {
+        size_t len = remaining < sizeof(buf) ? remaining : sizeof(buf);
+        errno = 0;
+        ssize_t n = uses_default_tcp
+                    ? recv(sockfd, buf, len, MSG_DONTWAIT)
+                    : httpd_socket_recv(req->handle, sockfd, buf, len, MSG_DONTWAIT);
+        if (n > 0 && (size_t)n <= len) {
+            remaining -= (size_t)n;
+        } else if (n != -1 || errno != EINTR) {
+            break;
+        }
+    }
+    if (restore_flags >= 0) {
+        (void)fcntl(sockfd, F_SETFL, restore_flags);
+    }
+}
+
+static esp_err_t esp_mcp_http_auth_denied_result(httpd_req_t *req, esp_err_t resp_err)
+{
+    if (resp_err != ESP_OK) {
+        return resp_err;
+    }
+    /* Close rejected connections with unread body so httpd skips synchronous purge in httpd_req_delete(). */
+    if (req && req->content_len > 0) {
+        esp_mcp_http_server_item_t *mcp_http = req->user_ctx ? (esp_mcp_http_server_item_t *)req->user_ctx : NULL;
+        if (mcp_http) {
+            esp_mcp_http_discard_arrived_body(mcp_http, req);
+        }
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 static bool esp_mcp_http_header_contains(httpd_req_t *req, const char *header_name, const char *needle)
@@ -2633,17 +2823,23 @@ static esp_err_t esp_mcp_http_head_handler(httpd_req_t *req)
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
     ESP_RETURN_ON_FALSE(req->user_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid user context");
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)req->user_ctx;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers_impl(req, true), TAG, "Header validation failed");
+    char auth_subject[AUTH_SUBJECT_LEN] = {0};
+    esp_err_t auth_resp_err = ESP_OK;
+    if (esp_mcp_http_check_authorization(req, auth_subject, &auth_resp_err) != ESP_MCP_HTTP_AUTH_ALLOWED) {
+        return esp_mcp_http_auth_denied_result(req, auth_resp_err);
+    }
+    (void)auth_subject;
+
+#if CONFIG_MCP_HTTP_CORS_ENABLE
+    ESP_RETURN_ON_ERROR(esp_mcp_http_apply_staged_cors(req, mcp_http), TAG, "CORS response headers");
+#endif
+
     char proto_hdr[32] = {0};
     ESP_RETURN_ON_ERROR(esp_mcp_http_apply_protocol_version(req, mcp_http, proto_hdr, sizeof(proto_hdr)),
                         TAG,
                         "Protocol header validation failed");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, "MCP-Protocol-Version", proto_hdr), TAG, "Protocol header set failed");
-    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
-    bool is_authenticated = false;
-    char auth_subject[AUTH_SUBJECT_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_check_authorization(req, &is_authenticated, auth_subject), TAG, "Auth failed");
-    (void)is_authenticated;
-    (void)auth_subject;
 
     httpd_resp_set_status(req, "204 No Content");
 #if CONFIG_MCP_HTTP_CORS_ENABLE
@@ -2659,16 +2855,22 @@ static esp_err_t esp_mcp_http_get_handler(httpd_req_t *req)
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
     ESP_RETURN_ON_FALSE(req->user_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid user context");
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)req->user_ctx;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers_impl(req, true), TAG, "Header validation failed");
+    char auth_subject[AUTH_SUBJECT_LEN] = {0};
+    esp_err_t auth_resp_err = ESP_OK;
+    if (esp_mcp_http_check_authorization(req, auth_subject, &auth_resp_err) != ESP_MCP_HTTP_AUTH_ALLOWED) {
+        return esp_mcp_http_auth_denied_result(req, auth_resp_err);
+    }
+    (void)auth_subject;
+
+#if CONFIG_MCP_HTTP_CORS_ENABLE
+    ESP_RETURN_ON_ERROR(esp_mcp_http_apply_staged_cors(req, mcp_http), TAG, "CORS response headers");
+#endif
+
     char proto_hdr[32] = {0};
     ESP_RETURN_ON_ERROR(esp_mcp_http_apply_protocol_version(req, mcp_http, proto_hdr, sizeof(proto_hdr)),
                         TAG,
                         "Protocol header validation failed");
-    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
-    bool is_authenticated = false;
-    char auth_subject[AUTH_SUBJECT_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_check_authorization(req, &is_authenticated, auth_subject), TAG, "Auth failed");
-    (void)is_authenticated;
-    (void)auth_subject;
 
 #if !CONFIG_MCP_HTTP_SSE_ENABLE
     httpd_resp_set_status(req, ESP_MCP_HTTPD_405);
@@ -3065,12 +3267,18 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
     ESP_RETURN_ON_FALSE(req->user_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid user context");
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)req->user_ctx;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
+    char auth_subject[AUTH_SUBJECT_LEN] = {0};
+    esp_err_t auth_resp_err = ESP_OK;
+    if (esp_mcp_http_check_authorization(req, auth_subject, &auth_resp_err) != ESP_MCP_HTTP_AUTH_ALLOWED) {
+        return esp_mcp_http_auth_denied_result(req, auth_resp_err);
+    }
+
     char proto_hdr[32] = {0};
     ESP_RETURN_ON_ERROR(esp_mcp_http_apply_protocol_version(req, mcp_http, proto_hdr, sizeof(proto_hdr)),
                         TAG,
                         "Protocol header validation failed");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, "MCP-Protocol-Version", proto_hdr), TAG, "Protocol header set failed");
-    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
     if (!esp_mcp_http_header_contains(req, "Content-Type", "application/json")) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Content-Type must include application/json");
         return ESP_ERR_INVALID_ARG;
@@ -3124,9 +3332,6 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
     }
     ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, session_id), TAG, "Session id resolve failed");
     esp_mcp_http_session_update_protocol_version(mcp_http, session_id, proto_hdr);
-    bool is_authenticated = false;
-    char auth_subject[AUTH_SUBJECT_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_check_authorization(req, &is_authenticated, auth_subject), TAG, "Auth failed");
 
     if (content_len < 0) {
         ESP_LOGE(TAG, "Invalid content length: %d", content_len);
@@ -3210,7 +3415,7 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
     }
     ESP_LOGI(TAG, "POST endpoint resolved: uri=%s endpoint=%s", req->uri, endpoint_name);
 
-    (void)esp_mcp_mgr_set_request_context(mcp_http->handle, session_id, auth_subject, is_authenticated);
+    (void)esp_mcp_mgr_set_request_context(mcp_http->handle, session_id, auth_subject, true);
     esp_mcp_mgr_req_handle(mcp_http->handle, endpoint_name, (const uint8_t *)mbuf, (uint16_t)total_len, &outbuf, &outlen);
     (void)esp_mcp_mgr_set_request_context(mcp_http->handle, NULL, NULL, false);
     free(mbuf);
@@ -3388,17 +3593,19 @@ static esp_err_t esp_mcp_http_delete_handler(httpd_req_t *req)
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
     ESP_RETURN_ON_FALSE(req->user_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid user context");
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)req->user_ctx;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
+    char auth_subject[AUTH_SUBJECT_LEN] = {0};
+    esp_err_t auth_resp_err = ESP_OK;
+    if (esp_mcp_http_check_authorization(req, auth_subject, &auth_resp_err) != ESP_MCP_HTTP_AUTH_ALLOWED) {
+        return esp_mcp_http_auth_denied_result(req, auth_resp_err);
+    }
+    (void)auth_subject;
+
     char proto_hdr[32] = {0};
     ESP_RETURN_ON_ERROR(esp_mcp_http_apply_protocol_version(req, mcp_http, proto_hdr, sizeof(proto_hdr)),
                         TAG,
                         "Protocol header validation failed");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, "MCP-Protocol-Version", proto_hdr), TAG, "Protocol header set failed");
-    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
-    bool is_authenticated = false;
-    char auth_subject[AUTH_SUBJECT_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_check_authorization(req, &is_authenticated, auth_subject), TAG, "Auth failed");
-    (void)is_authenticated;
-    (void)auth_subject;
 
     char session_id[SESSION_ID_LEN] = {0};
     if (!esp_mcp_http_extract_session_id(req, session_id)) {
@@ -3580,6 +3787,7 @@ static esp_err_t esp_mcp_http_server_start(esp_mcp_transport_handle_t handle, vo
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
     httpd_config_t *http_config = (httpd_config_t *)config;
 
+    mcp_http->uses_default_tcp_transport = !http_config->open_fn && !http_config->close_fn;
     esp_err_t ret = httpd_start(&mcp_http->httpd, http_config);
     ESP_RETURN_ON_FALSE(ret == ESP_OK, ESP_FAIL, TAG, "Failed to start HTTP server: %s", esp_err_to_name(ret));
 

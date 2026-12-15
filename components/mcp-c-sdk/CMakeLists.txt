@@ -11,7 +11,7 @@ set(srcs
 )
 
 # The engine uses esp_app_desc.h. Depend on its provider directly for Linux builds.
-set(priv_req "esp_common" "esp_app_format" "esp_hw_support" "cjson" "esp_http_server" "esp_http_client" "http_parser" "esp_timer" "mbedtls")
+set(priv_req "esp_common" "esp_app_format" "esp_hw_support" "cjson" "esp_http_server" "esp_http_client" "http_parser" "esp_timer" "lwip" "mbedtls")
 
 # Conditionally compile built-in HTTP transport
 if(CONFIG_MCP_TRANSPORT_HTTP_SERVER)
