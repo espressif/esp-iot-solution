@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -96,7 +97,7 @@ static esp_mcp_value_t test_tool_callback_multi(const esp_mcp_property_list_t *p
 static SemaphoreHandle_t thread_test_mutex;
 static int thread_test_counter = 0;
 static const int THREAD_TEST_ITERATIONS = 100;
-static const int THREAD_TEST_THREADS = 4;
+#define THREAD_TEST_THREADS 4
 static bool relax_memory_check;
 static char s_last_emit_message[1024];
 static char s_last_emit_session_id[64];
@@ -3150,6 +3151,67 @@ TEST_CASE("test_tools_list_invalid_limit_non_positive", "[mcp][protocol][tools][
 
 // ========== tools/call Deep Tests ==========
 
+static atomic_int s_default_count_calls;
+static int s_default_count_value;
+
+static esp_mcp_value_t test_tool_callback_default_count(const esp_mcp_property_list_t *properties)
+{
+    int count = esp_mcp_property_list_get_property_int(properties, "count");
+    s_default_count_value = count;
+    atomic_fetch_add(&s_default_count_calls, 1);
+    return esp_mcp_value_create_int(count);
+}
+
+TEST_CASE("test_tools_call_uses_declared_default", "[mcp][protocol][tools][call]")
+{
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+    esp_mcp_tool_t *tool = esp_mcp_tool_create("default_tool", "Default argument test", test_tool_callback_default_count);
+    TEST_ASSERT_NOT_NULL(tool);
+    esp_mcp_property_t *prop = esp_mcp_property_create_with_int_and_range("count", 42, 0, 100);
+    TEST_ASSERT_NOT_NULL(prop);
+    ESP_ERROR_CHECK(esp_mcp_tool_add_property(tool, prop));
+    ESP_ERROR_CHECK(esp_mcp_add_tool(mcp, tool));
+
+    int test_config = 12345;
+    esp_mcp_mgr_config_t config = {
+        .transport = mock_transport,
+        .config = &test_config,
+        .instance = mcp
+    };
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_register_endpoint(handle, "mcp_server", mcp));
+    ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+    mcp_test_send_initialize(handle);
+
+    const char *requests[] = {
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"default_tool\",\"arguments\":{}},\"id\":3}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"default_tool\"},\"id\":4}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"default_tool\",\"arguments\":{\"count\":0}},\"id\":5}",
+    };
+    const int expected[] = {42, 42, 0};
+    s_default_count_calls = 0;
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        uint8_t *outbuf = NULL;
+        uint16_t outlen = 0;
+        MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)requests[i], strlen(requests[i]), &outbuf, &outlen));
+        TEST_ASSERT_NOT_NULL(outbuf);
+        bool is_error = false;
+        cJSON *root = validate_and_parse_response(outbuf, outlen, &is_error);
+        TEST_ASSERT_NOT_NULL(root);
+        TEST_ASSERT_FALSE(is_error);
+        TEST_ASSERT_EQUAL_INT(i + 1, s_default_count_calls);
+        TEST_ASSERT_EQUAL_INT(expected[i], s_default_count_value);
+        cJSON_Delete(root);
+        ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    }
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+
 TEST_CASE("test_tools_call_parameter_validation", "[mcp][protocol][tools][call]")
 {
     esp_mcp_t *mcp = NULL;
@@ -3520,7 +3582,7 @@ TEST_CASE("test_tools_call_missing_parameter", "[mcp][protocol][tools][call]")
     esp_mcp_tool_t *tool = esp_mcp_tool_create("test_tool", "Test tool", test_tool_callback_bool);
     TEST_ASSERT_NOT_NULL(tool);
 
-    esp_mcp_property_t *prop = esp_mcp_property_create_with_bool("enabled", true);
+    esp_mcp_property_t *prop = esp_mcp_property_create("enabled", ESP_MCP_PROPERTY_TYPE_BOOLEAN);
     TEST_ASSERT_NOT_NULL(prop);
     ESP_ERROR_CHECK(esp_mcp_tool_add_property(tool, prop));
 
@@ -3539,27 +3601,33 @@ TEST_CASE("test_tools_call_missing_parameter", "[mcp][protocol][tools][call]")
     ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
     mcp_test_send_initialize(handle);
 
-    const char *tools_call_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"test_tool\",\"arguments\":{}},\"id\":3}";
-    uint8_t *outbuf = NULL;
-    uint16_t outlen = 0;
+    const char *requests[] = {
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"test_tool\",\"arguments\":{}},\"id\":3}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"test_tool\"},\"id\":4}",
+    };
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        const char *tools_call_msg = requests[i];
+        uint8_t *outbuf = NULL;
+        uint16_t outlen = 0;
 
-    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)tools_call_msg, strlen(tools_call_msg), &outbuf, &outlen));
-    TEST_ASSERT_NOT_NULL(outbuf);
+        MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)tools_call_msg, strlen(tools_call_msg), &outbuf, &outlen));
+        TEST_ASSERT_NOT_NULL(outbuf);
 
-    bool is_error = false;
-    cJSON *root = validate_and_parse_response(outbuf, outlen, &is_error);
-    TEST_ASSERT_NOT_NULL(root);
+        bool is_error = false;
+        cJSON *root = validate_and_parse_response(outbuf, outlen, &is_error);
+        TEST_ASSERT_NOT_NULL(root);
 
-    cJSON *error = cJSON_GetObjectItem(root, "error");
-    TEST_ASSERT_NOT_NULL(error);
+        cJSON *error = cJSON_GetObjectItem(root, "error");
+        TEST_ASSERT_NOT_NULL(error);
 
-    cJSON *code = cJSON_GetObjectItem(error, "code");
-    TEST_ASSERT_NOT_NULL(code);
-    TEST_ASSERT_TRUE(cJSON_IsNumber(code));
-    TEST_ASSERT_EQUAL_INT(-32602, code->valueint);
+        cJSON *code = cJSON_GetObjectItem(error, "code");
+        TEST_ASSERT_NOT_NULL(code);
+        TEST_ASSERT_TRUE(cJSON_IsNumber(code));
+        TEST_ASSERT_EQUAL_INT(-32602, code->valueint);
 
-    cJSON_Delete(root);
-    esp_mcp_mgr_req_destroy_response(handle, outbuf);
+        cJSON_Delete(root);
+        esp_mcp_mgr_req_destroy_response(handle, outbuf);
+    }
     ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
     ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
@@ -5312,6 +5380,55 @@ TEST_CASE("test_protocol_2025_tasks_list_invalid_cursor", "[mcp][protocol][2025]
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
 }
 
+static cJSON *mcp_test_task_request(esp_mcp_mgr_handle_t handle, const char *request)
+{
+    uint8_t *outbuf = NULL;
+    uint16_t outlen = 0;
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)request, strlen(request), &outbuf, &outlen));
+    cJSON *root = parse_json_response(outbuf, outlen);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    TEST_ASSERT_NOT_NULL(root);
+    return root;
+}
+
+static cJSON *mcp_test_wait_for_task_result(esp_mcp_mgr_handle_t handle, const char *call_msg, const char *expected_status)
+{
+    cJSON *root = mcp_test_task_request(handle, call_msg);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    const cJSON *task = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "result"), "task");
+    const char *task_id = cJSON_GetStringValue(cJSON_GetObjectItem(task, "taskId"));
+    TEST_ASSERT_NOT_EMPTY(task_id);
+    char task_id_buf[48];
+    TEST_ASSERT_TRUE(strlen(task_id) < sizeof(task_id_buf));
+    strcpy(task_id_buf, task_id);
+    cJSON_Delete(root);
+
+    char request[256];
+    for (int i = 0; i < 200; ++i) {
+        snprintf(request, sizeof(request),
+                 "{\"jsonrpc\":\"2.0\",\"id\":\"get-%s-%d\",\"method\":\"tasks/get\",\"params\":{\"taskId\":\"%s\"}}",
+                 task_id_buf, i, task_id_buf);
+        root = mcp_test_task_request(handle, request);
+        TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+        const char *status = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(root, "result"), "status"));
+        TEST_ASSERT_NOT_NULL(status);
+        bool terminal = strcmp(status, "completed") == 0 || strcmp(status, "failed") == 0;
+        if (terminal) {
+            TEST_ASSERT_EQUAL_STRING(expected_status, status);
+        }
+        cJSON_Delete(root);
+        if (terminal) {
+            snprintf(request, sizeof(request),
+                     "{\"jsonrpc\":\"2.0\",\"id\":\"result-%s\",\"method\":\"tasks/result\",\"params\":{\"taskId\":\"%s\"}}",
+                     task_id_buf, task_id_buf);
+            return mcp_test_task_request(handle, request);
+        }
+        vTaskDelay(pdMS_TO_TICKS(10) + 1);
+    }
+    TEST_FAIL_MESSAGE("Task did not reach completed or failed");
+    return NULL;
+}
+
 TEST_CASE("test_protocol_2025_tasks_result_error_passthrough", "[mcp][protocol][2025][tasks]")
 {
     relax_memory_check = true;
@@ -5337,37 +5454,62 @@ TEST_CASE("test_protocol_2025_tasks_result_error_passthrough", "[mcp][protocol][
     ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
     mcp_test_send_initialize(handle);
 
-    uint8_t *outbuf = NULL;
-    uint16_t outlen = 0;
-    const char *call_msg =
-        "{\"jsonrpc\":\"2.0\",\"id\":\"task-error-call\",\"method\":\"tools/call\","
-        "\"params\":{\"name\":\"task.error.tool\",\"arguments\":{},\"task\":{}}}";
-    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)call_msg, strlen(call_msg), &outbuf, &outlen));
-    cJSON *call_root = parse_json_response(outbuf, outlen);
-    TEST_ASSERT_NOT_NULL(call_root);
-    TEST_ASSERT_NULL(cJSON_GetObjectItem(call_root, "error"));
-    cJSON *call_result = cJSON_GetObjectItem(call_root, "result");
-    TEST_ASSERT_NOT_NULL(call_result);
-    cJSON *task_obj = cJSON_GetObjectItem(call_result, "task");
-    TEST_ASSERT_NOT_NULL(task_obj);
-    cJSON *task_id = cJSON_GetObjectItem(task_obj, "taskId");
-    TEST_ASSERT_NOT_NULL(task_id);
-    TEST_ASSERT_TRUE(cJSON_IsString(task_id));
-    char task_id_buf[80] = {0};
-    snprintf(task_id_buf, sizeof(task_id_buf), "%s", task_id->valuestring);
-    cJSON_Delete(call_root);
-    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
-    outbuf = NULL;
+    const char *requests[] = {
+        "{\"jsonrpc\":\"2.0\",\"id\":\"task-error-empty\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"task.error.tool\",\"arguments\":{},\"task\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"task-error-omitted\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"task.error.tool\",\"task\":{}}}",
+    };
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        cJSON *root = mcp_test_wait_for_task_result(handle, requests[i], "failed");
+        assert_error_code(root, -32602);
+        TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "result"));
+        cJSON_Delete(root);
+    }
 
-    char result_msg[256] = {0};
-    snprintf(result_msg, sizeof(result_msg), "{\"jsonrpc\":\"2.0\",\"id\":\"task-error-result\",\"method\":\"tasks/result\",\"params\":{\"taskId\":\"%s\"}}", task_id_buf);
-    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)result_msg, strlen(result_msg), &outbuf, &outlen));
-    cJSON *result_root = parse_json_response(outbuf, outlen);
-    TEST_ASSERT_NOT_NULL(result_root);
-    assert_error_code(result_root, -32602);
-    TEST_ASSERT_NULL(cJSON_GetObjectItem(result_root, "result"));
-    cJSON_Delete(result_root);
-    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+
+TEST_CASE("test_protocol_2025_tasks_default_with_omitted_arguments", "[mcp][protocol][2025][tasks]")
+{
+    relax_memory_check = true;
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+
+    esp_mcp_tool_t *tool = esp_mcp_tool_create("task.default.tool", "Task with default count", test_tool_callback_default_count);
+    TEST_ASSERT_NOT_NULL(tool);
+    esp_mcp_property_t *default_prop = esp_mcp_property_create_with_int_and_range("count", 42, 0, 100);
+    TEST_ASSERT_NOT_NULL(default_prop);
+    ESP_ERROR_CHECK(esp_mcp_tool_add_property(tool, default_prop));
+    ESP_ERROR_CHECK(esp_mcp_add_tool(mcp, tool));
+
+    int test_config = 12345;
+    esp_mcp_mgr_config_t config = {
+        .transport = mock_transport,
+        .config = &test_config,
+        .instance = mcp
+    };
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_register_endpoint(handle, "mcp_server", mcp));
+    ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+    mcp_test_send_initialize(handle);
+
+    atomic_store(&s_default_count_calls, 0);
+    const char *request =
+        "{\"jsonrpc\":\"2.0\",\"id\":\"task-default-omitted\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"task.default.tool\",\"task\":{}}}";
+    cJSON *root = mcp_test_wait_for_task_result(handle, request, "completed");
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    const cJSON *result = cJSON_GetObjectItem(root, "result");
+    TEST_ASSERT_TRUE(cJSON_IsFalse(cJSON_GetObjectItem(result, "isError")));
+    const cJSON *content = cJSON_GetArrayItem(cJSON_GetObjectItem(result, "content"), 0);
+    TEST_ASSERT_EQUAL_STRING("42", cJSON_GetStringValue(cJSON_GetObjectItem(content, "text")));
+    TEST_ASSERT_EQUAL_INT(1, atomic_load(&s_default_count_calls));
+    TEST_ASSERT_EQUAL_INT(42, s_default_count_value);
+    cJSON_Delete(root);
 
     ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
     ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));

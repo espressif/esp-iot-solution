@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <math.h>
 #include <esp_check.h>
 #include <esp_log.h>
 #include <cJSON.h>
@@ -68,6 +69,7 @@ esp_mcp_property_t *esp_mcp_property_create_with_int(const char *name, int defau
 esp_mcp_property_t *esp_mcp_property_create_with_float(const char *name, float default_value)
 {
     ESP_RETURN_ON_FALSE(name, NULL, TAG, "Invalid name");
+    ESP_RETURN_ON_FALSE(isfinite(default_value), NULL, TAG, "Default value for property %s must be finite", name);
 
     esp_mcp_property_t *property = esp_mcp_property_create(name, ESP_MCP_PROPERTY_TYPE_FLOAT);
     ESP_RETURN_ON_FALSE(property, NULL, TAG, "Failed to allocate memory for property");
@@ -172,6 +174,9 @@ esp_mcp_property_t *esp_mcp_property_create_with_range(const char *name, int min
 esp_mcp_property_t *esp_mcp_property_create_with_int_and_range(const char *name, int default_value, int min_value, int max_value)
 {
     ESP_RETURN_ON_FALSE(name, NULL, TAG, "Invalid name");
+    ESP_RETURN_ON_FALSE(default_value >= min_value && default_value <= max_value, NULL, TAG,
+                        "Default value %d for property %s is out of range [%d, %d]",
+                        default_value, name, min_value, max_value);
 
     esp_mcp_property_t *property = esp_mcp_property_create_with_int(name, default_value);
     ESP_RETURN_ON_FALSE(property, NULL, TAG, "Failed to allocate memory for property");

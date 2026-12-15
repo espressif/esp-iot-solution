@@ -2247,19 +2247,45 @@ static esp_err_t esp_mcp_handle_tools_list(esp_mcp_t *mcp, const cJSON *params, 
     return ret;
 }
 
+static esp_mcp_property_t *esp_mcp_tool_create_default_argument(const esp_mcp_property_t *property)
+{
+    const char *name = property->name;
+    switch (property->type) {
+    case ESP_MCP_PROPERTY_TYPE_BOOLEAN:
+        return esp_mcp_property_create_with_bool(name, property->default_value.bool_value);
+    case ESP_MCP_PROPERTY_TYPE_INTEGER:
+        if (property->has_range) {
+            return esp_mcp_property_create_with_int_and_range(name, property->default_value.int_value,
+                                                              property->min_value, property->max_value);
+        }
+        return esp_mcp_property_create_with_int(name, property->default_value.int_value);
+    case ESP_MCP_PROPERTY_TYPE_FLOAT:
+        return esp_mcp_property_create_with_float(name, property->default_value.float_value);
+    case ESP_MCP_PROPERTY_TYPE_STRING:
+        return esp_mcp_property_create_with_string(name, property->default_value.string_value);
+    case ESP_MCP_PROPERTY_TYPE_ARRAY:
+        return esp_mcp_property_create_with_array(name, property->default_value.string_value);
+    case ESP_MCP_PROPERTY_TYPE_OBJECT:
+        return esp_mcp_property_create_with_object(name, property->default_value.string_value);
+    default:
+        return NULL;
+    }
+}
+
 static esp_err_t esp_mcp_tool_args_cb(const esp_mcp_property_t *property, void *arg)
 {
     esp_mcp_property_foreach_ctx_t *ctx = (esp_mcp_property_foreach_ctx_t *)arg;
     const char *name = property->name;
     cJSON *value = cJSON_GetObjectItem(ctx->arg, name);
-    if (!value) {
-        ctx->has_error = true;
-        ESP_LOGE(TAG, "tools/call: Missing argument: %s", name);
-        return ESP_ERR_INVALID_ARG;
-    }
-
     esp_mcp_property_t *new_prop = NULL;
-    if (property->type == ESP_MCP_PROPERTY_TYPE_BOOLEAN) {
+    if (!value) {
+        if (!property->has_default_value) {
+            ctx->has_error = true;
+            ESP_LOGE(TAG, "tools/call: Missing argument: %s", name);
+            return ESP_ERR_INVALID_ARG;
+        }
+        new_prop = esp_mcp_tool_create_default_argument(property);
+    } else if (property->type == ESP_MCP_PROPERTY_TYPE_BOOLEAN) {
         new_prop = esp_mcp_property_create_with_bool(name, value->valueint == 1);
     } else if (property->type == ESP_MCP_PROPERTY_TYPE_INTEGER) {
         int int_value = value->valueint;
@@ -2329,28 +2355,7 @@ static esp_err_t esp_mcp_xiaozhi_tool_args_cb(const esp_mcp_property_t *property
             ctx->has_error = true;
             return ESP_ERR_INVALID_ARG;
         }
-        switch (property->type) {
-        case ESP_MCP_PROPERTY_TYPE_BOOLEAN:
-            new_prop = esp_mcp_property_create_with_bool(name, property->default_value.bool_value);
-            break;
-        case ESP_MCP_PROPERTY_TYPE_INTEGER:
-            new_prop = esp_mcp_property_create_with_int(name, property->default_value.int_value);
-            break;
-        case ESP_MCP_PROPERTY_TYPE_FLOAT:
-            new_prop = esp_mcp_property_create_with_float(name, property->default_value.float_value);
-            break;
-        case ESP_MCP_PROPERTY_TYPE_STRING:
-            new_prop = esp_mcp_property_create_with_string(name, property->default_value.string_value);
-            break;
-        case ESP_MCP_PROPERTY_TYPE_ARRAY:
-            new_prop = esp_mcp_property_create_with_array(name, property->default_value.string_value);
-            break;
-        case ESP_MCP_PROPERTY_TYPE_OBJECT:
-            new_prop = esp_mcp_property_create_with_object(name, property->default_value.string_value);
-            break;
-        default:
-            break;
-        }
+        new_prop = esp_mcp_tool_create_default_argument(property);
     } else if (property->type == ESP_MCP_PROPERTY_TYPE_BOOLEAN && cJSON_IsBool(value)) {
         new_prop = esp_mcp_property_create_with_bool(name, cJSON_IsTrue(value));
     } else if (property->type == ESP_MCP_PROPERTY_TYPE_INTEGER && cJSON_IsNumber(value) &&
@@ -2577,7 +2582,7 @@ static void esp_mcp_tool_task_worker(void *arg)
         goto cleanup;
     }
 
-    if (args_obj && cJSON_IsObject(args_obj)) {
+    if (!args_obj || cJSON_IsObject(args_obj)) {
         if (!tool->properties) {
             ESP_LOGW(TAG, "tools/call: tool %s has no property schema", ctx->tool_name);
             if (cJSON_GetArraySize(args_obj) > 0) {
@@ -2835,7 +2840,7 @@ static esp_err_t esp_mcp_do_tool_call(esp_mcp_t *mcp, const cJSON *id, const cha
 
     esp_mcp_property_list_t *arguments = esp_mcp_property_list_create();
     if (arguments) {
-        if ((tool_arguments && cJSON_IsObject(tool_arguments)) || mcp->xiaozhi_compatibility) {
+        if (!tool_arguments || cJSON_IsObject(tool_arguments) || mcp->xiaozhi_compatibility) {
             if (!tool->properties) {
                 ESP_LOGW(TAG, "tools/call: tool %s has no property schema", tool_name);
                 if (cJSON_GetArraySize((cJSON *)tool_arguments) > 0) {
