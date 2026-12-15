@@ -117,9 +117,12 @@ static void test_manager_and_transport_handle_round_trip(void)
     TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_destroy(engine));
 }
 
+void run_tool_argument_tests(void);
+
 void app_main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_manager_and_transport_handle_round_trip);
+    run_tool_argument_tests();
     exit(UNITY_END() == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
 }
