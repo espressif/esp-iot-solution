@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Synchronous and task-based `tools/call` requests now apply declared defaults to omitted optional parameters and validate required parameters even when the entire `arguments` object is omitted.
 - Prevent pointer truncation in MCP manager and transport handles on 64-bit Linux. Keep the `uint32_t` handle types on 32-bit targets for source and ABI compatibility.
 
 ## [v2.2.0]
