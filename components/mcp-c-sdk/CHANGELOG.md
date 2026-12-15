@@ -5,6 +5,7 @@
 ### Fixed
 
 - Prevent pointer truncation in MCP manager and transport handles on 64-bit Linux. Keep the `uint32_t` handle types on 32-bit targets for source and ABI compatibility.
+- Stop protected HTTP requests at authorization failure, before protocol negotiation, session changes or tool dispatch. Rejected HEAD requests send only headers with the same Content-Length as GET. The server closes rejected connections with unread request bodies after attempting to discard available data.
 
 ## [v2.2.0]
 

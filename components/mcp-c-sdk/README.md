@@ -505,6 +505,22 @@ curl -X POST http://your-esp32-ip/mcp \
   - Sends `Accept: application/json, text/event-stream`
   - Sends `MCP-Protocol-Version` header by default
 
+### HTTP Server Integration
+
+**Rejecting requests with an unread body.** After sending an authorization rejection, MCP tries to discard already available data in the HTTPD task. It attempts at most 256 reads of up to 256 bytes each, with a total limit of `min(Content-Length, 64 KiB)`. The handler then returns an error so HTTPD deletes the session and skips its remaining-body purge.
+
+MCP selects the default TCP path only when both `httpd_config_t.open_fn` and `close_fn` are unset. When installing session send or receive overrides, explicitly configure at least one of these hooks to select the custom path and avoid the default TCP `shutdown(SHUT_WR)` and raw `recv()`. The default TCP discard itself posts no events. The custom receive callback must honor nonblocking mode and return immediately when data is unavailable or TLS reports a retry status such as `WANT_READ`. Keep waits for later data, locks, event queue space, and peer acknowledgments out of this callback.
+
+**Custom transport close and delivery.** MCP leaves the write side open and preserves the session's send callback. HTTPD calls `close_fn` before releasing the session contexts, and the socket may already be invalid. While the socket is valid, use the transport's send path for any required termination frame, such as TLS `close_notify`. Handle partial writes and errors, and close the socket if it is still valid. Clean up only objects private to the callback. Let HTTPD release registered user and transport session contexts through their registered cleanup functions. To release a context early, pass `NULL` as the context to the corresponding setter (`httpd_sess_set_ctx()` or `httpd_sess_set_transport_ctx()`) so HTTPD releases it once. Do not use session state from asynchronous work after the callback returns.
+
+A successful write means the local transport accepted the data. If request data remains unread, immediate close can cause a TCP reset that truncates the queued response or drops the termination frame. High latency or late body fragments can increase this risk. In host tests with a custom TCP transport, responses to the tested small and medium request bodies arrived in full at 0–10 ms one-way delay. Natural bursts of 64 KiB and 65537 B showed truncated responses and missing termination frames at 10 ms one-way delay. The same occurred for 70 KB and 200 KB bursts at 2, 5, and 10 ms. At 0 ms added delay, occasional truncation and missing termination frames after complete JSON responses were concentrated in the largest bursts. If your integration requires reliable termination frames for large requests over high-latency links, provide a delivery mechanism in the transport layer and verify it on the target link.
+
+**HTTPD and HTTPS event queues.** Each HTTPD instance processes sessions on a single task. Normal body reads through `httpd_req_recv()` can post `HTTP_SERVER_EVENT_ON_DATA`. With ESP-IDF's `esp_https_server`, the `httpd_ssl_recv()` callback can also post `HTTPS_SERVER_EVENT_ON_DATA` during normal reads and rejection cleanup. HTTPD lifecycle events also go to the default event loop. With events enabled, the default queue wait limit is 2000 ms per post. A timeout of `-1` permits an indefinite wait. A full queue can delay responses on other connections while that task waits. Under sustained backpressure, the waits can add up across the rejection cleanup's 256-byte reads.
+
+If other sessions must keep progressing while the event queue is full, disable both event families (`CONFIG_HTTPD_ENABLE_EVENTS` and `CONFIG_ESP_HTTPS_SERVER_EVENTS`) on versions with those switches, or set both `CONFIG_HTTPD_SERVER_EVENT_POST_TIMEOUT` and `CONFIG_ESP_HTTPS_SERVER_EVENT_POST_TIMEOUT` to `0` and accept dropped events when the queue fills. TLS processing, handshakes, and application callbacks can still take time.
+
+**HEAD authorization rejections.** Protected routes use native `httpd_resp_send(req, NULL, payload_len)`, with zero response body bytes and the same `Content-Length` as the equivalent `GET`. On ESP-IDF v5.4.5, v5.5.6, and v6.1, the native `HTTP_SERVER_EVENT_SENT_DATA` event still reports the declared representation length in `data_len`.
+
 ### Custom Transport
 
 The SDK supports custom transport implementations via the transport vtable `esp_mcp_transport_t`
