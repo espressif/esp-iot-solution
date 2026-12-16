@@ -12,20 +12,20 @@ bootloader support plus 是乐鑫基于 [ESP-IDF](https://github.com/espressif/e
 - 支持在 bootloader 阶段对`差分压缩`固件进行`解压缩`和`差分解码`，并加载还原后的固件。
 - 可直接使用 ESP-IDF 中原生的 OTA 接口，例如 [esp_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/ota.html#api-reference)、[esp_https_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/esp_https_ota.html#api-reference)。
 
-下表总结了适配 `bootloader support plus` 的乐鑫芯片以及其对应的 ESP-IDF 版本：
+下表总结了适配 `bootloader support plus` 的乐鑫芯片以及其对应的 ESP-IDF 版本（自 v0.9.0 起最低支持 **ESP-IDF v5.3**；仍需停留在 ESP-IDF v5.0–v5.2 的工程请固定使用 `bootloader_support_plus` `<=0.8.0`）：
 
-| Chip     | ESP-IDF Release/v5.0                                         | ESP-IDF Release/v5.1                                  | ESP-IDF Release/v5.4+                 | ESP-IDF Release/v5.5+                 |
-| -------- | ------------------------------------------------------------ | ------------------------------------------------------------ |------------------------------ |----------------------------- |
-| ESP32 | Supported | Supported | Supported | Supported |
-| ESP32-S3 | N/A | Supported | Supported | Supported |
-| ESP32-C2 | Supported | Supported | Supported | Supported |
-| ESP32-C3 | Supported | Supported | Supported | Supported |
-| ESP32-C5 | N/A | N/A | Supported | Supported |
-| ESP32-C6 | N/A | Supported | Supported | Supported |
-| ESP32-H2 | N/A | Supported | Supported | Supported |
-| ESP32-C61 | N/A | N/A  | N/A | Supported |
-| ESP32-P4 | N/A | N/A | N/A | v5.5.5+，rev ≥ 3 |
-| ESP32-S31 | N/A | N/A | N/A | v6.1+ |
+| Chip      | ESP-IDF Release/v5.3 | ESP-IDF Release/v5.4 | ESP-IDF Release/v5.5+ |
+| --------- | -------------------- | -------------------- | --------------------- |
+| ESP32     | Supported            | Supported            | Supported             |
+| ESP32-S3  | Supported            | Supported            | Supported             |
+| ESP32-C2  | Supported            | Supported            | Supported             |
+| ESP32-C3  | Supported            | Supported            | Supported             |
+| ESP32-C5  | N/A                  | Supported            | Supported             |
+| ESP32-C6  | Supported            | Supported            | Supported             |
+| ESP32-H2  | Supported            | Supported            | Supported             |
+| ESP32-C61 | N/A                  | N/A                  | Supported             |
+| ESP32-P4  | N/A                  | N/A                  | v5.5.5+，rev ≥ 3      |
+| ESP32-S31 | N/A                  | N/A                  | v6.1+                 |
 
 ## 压缩更新
 
@@ -58,7 +58,7 @@ bootloader support plus 是乐鑫基于 [ESP-IDF](https://github.com/espressif/e
 - 节省传输流量。压缩后的固件体积更小，因此传输需要的流量更小。对流量计费的设备将节省维护成本。
 - 节省 OTA 功耗。测试表明，一次 OTA 过程中，传输固件数据所消耗的能源超过总能耗的 80%，因此传输的数据量越小，越节省功耗。
 - 不需要新增任何 API。该方案支持 ESP-IDF 中原生的 OTA 接口，如 [esp_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/ota.html#api-reference)、[esp_https_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/esp_https_ota.html#api-reference)。
-- 兼容 Secure Boot 和 flash 加密方案。
+- 兼容 Secure Boot V2 和 flash 加密方案（单独或同时启用时均需按文末「注意」适当调大 `CONFIG_PARTITION_TABLE_OFFSET`）。
 
 ### 如何生成压缩固件
 
@@ -202,9 +202,10 @@ idf.py create-project-from-example "espressif/bootloader_support_plus=*:simple_o
 ## 注意
 
 1. 当使用压缩更新时，双分区情况下不支持版本回滚。当 flash 中仅有一个存放 app 的分区和一个存放压缩固件的分区时，压缩更新无法提供版本回滚，请在下发压缩固件前验证其可用性和正确性。
-2. 当启用 Secure Boot 和 flash 加密时，存放压缩固件（或差分压缩包）的分区大小须大于「压缩包大小 + 8KB」。
+2. 当启用 Secure Boot V2 或 flash 加密时，存放压缩固件（或差分压缩包）的分区大小须大于「压缩包大小 + 8KB」。单独启用 flash 加密或 Secure Boot V2 时，bootloader 体积即可能超过默认分区表偏移（如默认的 `0x8000` 或 `simple_ota_example` 中的 `0xb000`）；同时启用两者（及可选的差分更新）时，带签名块的 bootloader 体积可达约 56–60 KB。启用任一功能时均应按芯片的 bootloader 起始偏移与实际镜像大小预留足够空间（例如将 `CONFIG_PARTITION_TABLE_OFFSET` 调大至至少 `0x10000`，适用于 bootloader 偏移为 `0x0` 的芯片；或至少 `0x12000`、建议 `0x14000`，适用于 bootloader 偏移为 `0x1000`/`0x2000` 的 ESP32、ESP32-C5、ESP32-P4、ESP32-S31 等芯片）。
 3. 当使用差分更新时，必须进行版本管理，保存每次下发的固件，作为下次制作补丁时的 base。
 4. 在启用差分更新后，压缩更新仍默认下载到最后一个分区，并在 bootloader 中默认解压到 ota_0（ota_index = 0），和原来压缩更新一致。
+5. 启用 `CONFIG_BOOTLOADER_COMPRESSED_ENABLED=y` 编译时要求 `CMake >= 3.19`（bootloader 链接脚本补丁依赖 `cmake_language(DEFER)`）。
 
 ### Q&A
 

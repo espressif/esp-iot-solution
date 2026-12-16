@@ -6,7 +6,11 @@
 
 #pragma once
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "esp_flash_partitions.h"
+#include "bootloader_custom_ota.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +31,16 @@ typedef enum {
  * @return Type of image
  */
 bootloader_custom_ota_image_type_t bootloader_custom_ota_get_header_type(const esp_partition_pos_t *part);
+
+/**
+ * @brief Read and validate the custom OTA header at a given flash offset.
+ *
+ * @param src_addr Flash offset of the custom OTA header (4-byte aligned).
+ * @param header   Output buffer (must be 4-byte aligned).
+ *
+ * @return true if header was read and version + CRC32 checks passed.
+ */
+bool bootloader_custom_ota_read_and_verify_header(uint32_t src_addr, bootloader_custom_ota_header_t *header);
 
 #ifdef __cplusplus
 }

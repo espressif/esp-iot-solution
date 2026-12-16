@@ -1,0 +1,19 @@
+# CI configuration: Flash Encryption + Secure Boot V2 + ddelta differential OTA.
+# Exercises worst-case bootloader iram_loader_seg, iram_seg, and dram_seg usage.
+CONFIG_ESP32_REV_MIN_3=y
+CONFIG_SECURE_FLASH_ENC_ENABLED=y
+CONFIG_SECURE_FLASH_ENCRYPTION_MODE_DEVELOPMENT=y
+# Example partition table has no nvs_keys partition or HMAC eFuse key configured.
+CONFIG_NVS_ENCRYPTION=n
+CONFIG_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_V2_ENABLED=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n
+# ESP32-C61 on IDF 5.5 only has ECDSA V2 and gates it under SECURE_BOOT_V2_ECDSA_INSECURE.
+# RSA-capable targets still default to SECURE_SIGNED_APPS_RSA_SCHEME.
+CONFIG_SECURE_BOOT_INSECURE=y
+CONFIG_SECURE_BOOT_V2_FORCE_ENABLE_ECDSA=y
+CONFIG_PARTITION_TABLE_OFFSET=0x14000
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partition_for_diff_ota.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partition_for_diff_ota.csv"
+CONFIG_EXAMPLE_DIFF_OTA=y
+CONFIG_BOOTLOADER_DIFF_DDELTA=y

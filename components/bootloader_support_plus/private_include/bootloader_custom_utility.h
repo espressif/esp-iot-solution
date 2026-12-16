@@ -140,20 +140,6 @@ esp_err_t bootloader_custom_utility_read_otadata(const esp_partition_pos_t *ota_
  */
 esp_err_t bootloader_custom_utility_updata_ota_data(const bootloader_state_t *bs, int boot_index);
 
-/**
- * @brief Get partition info of currently configured nwe_app partition and compressed_app partition.
- *
- * @return Pointer to info for custom ota structure.
- */
-bootloader_custom_ota_config_t *bootloader_custom_ota_get_config_param(void);
-
-/**
- * @brief Get file header information stored in compressed firmware.
- *
- * @return Pointer to info for custom ota header structure.
- */
-bootloader_custom_ota_header_t *bootloader_custom_ota_get_header_param(void);
-
 #ifdef __cplusplus
 }
 #endif

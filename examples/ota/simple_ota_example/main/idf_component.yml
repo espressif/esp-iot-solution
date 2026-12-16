@@ -8,4 +8,4 @@ dependencies:
     # Please comment the following line, if this example is installed by idf.py create-project-from-example.
     override_path: "../../../../tools/cmake_utilities"
   xz: ">=1.1.2,<2.0.0"
-  idf: ">=5.0"
+  idf: ">=5.3"

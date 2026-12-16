@@ -12,20 +12,20 @@
 - Decompress and decode a differentially compressed (ddelta) firmware in the bootloader and load the restored image.
 - Use native ESP-IDF OTA APIs directly, such as [esp_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/ota.html#api-reference) and [esp_https_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/esp_https_ota.html#api-reference).
 
-The following table shows the Espressif SoCs that are compatible with `bootloader support plus` and their corresponding ESP-IDF versions:
+The following table shows the Espressif SoCs that are compatible with `bootloader support plus` and their corresponding ESP-IDF versions (starting from v0.9.0, the minimum supported ESP-IDF version is **v5.3**; projects that must stay on ESP-IDF v5.0–v5.2 should pin `bootloader_support_plus` `<=0.8.0`):
 
-| Chip     | ESP-IDF Release/v5.0                                         | ESP-IDF Release/v5.1                                  | ESP-IDF Release/v5.4+                 | ESP-IDF Release/v5.5+                 |
-| -------- | ------------------------------------------------------------ | ------------------------------------------------------------ |------------------------------ |------------------------------ |
-| ESP32 | Supported | Supported | Supported | Supported |
-| ESP32-S3 | N/A | Supported | Supported | Supported |
-| ESP32-C2 | Supported | Supported | Supported | Supported |
-| ESP32-C3 | Supported | Supported | Supported | Supported |
-| ESP32-C5 | N/A | N/A | Supported | Supported |
-| ESP32-C6 | N/A | Supported | Supported | Supported |
-| ESP32-H2 | N/A | Supported | Supported | Supported |
-| ESP32-C61 | N/A | N/A  | N/A | Supported |
-| ESP32-P4 | N/A | N/A | N/A | v5.5.5+, rev ≥ 3 |
-| ESP32-S31 | N/A | N/A | N/A | v6.1+ (preview: `idf.py --preview set-target esp32s31`) |
+| Chip      | ESP-IDF Release/v5.3 | ESP-IDF Release/v5.4 | ESP-IDF Release/v5.5+ |
+| --------- | -------------------- | -------------------- | --------------------- |
+| ESP32     | Supported            | Supported            | Supported             |
+| ESP32-S3  | Supported            | Supported            | Supported             |
+| ESP32-C2  | Supported            | Supported            | Supported             |
+| ESP32-C3  | Supported            | Supported            | Supported             |
+| ESP32-C5  | N/A                  | Supported            | Supported             |
+| ESP32-C6  | Supported            | Supported            | Supported             |
+| ESP32-H2  | Supported            | Supported            | Supported             |
+| ESP32-C61 | N/A                  | N/A                  | Supported             |
+| ESP32-P4  | N/A                  | N/A                  | v5.5.5+, rev ≥ 3      |
+| ESP32-S31 | N/A                  | N/A                  | v6.1+ (preview: `idf.py --preview set-target esp32s31`) |
 
 ## Compressed update
 
@@ -58,7 +58,7 @@ The compression ratio is `(Original_firmware_size - Compressed_firmware_size) / 
 - Save transmission traffic. A smaller image uses less data. Products billed by traffic can cut maintenance cost.
 - Save OTA power. Tests show that transferring the firmware accounts for more than 80% of OTA energy use, so less data means less power.
 - No new APIs are required. The scheme supports native ESP-IDF OTA APIs such as [esp_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/ota.html#api-reference) and [esp_https_ota](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/esp_https_ota.html#api-reference).
-- Fully compatible with Secure Boot and flash encryption.
+- Compatible with Secure Boot V2 and flash encryption (increase `CONFIG_PARTITION_TABLE_OFFSET` as noted below when either or both are enabled).
 
 ### How to generate compressed firmware
 
@@ -202,9 +202,10 @@ idf.py create-project-from-example "espressif/bootloader_support_plus=*:simple_o
 ## Note
 
 1. With only two partitions—one for the app and one for the compressed firmware—compressed OTA cannot roll back. Validate the compressed image before upgrading.
-2. When Secure Boot or flash encryption is enabled, the partition that stores the compressed firmware (or packed patch) must be larger than `compressed_size + 8KB`.
+2. When Secure Boot V2 or flash encryption is enabled, the partition that stores the compressed firmware (or packed patch) must be larger than `compressed_size + 8KB`. Enabling either flash encryption or Secure Boot V2 alone can already push the bootloader binary past the default partition table offset (e.g., `0x8000`, or `0xb000` in `simple_ota_example`), and enabling both (with optional ddelta) produces a signed bootloader binary of ~56–60 KB. Always reserve enough space for your target's bootloader offset plus actual bootloader size (for example, set `CONFIG_PARTITION_TABLE_OFFSET` to at least `0x10000` on targets whose bootloader offset is `0x0`, or at least `0x12000`—`0x14000` recommended—on targets whose bootloader offset is `0x1000`/`0x2000`, such as ESP32, ESP32-C5, ESP32-P4, and ESP32-S31).
 3. For differential update, keep versioned binaries of every release so the next patch can use the running image as its base.
 4. After enabling differential updates, compressed updates are still downloaded to the last partition by default and decompressed to ota_0 (ota_index=0) in the bootloader, consistent with the original compressed updates.
+5. Building with `CONFIG_BOOTLOADER_COMPRESSED_ENABLED=y` requires `CMake >= 3.19` (for `cmake_language(DEFER)` used by the bootloader linker-script patch).
 
 ### Q&A
 

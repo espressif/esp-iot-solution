@@ -44,8 +44,8 @@ if("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_GREATER_EQUAL "6.0")
     endif()
 else()
     # Static scripts. ESP32-P4 rev >= 3 is bootloader.rev3.ld; other chips
-    # stay on bootloader.ld. bootloader_support_plus copies rev3 into the
-    # build directory and retargets -T at that copy before linking.
+    # stay on bootloader.ld. bootloader_support_plus copies the active script
+    # into the build directory and retargets -T at that copy before linking.
     if(CONFIG_IDF_TARGET_ESP32P4)
         set(scripts "${_ota_ld_dir}/bootloader.rev3.ld"
                     "${_ota_ld_dir}/bootloader.rom.ld")

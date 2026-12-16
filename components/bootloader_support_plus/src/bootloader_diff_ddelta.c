@@ -311,7 +311,7 @@ static int flash_read_bytes(uint32_t addr, void *buf, size_t size)
 {
     uint8_t *out = (uint8_t *)buf;
     bool allow_decrypt = bootloader_custom_flash_encryption_enabled();
-    uint8_t tmp[4];
+    uint8_t __attribute__((aligned(4))) tmp[4];
 
     while (size > 0) {
         uint32_t aligned = addr & ~3U;

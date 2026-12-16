@@ -66,6 +66,61 @@ class CustomApp(CMakeApp):
     build_system: t.Literal['custom'] = 'custom'  # Must be unique to identify your custom app type
     MANIFEST_NAMES: ClassVar[t.Tuple[str, ...]] = ('idf_component.yml', 'idf_component.yaml')
     BMGR_KEYS: ClassVar[t.Tuple[str, ...]] = ('espressif/esp_board_manager', 'esp_board_manager')
+    DIFF_OTA_APP_DIR: ClassVar[Path] = (PROJECT_ROOT / 'examples' / 'ota' / 'simple_ota_example').resolve()
+    DIFF_OTA_SIZE_WARNING_RE: ClassVar[t.Pattern[str]] = re.compile(
+        r'Warning:\s*1/3 app partitions are too small for binary simple_ota\.bin size 0x[0-9a-fA-F]+:'
+    )
+    DIFF_OTA_STAGING_SLOT_RE: ClassVar[t.Pattern[str]] = re.compile(r"^\s*-\s+Part 'ota_2'(?:\s|$)")
+    PARTITION_ENTRY_RE: ClassVar[t.Pattern[str]] = re.compile(r"^\s*-\s+Part '")
+
+    def _is_expected_diff_ota_staging_warning(self, line: str) -> bool:
+        """Allow the 1/3 app-partition size warning only for simple_ota_example's
+        differential OTA config when the sole overflowing slot is the ota_2 staging slot.
+        """
+        if Path(self.app_dir).resolve() != self.DIFF_OTA_APP_DIR:
+            return False
+        if not self.DIFF_OTA_SIZE_WARNING_RE.search(line):
+            return False
+
+        sdkconfig_candidates = (
+            Path(self.build_path) / 'sdkconfig',
+            Path(self.work_dir) / 'sdkconfig',
+        )
+        sdkconfig_path = next((p for p in sdkconfig_candidates if p.is_file()), None)
+        if sdkconfig_path is None:
+            return False
+        try:
+            sdkconfig_lines = sdkconfig_path.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            return False
+        if 'CONFIG_BOOTLOADER_DIFF_DDELTA=y' not in sdkconfig_lines:
+            return False
+
+        if not self.build_log_path or not os.path.isfile(self.build_log_path):
+            return False
+        try:
+            with open(self.build_log_path, encoding='utf-8', errors='replace') as fr:
+                log_lines = [log_line.rstrip() for log_line in fr if log_line.rstrip()]
+        except OSError:
+            return False
+
+        target_line = line.rstrip()
+        matched = False
+        for idx, log_line in enumerate(log_lines):
+            if log_line != target_line:
+                continue
+            matched = True
+            if idx + 1 >= len(log_lines) or not self.DIFF_OTA_STAGING_SLOT_RE.match(log_lines[idx + 1]):
+                return False
+            if idx + 2 < len(log_lines) and self.PARTITION_ENTRY_RE.match(log_lines[idx + 2]):
+                return False
+        return matched
+
+    def is_error_or_warning(self, line: str) -> t.Tuple[bool, bool]:
+        is_err_or_warn, is_ignored = super().is_error_or_warning(line)
+        if is_err_or_warn and not is_ignored and self._is_expected_diff_ota_staging_warning(line):
+            return True, True
+        return is_err_or_warn, is_ignored
 
     def _build(
         self,
