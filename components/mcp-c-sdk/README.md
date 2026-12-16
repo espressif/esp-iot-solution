@@ -457,7 +457,7 @@ curl -X POST http://your-esp32-ip/mcp \
   - Configurable port (default: 80)
   - Request `id`: supports number/string (null is invalid for requests)
   - Optional Bearer auth: `MCP_HTTP_AUTH_ENABLE` + `MCP_HTTP_AUTH_BEARER_TOKEN`
-  - If `CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE` is disabled, Bearer token must exactly match `CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN`
+  - With Bearer auth enabled and JWT verification disabled, the server initially uses `CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN`. A runtime set replaces the configured token for that instance. A clear makes protected endpoints reject Bearer tokens until a new token is set.
   - OAuth protected-resource metadata: `/.well-known/oauth-protected-resource` (`MCP_HTTP_OAUTH_METADATA_ENABLE`)
 - **Streamable HTTP (server) — behavior matrix** (implementation as of `esp_mcp_http_server.c`; excludes OAuth flow details):
 
@@ -507,6 +507,16 @@ curl -X POST http://your-esp32-ip/mcp \
 
 ### HTTP Server Integration
 
+**Bearer maintenance.** Use `esp_mcp_mgr_set_server_bearer_token()` or `esp_mcp_mgr_clear_server_bearer_token()` during a maintenance window. A change requires the built-in HTTP server instance's SDK SSE work to be idle. The busy period starts when the SDK reserves an SSE request, before HTTPD begins asynchronous handling. It continues while the request is active or the SDK is still completing its handback to HTTPD, including after the stream starts closing.
+
+Pass the token itself to the setter. Runtime values must match the `b64token` syntax in RFC 6750 Section 2.1. Use one or more ASCII letters, digits or `-._~+/` characters, optionally followed by `=` characters. The setter returns `ESP_ERR_INVALID_ARG` for a malformed value within the 128-byte limit and keeps the current credential, sessions, replay history and streams intact. This check applies to runtime values. The configured initial token is still used as provided.
+
+A change attempted while SDK SSE is busy returns `ESP_ERR_INVALID_STATE`. The call leaves the credential, sessions, replay history and existing stream state intact. Streams already closing can continue their usual cleanup. An active subscription can prevent emergency revocation through these APIs. While the instance stays in service, its current credential remains in effect until a change succeeds. When the instance's lifecycle state permits the call, setting the same valid value or repeating a clear succeeds without changing state, even while SSE is busy.
+
+Coordinate clients to end subscriptions and pause reconnects. A client disconnect or a successful DELETE can occur while the SDK is still completing handback. If SSE is busy on a running instance, use an application-defined retry interval and deadline. A busy result ends that attempt. The SDK provides neither a retry queue nor a completion callback. A successful change invalidates the instance's previous MCP sessions and replay history. To reconnect, initialize a new session with an accepted credential and discard the old session ID and `Last-Event-ID`. Already authorized ordinary requests may finish.
+
+These APIs require the built-in HTTP server with Bearer auth enabled and JWT verification disabled. They return `ESP_ERR_NOT_SUPPORTED` for JWT verification, disabled HTTP auth or a separate custom server transport. SDK SSE requests on the built-in server count toward the busy check even when the application configures custom HTTPD transport hooks. Application-owned HTTPD routes and their async requests are outside this check. With SSE disabled, supported Bearer builds can still set or clear the credential without the SSE busy restriction.
+
 **Rejecting requests with an unread body.** After sending an authorization rejection, MCP tries to discard already available data in the HTTPD task. It attempts at most 256 reads of up to 256 bytes each, with a total limit of `min(Content-Length, 64 KiB)`. The handler then returns an error so HTTPD deletes the session and skips its remaining-body purge.
 
 MCP selects the default TCP path only when both `httpd_config_t.open_fn` and `close_fn` are unset. When installing session send or receive overrides, explicitly configure at least one of these hooks to select the custom path and avoid the default TCP `shutdown(SHUT_WR)` and raw `recv()`. The default TCP discard itself posts no events. The custom receive callback must honor nonblocking mode and return immediately when data is unavailable or TLS reports a retry status such as `WANT_READ`. Keep waits for later data, locks, event queue space, and peer acknowledgments out of this callback.
@@ -520,6 +530,14 @@ A successful write means the local transport accepted the data. If request data 
 If other sessions must keep progressing while the event queue is full, disable both event families (`CONFIG_HTTPD_ENABLE_EVENTS` and `CONFIG_ESP_HTTPS_SERVER_EVENTS`) on versions with those switches, or set both `CONFIG_HTTPD_SERVER_EVENT_POST_TIMEOUT` and `CONFIG_ESP_HTTPS_SERVER_EVENT_POST_TIMEOUT` to `0` and accept dropped events when the queue fills. TLS processing, handshakes, and application callbacks can still take time.
 
 **HEAD authorization rejections.** Protected routes use native `httpd_resp_send(req, NULL, payload_len)`, with zero response body bytes and the same `Content-Length` as the equivalent `GET`. On ESP-IDF v5.4.5, v5.5.6, and v6.1, the native `HTTP_SERVER_EVENT_SENT_DATA` event still reports the declared representation length in `data_len`.
+
+**Known limitations.**
+
+- **Existing SSE shutdown behavior.** With SSE enabled on the built-in HTTP server (the default), `DELETE`, session expiry cleanup, or server stop can close an SDK-owned SSE connection before its asynchronous request is returned to HTTPD, including on ESP-IDF v5.4.2 and v6.1 with default TCP or custom HTTPD transport hooks.
+- **Avoiding early closure.** This SDK provides no API or callback that confirms the SDK has returned an SSE request to HTTPD, and a client disconnect or a successful `DELETE` does not confirm it. Before deleting a session, letting it expire, or stopping the server, allow enough idle time for all SDK SSE requests to finish, with no active subscribers and no reconnect attempts during that window. If the deployment cannot guarantee this, disable `CONFIG_MCP_HTTP_SSE_ENABLE` and use JSON over HTTP.
+- **Stop retry.** If `esp_mcp_mgr_stop()` times out, keep the manager and its transport resources available and retry stop after the outstanding SSE requests have been returned to HTTPD, then deinitialize the manager after stop succeeds.
+- **SSE response headers on ESP-IDF v5.4.2.** Response headers may be incorrect on `GET /mcp`, legacy `GET /mcp_sse`, and `POST /mcp` with an SSE-only `initialize` request, so prefer ESP-IDF v6.1 for SSE or disable `CONFIG_MCP_HTTP_SSE_ENABLE` for JSON-only operation.
+- **Maintenance rotation validation.** On an ESP32-C3 without PSRAM running ESP-IDF v6.1, maintenance rotation passed 10 of 10 device rounds with SSE enabled and plaintext HTTP over default TCP on the device's loopback interface, with real Wi-Fi round-trip latency, TLS, ESP-IDF v5.4.2, device custom transports, scope-enabled authentication, JWT, auth-off, and SSE-off outside the device test scope.
 
 ### Custom Transport
 

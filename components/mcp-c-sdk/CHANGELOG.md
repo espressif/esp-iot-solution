@@ -1,5 +1,16 @@
 # ChangeLog
 
+## Unreleased
+
+### Added
+
+- Add per-instance runtime maintenance rotation for the built-in HTTP server's non-JWT Bearer token. Set and clear can change the credential only when no SDK SSE request is reserved, active, or still being handed back to HTTPD. While SSE is busy, a change returns `ESP_ERR_INVALID_STATE`, leaves the current credential, sessions, replay history and stream state intact, and must be retried by the application. Setting the same valid value or repeating a clear has no effect when the instance's lifecycle state permits the call. A successful change invalidates prior sessions and replay history. Clients using those sessions must initialize again. Already authorized ordinary requests may finish.
+
+### Fixed
+
+- Allow retrying the built-in HTTP server stop after a teardown failure. Keep the manager and engine binding intact if deinitialization fails.
+- Reject malformed runtime Bearer tokens for the built-in HTTP server before changing the credential or invalidating sessions and SSE replay history.
+
 ## [v2.2.1]
 
 ### Fixed
