@@ -1553,6 +1553,16 @@ esp_err_t esp_mcp_mgr_set_request_context(esp_mcp_mgr_handle_t handle,
     return esp_mcp_set_request_context(engine, session_id, auth_subject, is_authenticated);
 }
 
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER && CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+bool esp_mcp_mgr_engine_locked_by_current_task(esp_mcp_mgr_handle_t handle)
+{
+    esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
+    esp_mcp_t *engine = mcp_ctx->config.instance;
+    TaskHandle_t owner = engine && engine->mutex ? xSemaphoreGetMutexHolder(engine->mutex) : NULL;
+    return owner && owner == xTaskGetCurrentTaskHandle();
+}
+#endif
+
 esp_err_t esp_mcp_mgr_clear_session_state(esp_mcp_mgr_handle_t handle, const char *session_id)
 {
     ESP_RETURN_ON_FALSE(handle && session_id && session_id[0], ESP_ERR_INVALID_ARG, TAG, "Invalid args");

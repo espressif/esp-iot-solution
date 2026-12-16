@@ -140,6 +140,9 @@ void esp_mcp_resp_free(char *buf);
  */
 esp_err_t esp_mcp_resp_parse(esp_mcp_t *mcp, const char *input, esp_mcp_resp_t *result);
 
+/* Check whether this task would reenter the engine mutex during session cleanup. */
+bool esp_mcp_mgr_engine_locked_by_current_task(esp_mcp_mgr_handle_t handle);
+
 #ifdef __cplusplus
 }
 #endif

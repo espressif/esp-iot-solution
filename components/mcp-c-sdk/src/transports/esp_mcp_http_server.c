@@ -3682,7 +3682,13 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
     (void)esp_mcp_mgr_set_request_context(mcp_http->handle, session_id, auth_subject, true);
     esp_mcp_mgr_req_handle(mcp_http->handle, endpoint_name, (const uint8_t *)mbuf, (uint16_t)total_len, &outbuf, &outlen);
     (void)esp_mcp_mgr_set_request_context(mcp_http->handle, NULL, NULL, false);
-    if (is_transient_session) {
+    bool session_retired = is_transient_session;
+    if (!session_retired && xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
+        session_retired = auth_gen != mcp_http->cred_generation;
+        xSemaphoreGive(mcp_http->sse_mutex);
+    }
+    if (session_retired) {
+        /* The admitted request may have rebuilt engine state after rotation. */
         (void)esp_mcp_mgr_clear_session_state(mcp_http->handle, session_id);
     }
     free(mbuf);
@@ -4473,28 +4479,16 @@ static esp_err_t esp_mcp_http_server_emit_message(esp_mcp_transport_handle_t han
 }
 
 #if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
-static void esp_mcp_http_invalidate_credentials_locked(esp_mcp_http_server_item_t *mcp_http,
-                                                       int *out_sockfds,
-                                                       size_t max_sockfds,
-                                                       size_t *out_sockfd_count,
-                                                       esp_mcp_http_session_t **out_invalidated_sessions)
+static esp_mcp_http_session_t *esp_mcp_http_invalidate_credentials_locked(esp_mcp_http_server_item_t *mcp_http)
 {
-    *out_sockfd_count = 0;
-    *out_invalidated_sessions = NULL;
     mcp_http->cred_generation++;
     if (mcp_http->cred_generation == 0) {
         mcp_http->cred_generation = 1;
     }
-    *out_invalidated_sessions = mcp_http->sessions;
+    esp_mcp_http_session_t *invalidated_sessions = mcp_http->sessions;
     mcp_http->sessions = NULL;
     esp_mcp_http_sse_history_reset_locked(mcp_http);
-    for (esp_mcp_sse_client_t *c = mcp_http->sse_clients;
-            c && *out_sockfd_count < max_sockfds;
-            c = c->next) {
-        if (c->sockfd >= 0) {
-            out_sockfds[(*out_sockfd_count)++] = c->sockfd;
-        }
-    }
+    return invalidated_sessions;
 }
 
 static esp_err_t esp_mcp_http_server_apply_bearer_update(esp_mcp_http_server_item_t *mcp_http,
@@ -4522,6 +4516,20 @@ static esp_err_t esp_mcp_http_server_apply_bearer_update(esp_mcp_http_server_ite
         return ESP_OK;
     }
 
+    if (esp_mcp_mgr_engine_locked_by_current_task(mcp_http->handle)) {
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* The reservation covers native begin through completion, including time off the client list. */
+    if (mcp_http->active_async_reqs || mcp_http->sse_clients) {
+        if (!mcp_http->active_async_reqs) {
+            ESP_LOGE(TAG, "SSE clients present without an async reservation");
+        }
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
     esp_mcp_http_wipe_bearer_token(mcp_http);
     if (token) {
         memcpy(mcp_http->bearer_token, token, token_len);
@@ -4529,19 +4537,10 @@ static esp_err_t esp_mcp_http_server_apply_bearer_update(esp_mcp_http_server_ite
         mcp_http->bearer_token_active = true;
     }
 
-    int sockfds[SSE_MAX_CLIENTS];
-    size_t sockfd_count = 0;
-    esp_mcp_http_session_t *invalidated_sessions = NULL;
-    esp_mcp_http_invalidate_credentials_locked(mcp_http,
-                                               sockfds,
-                                               SSE_MAX_CLIENTS,
-                                               &sockfd_count,
-                                               &invalidated_sessions);
-    httpd_handle_t httpd = mcp_http->httpd;
+    esp_mcp_http_session_t *invalidated_sessions = esp_mcp_http_invalidate_credentials_locked(mcp_http);
     mcp_http->active_ctrl_ops++;
     xSemaphoreGive(mcp_http->sse_mutex);
 
-    esp_mcp_http_close_sockfds(httpd, sockfds, sockfd_count);
     esp_mcp_http_session_clear_expired(mcp_http, invalidated_sessions);
     xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY);
     mcp_http->active_ctrl_ops--;
@@ -4563,6 +4562,30 @@ esp_err_t esp_mcp_http_server_set_bearer_token(esp_mcp_transport_handle_t handle
     if (len > SERVER_BEARER_TOKEN_MAX_LEN) {
         return ESP_ERR_INVALID_SIZE;
     }
+
+    /* RFC 6750 b64token requires a nonempty body followed by optional padding. */
+    size_t i = 0;
+    for (; i < len; ++i) {
+        unsigned char c = (unsigned char)token[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/')) {
+            break;
+        }
+    }
+    if (i == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    while (i < len && token[i] == '=') {
+        ++i;
+    }
+    if (i != len) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#if CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE
+    if (esp_mcp_ct_streq(token, CONFIG_MCP_HTTP_AUTH_LOW_SCOPE_TOKEN)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#endif
     return esp_mcp_http_server_apply_bearer_update(mcp_http, token, len);
 #endif
 }
