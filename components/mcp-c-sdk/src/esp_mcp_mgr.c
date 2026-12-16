@@ -544,14 +544,19 @@ esp_err_t esp_mcp_mgr_deinit(esp_mcp_mgr_handle_t handle)
     esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
     ESP_RETURN_ON_FALSE(mcp_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid MCP handle");
 
-    esp_mcp_mgr_detach_engine_if_bound(mcp_ctx);
-
     const esp_mcp_transport_t *transport = &mcp_ctx->config.transport;
+    bool builtin_http_server = esp_mcp_mgr_uses_builtin_http_server_transport(mcp_ctx);
+    if (builtin_http_server) {
+        esp_err_t ret = transport->deinit(mcp_ctx->transport_handle);
+        ESP_RETURN_ON_ERROR(ret, TAG, "HTTP server deinit failed");
+    }
+
+    esp_mcp_mgr_detach_engine_if_bound(mcp_ctx);
     if (transport->delete_config) {
         transport->delete_config(mcp_ctx->transport_config);
     }
 
-    if (transport->deinit) {
+    if (!builtin_http_server && transport->deinit) {
         transport->deinit(mcp_ctx->transport_handle);
     }
 

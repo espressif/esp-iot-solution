@@ -270,12 +270,15 @@ esp_err_t esp_mcp_mgr_init(esp_mcp_mgr_config_t config, esp_mcp_mgr_handle_t *ha
  * Deinitializes the MCP transport manager and releases all associated resources,
  * including transport instances and configurations. The transport must
  * be stopped (via esp_mcp_mgr_stop()) before deinitialization.
+ * For the built-in HTTP server, a failed deinitialization leaves the manager
+ * and its engine binding intact. Stop the server successfully before retrying.
  *
  * @param[in] handle MCP transport manager handle
  *
  * @return
  *      - ESP_OK: MCP transport manager deinitialized successfully
  *      - ESP_ERR_INVALID_ARG: Invalid handle
+ *      - ESP_ERR_INVALID_STATE: Built-in HTTP server is still running or in use
  */
 esp_err_t esp_mcp_mgr_deinit(esp_mcp_mgr_handle_t handle);
 
@@ -650,9 +653,9 @@ esp_err_t esp_mcp_mgr_set_bearer_token(esp_mcp_mgr_handle_t handle, const char *
  *
  * Copies @p bearer_token into the server transport's fixed internal buffer (up to
  * ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN bytes plus null terminator) without heap allocation.
- * On success, replaces any previous Kconfig or runtime token, increments the credential
- * generation, and invalidates existing sessions and SSE streams tied to the previous
- * credential. On failure, the currently active credential is preserved unchanged.
+ * A credential change replaces the previous Kconfig or runtime token and invalidates
+ * its sessions and SSE streams. Setting the same token preserves those sessions and
+ * streams. On failure, the currently active credential is preserved.
  *
  * @param[in] handle MCP transport manager handle
  * @param[in] bearer_token Non-empty null-terminated Bearer token string
@@ -674,6 +677,7 @@ esp_err_t esp_mcp_mgr_set_server_bearer_token(esp_mcp_mgr_handle_t handle, const
  * the credential generation, and invalidates existing sessions and SSE streams. After
  * clearing, protected HTTP endpoints reject all Bearer tokens without falling back to
  * the Kconfig token until a new token is set via esp_mcp_mgr_set_server_bearer_token().
+ * Repeated calls after a successful clear have no additional effect.
  *
  * @param[in] handle MCP transport manager handle
  * @return
