@@ -20,6 +20,7 @@
 #include "esp_http_client.h"
 #if CONFIG_MCP_TRANSPORT_HTTP_SERVER
 #include "esp_http_server.h"
+#include "test_utils.h"
 #endif
 #include "esp_mcp_engine.h"
 #include "esp_mcp_mgr.h"
@@ -1211,7 +1212,6 @@ TEST_CASE("test_http_server_bearer_token_api_modes_boundaries_and_lifecycle", "[
 
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
     http_cfg.server_port = 0;
-    http_cfg.ctrl_port = 0;
     esp_mcp_mgr_config_t config = {
         .transport = esp_mcp_transport_http_server,
         .config = &http_cfg,
@@ -1245,6 +1245,8 @@ TEST_CASE("test_http_server_bearer_token_api_modes_boundaries_and_lifecycle", "[
     TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, "after-clear"));
 
     ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_start(handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_deinit(handle));
     TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, "while-running"));
     ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
 
@@ -7804,6 +7806,9 @@ void tearDown(void)
 
 void app_main(void)
 {
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+    test_case_uses_tcpip();
+#endif
     printf("MCP SDK TEST \n");
     unity_run_menu();
 }

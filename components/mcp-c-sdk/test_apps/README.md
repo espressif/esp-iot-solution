@@ -29,10 +29,11 @@ With ESP-IDF 6.1 and its Linux target build dependencies installed, run the
 following from this directory to test the production HTTP server transport
 against both a fake HTTPD responder and real `esp_http_server` loopback TCP
 connections across bearer-only, bearer/scope, JWT claims, JWT signature
-verification, and auth-off profiles:
+verification, and auth-off profiles. The matrix also exercises runtime Bearer
+updates with a long Kconfig credential and with SSE disabled.
 
 ```sh
-for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off; do
+for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off long_bearer sse_off; do
   if [ "${cfg}" = "bearer_scope" ]; then
     defaults="sdkconfig.defaults"
   else
