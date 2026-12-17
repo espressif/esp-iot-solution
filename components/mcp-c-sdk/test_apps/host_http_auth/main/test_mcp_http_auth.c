@@ -103,6 +103,88 @@ static char s_last_ctx_session[64];
 static esp_mcp_t *s_engine;
 static esp_mcp_mgr_handle_t s_mgr;
 
+static _Atomic(const char *) s_rotate_on_protocol_header;
+static const char *s_rotate_on_body_read;
+static atomic_int s_injected_update_result;
+static SemaphoreHandle_t s_async_completing;
+static _Atomic(SemaphoreHandle_t) s_allow_async_complete;
+static bool s_fail_next_httpd_stop;
+static _Thread_local bool s_measure_allocations;
+static _Thread_local unsigned s_allocations;
+static _Thread_local unsigned *s_resource_updates;
+
+typedef struct {
+    bool check_busy;
+    bool fail_begin;
+    bool fail_task;
+    bool fail_notification;
+    SemaphoreHandle_t native_complete_done;
+    SemaphoreHandle_t allow_complete_return;
+    _Atomic(httpd_req_t *) request;
+    atomic_bool fail_stream_write;
+    atomic_uint begin_attempts;
+    atomic_uint begins;
+    atomic_uint completes;
+    atomic_uint close_submissions;
+    atomic_int set_before_begin;
+    atomic_int clear_before_begin;
+    atomic_int set_after_begin;
+    atomic_int clear_after_begin;
+    atomic_bool track_next_connection;
+    atomic_uint custom_closes;
+    atomic_uint user_releases;
+    atomic_uint transport_releases;
+    atomic_bool contexts_preserved;
+} maintenance_probe_t;
+
+static _Atomic(maintenance_probe_t *) s_maintenance_probe;
+
+void *__real_malloc(size_t size);
+void *__real_calloc(size_t count, size_t size);
+void *__real_realloc(void *ptr, size_t size);
+char *__real_strdup(const char *value);
+char *__real_strndup(const char *value, size_t size);
+
+void *__wrap_malloc(size_t size)
+{
+    s_allocations += s_measure_allocations;
+    return __real_malloc(size);
+}
+
+void *__wrap_calloc(size_t count, size_t size)
+{
+    s_allocations += s_measure_allocations;
+    return __real_calloc(count, size);
+}
+
+void *__wrap_realloc(void *ptr, size_t size)
+{
+    s_allocations += s_measure_allocations;
+    return __real_realloc(ptr, size);
+}
+
+char *__wrap_strdup(const char *value)
+{
+    s_allocations += s_measure_allocations;
+    return __real_strdup(value);
+}
+
+char *__wrap_strndup(const char *value, size_t size)
+{
+    s_allocations += s_measure_allocations;
+    return __real_strndup(value, size);
+}
+
+esp_err_t __real_esp_mcp_mgr_emit_message(esp_mcp_mgr_handle_t handle, const char *session_id, const char *message);
+
+esp_err_t __wrap_esp_mcp_mgr_emit_message(esp_mcp_mgr_handle_t handle, const char *session_id, const char *message)
+{
+    if (s_resource_updates && session_id && strstr(message, "notifications/resources/updated")) {
+        (*s_resource_updates)++;
+    }
+    return __real_esp_mcp_mgr_emit_message(handle, session_id, message);
+}
+
 /* Real function prototypes for --wrap pass-through */
 extern esp_err_t __real_httpd_start(httpd_handle_t *handle, const httpd_config_t *config);
 extern esp_err_t __real_httpd_stop(httpd_handle_t handle);
@@ -217,7 +299,9 @@ esp_err_t __wrap_httpd_start(httpd_handle_t *handle, const httpd_config_t *confi
 {
     if (!s_use_fake_httpd) {
         esp_err_t ret = __real_httpd_start(handle, config);
-        s_real_httpd_handle = ret == ESP_OK ? *handle : NULL;
+        if (ret == ESP_OK && !s_real_httpd_handle) {
+            s_real_httpd_handle = *handle;
+        }
         return ret;
     }
     (void)config;
@@ -227,6 +311,10 @@ esp_err_t __wrap_httpd_start(httpd_handle_t *handle, const httpd_config_t *confi
 
 esp_err_t __wrap_httpd_stop(httpd_handle_t handle)
 {
+    if (s_fail_next_httpd_stop) {
+        s_fail_next_httpd_stop = false;
+        return ESP_FAIL;
+    }
     if (!s_use_fake_httpd) {
         esp_err_t ret = __real_httpd_stop(handle);
         if (ret == ESP_OK && s_real_httpd_handle == handle) {
@@ -306,6 +394,12 @@ static const char *find_resp_hdr(const fake_req_ctx_t *ctx, const char *field)
 
 size_t __wrap_httpd_req_get_hdr_value_len(httpd_req_t *r, const char *field)
 {
+    if (strcmp(field, "MCP-Protocol-Version") == 0) {
+        const char *token = atomic_exchange(&s_rotate_on_protocol_header, NULL);
+        if (token) {
+            s_injected_update_result = esp_mcp_mgr_set_server_bearer_token(s_mgr, token);
+        }
+    }
     if (!s_use_fake_httpd) {
         return __real_httpd_req_get_hdr_value_len(r, field);
     }
@@ -475,6 +569,10 @@ esp_err_t __wrap_httpd_resp_send_err(httpd_req_t *r, httpd_err_code_t error, con
 esp_err_t __wrap_httpd_resp_send_chunk(httpd_req_t *r, const char *buf, ssize_t buf_len)
 {
     if (!s_use_fake_httpd) {
+        maintenance_probe_t *probe = s_maintenance_probe;
+        if (probe && probe->request == r && probe->fail_stream_write) {
+            return ESP_ERR_HTTPD_RESP_SEND;
+        }
         return __real_httpd_resp_send_chunk(r, buf, buf_len);
     }
     (void)r;
@@ -492,6 +590,11 @@ int __wrap_httpd_req_recv(httpd_req_t *r, char *buf, size_t buf_len)
     if (!ctx || !ctx->req_body) {
         return 0;
     }
+    if (s_rotate_on_body_read) {
+        const char *token = s_rotate_on_body_read;
+        s_rotate_on_body_read = NULL;
+        s_injected_update_result = esp_mcp_mgr_set_server_bearer_token(s_mgr, token);
+    }
     ctx->recv_calls++;
     size_t total = strlen(ctx->req_body);
     if (ctx->req_body_offset >= total) {
@@ -507,7 +610,29 @@ int __wrap_httpd_req_recv(httpd_req_t *r, char *buf, size_t buf_len)
 esp_err_t __wrap_httpd_req_async_handler_begin(httpd_req_t *r, httpd_req_t **out)
 {
     if (!s_use_fake_httpd) {
-        return __real_httpd_req_async_handler_begin(r, out);
+        maintenance_probe_t *probe = s_maintenance_probe;
+        if (!probe) {
+            return __real_httpd_req_async_handler_begin(r, out);
+        }
+        probe->begin_attempts++;
+        if (probe->check_busy) {
+            probe->set_before_begin = esp_mcp_mgr_set_server_bearer_token(s_mgr, "maintenance-fixture");
+            probe->clear_before_begin = esp_mcp_mgr_clear_server_bearer_token(s_mgr);
+        }
+        if (probe->fail_begin) {
+            *out = NULL;
+            return ESP_FAIL;
+        }
+        esp_err_t ret = __real_httpd_req_async_handler_begin(r, out);
+        if (ret == ESP_OK) {
+            probe->request = *out;
+            probe->begins++;
+            if (probe->check_busy) {
+                probe->set_after_begin = esp_mcp_mgr_set_server_bearer_token(s_mgr, "maintenance-fixture");
+                probe->clear_after_begin = esp_mcp_mgr_clear_server_bearer_token(s_mgr);
+            }
+        }
+        return ret;
     }
     fake_req_ctx_t *ctx = req_ctx(r);
     if (ctx) {
@@ -522,12 +647,47 @@ esp_err_t __wrap_httpd_req_async_handler_begin(httpd_req_t *r, httpd_req_t **out
 esp_err_t __wrap_httpd_req_async_handler_complete(httpd_req_t *r)
 {
     if (!s_use_fake_httpd) {
-        return __real_httpd_req_async_handler_complete(r);
+        SemaphoreHandle_t allow_complete = s_allow_async_complete;
+        if (allow_complete) {
+            xSemaphoreGive(s_async_completing);
+            xSemaphoreTake(allow_complete, portMAX_DELAY);
+        }
+        maintenance_probe_t *probe = s_maintenance_probe;
+        if (!probe) {
+            return __real_httpd_req_async_handler_complete(r);
+        }
+        probe->request = NULL;
+        esp_err_t ret = __real_httpd_req_async_handler_complete(r);
+        probe->completes++;
+        if (probe->native_complete_done) {
+            xSemaphoreGive(probe->native_complete_done);
+            xSemaphoreTake(probe->allow_complete_return, portMAX_DELAY);
+        }
+        /* On the tested IDF, notification can fail after native complete freed the request. */
+        if (ret == ESP_OK && probe->fail_notification) {
+            puts("Injected completion notification failure after native request release");
+            return ESP_FAIL;
+        }
+        return ret;
     }
     if (r) {
         free(r);
     }
     return ESP_OK;
+}
+
+extern BaseType_t __real_xTaskCreatePinnedToCore(TaskFunction_t entry, const char *name, uint32_t stack,
+                                                 void *arg, UBaseType_t priority, TaskHandle_t *task,
+                                                 BaseType_t core);
+
+BaseType_t __wrap_xTaskCreatePinnedToCore(TaskFunction_t entry, const char *name, uint32_t stack,
+                                          void *arg, UBaseType_t priority, TaskHandle_t *task, BaseType_t core)
+{
+    maintenance_probe_t *probe = s_maintenance_probe;
+    if (probe && probe->fail_task && name && strncmp(name, "mcp_sse", sizeof("mcp_sse") - 1) == 0) {
+        return errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY;
+    }
+    return __real_xTaskCreatePinnedToCore(entry, name, stack, arg, priority, task, core);
 }
 
 int __wrap_httpd_req_to_sockfd(httpd_req_t *r)
@@ -548,6 +708,10 @@ int __wrap_httpd_req_to_sockfd(httpd_req_t *r)
 esp_err_t __wrap_httpd_sess_trigger_close(httpd_handle_t handle, int sockfd)
 {
     if (!s_use_fake_httpd) {
+        maintenance_probe_t *probe = s_maintenance_probe;
+        if (probe) {
+            probe->close_submissions++;
+        }
         return __real_httpd_sess_trigger_close(handle, sockfd);
     }
     (void)handle;
@@ -2930,6 +3094,8 @@ static void build_bearer_jwt(const char *header_json, const char *payload_json, 
 static void test_jwt_rejection_short_circuit_and_valid_jwt(void)
 {
     setup_server();
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(s_mgr, "test-token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
     int64_t now = (int64_t)time(NULL);
 
     static char payload_good[256];
@@ -3031,6 +3197,8 @@ static const char *s_jwt_sig_low_scope =
 static void test_jwt_signature_verification_rejection_and_valid_jwt(void)
 {
     setup_server();
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(s_mgr, "test-token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
 
     char valid_sid[64] = {0};
     create_initialized_session(s_jwt_sig_good, "2024-11-05", valid_sid);
@@ -3084,6 +3252,8 @@ static void test_jwt_signature_verification_rejection_and_valid_jwt(void)
 static void test_auth_off_anonymous_passthrough(void)
 {
     setup_server();
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(s_mgr, "test-token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
     char valid_sid[64] = {0};
     create_initialized_session(NULL, "2025-03-26", valid_sid);
 
@@ -3152,6 +3322,925 @@ static void test_auth_off_anonymous_passthrough(void)
 }
 #endif
 
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+#define INITIAL_AUTH "Bearer " CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN
+#define ROTATED_TOKEN "rotated-fixture-token"
+#define ROTATED_AUTH "Bearer " ROTATED_TOKEN
+
+static const char s_runtime_initialize[] =
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+    "\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
+    "\"clientInfo\":{\"name\":\"runtime-test\",\"version\":\"1.0\"}}}";
+static const char s_runtime_tools[] = "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/list\"}";
+
+static const fake_req_ctx_t *runtime_head(const char *auth)
+{
+    static fake_req_ctx_t ctx;
+    const kv_t headers[] = {{"Host", "127.0.0.1"}, {"Authorization", auth}};
+    reset_side_effect_counters();
+    TEST_ASSERT_EQUAL(ESP_OK, invoke_route("/mcp", HTTP_HEAD, headers, auth ? 2 : 1, NULL, ESP_OK, &ctx));
+    return &ctx;
+}
+
+static void expect_runtime_head(const char *auth, const char *status)
+{
+    const fake_req_ctx_t *ctx = runtime_head(auth);
+    TEST_ASSERT_EQUAL_STRING(status, ctx->last_status);
+    TEST_ASSERT_EQUAL_STRING("", ctx->body);
+    if (strcmp(status, "204 No Content") == 0) {
+        TEST_ASSERT_EQUAL_INT(1, ctx->send_calls);
+        TEST_ASSERT_NULL(find_resp_hdr(ctx, "MCP-Session-Id"));
+    } else {
+        assert_zero_side_effects(ctx);
+    }
+}
+
+static void runtime_post(const char *auth, const char *sid, const char *body, fake_req_ctx_t *ctx)
+{
+    const kv_t headers[] = {
+        {"Host", "127.0.0.1"}, {"Authorization", auth}, {"Content-Type", "application/json"},
+        {"Accept", "application/json"}, {"MCP-Session-Id", sid},
+    };
+    invoke_route("/mcp", HTTP_POST, headers, sid ? 5 : 4, body, ESP_OK, ctx);
+}
+
+static void test_runtime_token_auth_and_session_atomicity(void)
+{
+    setup_server();
+    expect_runtime_head(INITIAL_AUTH, "204 No Content");
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, ROTATED_TOKEN));
+    expect_runtime_head(INITIAL_AUTH, "403 Forbidden");
+    expect_runtime_head(ROTATED_AUTH, "204 No Content");
+    puts("HEAD rotation: old -> 403 Forbidden, new -> 204 No Content");
+
+    char token[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN + 2];
+    memset(token, 'a', sizeof(token));
+    token[sizeof(token) - 2] = '\0';
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, token));
+    char auth[sizeof(token) + sizeof("Bearer ")];
+    snprintf(auth, sizeof(auth), "Bearer %s", token);
+    char sid[64];
+    create_initialized_session(auth, "2025-03-26", sid);
+
+    memset(token, 'b', sizeof(token) - 1);
+    token[sizeof(token) - 1] = '\0';
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, esp_mcp_mgr_set_server_bearer_token(s_mgr, token));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(s_mgr, ""));
+    expect_runtime_head(auth, "204 No Content");
+    static fake_req_ctx_t ctx;
+    runtime_post(auth, sid, s_runtime_tools, &ctx);
+    TEST_ASSERT_NOT_NULL(strstr(ctx.body, "ping_tool"));
+
+    char wrong[sizeof(auth) + 1];
+    snprintf(wrong, sizeof(wrong), "%sx", auth);
+    expect_runtime_head(wrong, "403 Forbidden");
+    strcpy(wrong, auth);
+    wrong[strlen(wrong) - 1] = 'c';
+    expect_runtime_head(wrong, "403 Forbidden");
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
+    expect_runtime_head(auth, "403 Forbidden");
+    expect_runtime_head(INITIAL_AUTH, "403 Forbidden");
+    expect_runtime_head(NULL, "401 Unauthorized");
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, "r"));
+    expect_runtime_head("Bearer r", "204 No Content");
+    runtime_post("Bearer r", sid, s_runtime_tools, &ctx);
+    TEST_ASSERT_EQUAL(HTTPD_404_NOT_FOUND, ctx.last_err_code);
+#if !CONFIG_MCP_HTTP_SSE_ENABLE
+    const kv_t get_headers[] = {{"Host", "127.0.0.1"}, {"Authorization", "Bearer r"}};
+    invoke_route("/mcp", HTTP_GET, get_headers, 2, NULL, ESP_OK, &ctx);
+    TEST_ASSERT_EQUAL_STRING("405 Method Not Allowed", ctx.last_status);
+    TEST_ASSERT_EQUAL_INT(0, ctx.async_begin_calls);
+    const kv_t post_headers[] = {
+        {"Host", "127.0.0.1"}, {"Authorization", "Bearer r"},
+        {"Content-Type", "application/json"}, {"Accept", "text/event-stream"},
+    };
+    invoke_route("/mcp", HTTP_POST, post_headers, 4, s_runtime_initialize, ESP_OK, &ctx);
+    TEST_ASSERT_EQUAL_STRING("406 Not Acceptable", ctx.last_status);
+    TEST_ASSERT_EQUAL_INT(0, ctx.async_begin_calls);
+    TEST_ASSERT_NULL(find_handler("/mcp_sse", HTTP_GET));
+    TEST_ASSERT_NULL(find_handler("/mcp_sse", HTTP_POST));
+#endif
+    teardown_server();
+    setup_server();
+    expect_runtime_head(INITIAL_AUTH, "204 No Content");
+    teardown_server();
+}
+
+#if CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE
+static void test_runtime_rejects_reserved_scope_token(void)
+{
+    const char *low_auth = "Bearer " CONFIG_MCP_HTTP_AUTH_LOW_SCOPE_TOKEN;
+    setup_server();
+    char sid[64];
+    create_initialized_session(INITIAL_AUTH, "2025-03-26", sid);
+    esp_err_t result = esp_mcp_mgr_set_server_bearer_token(s_mgr, CONFIG_MCP_HTTP_AUTH_LOW_SCOPE_TOKEN);
+    printf("Reserved low-scope token setter returned %s\n", esp_err_to_name(result));
+    if (result != ESP_ERR_INVALID_ARG) {
+        teardown_server();
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, result);
+    }
+    expect_runtime_head(INITIAL_AUTH, "204 No Content");
+    static fake_req_ctx_t ctx;
+    runtime_post(INITIAL_AUTH, sid, s_runtime_tools, &ctx);
+    TEST_ASSERT_NOT_NULL(strstr(ctx.body, "ping_tool"));
+    runtime_post(low_auth, sid, s_runtime_tools, &ctx);
+    TEST_ASSERT_EQUAL_STRING("403 Forbidden", ctx.last_status);
+    TEST_ASSERT_NOT_NULL(strstr(ctx.body, "\"reason\":\"scope_insufficient\""));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_mcp_mgr_set_server_bearer_token(s_mgr, CONFIG_MCP_HTTP_AUTH_LOW_SCOPE_TOKEN));
+    expect_runtime_head(INITIAL_AUTH, "403 Forbidden");
+    teardown_server();
+}
+#endif
+
+static void verify_retired_initialize_cleanup(const char *rotation_point)
+{
+    static fake_req_ctx_t ctx;
+    s_injected_update_result = ESP_FAIL;
+    runtime_post(INITIAL_AUTH, NULL, s_runtime_initialize, &ctx);
+    TEST_ASSERT_EQUAL(ESP_OK, s_injected_update_result);
+    TEST_ASSERT_NOT_NULL(strstr(ctx.body, "\"serverInfo\""));
+    const char *header = find_resp_hdr(&ctx, "MCP-Session-Id");
+    TEST_ASSERT_NOT_NULL(header);
+    char sid[64];
+    snprintf(sid, sizeof(sid), "%s", header);
+
+    uint8_t *response = NULL;
+    uint16_t response_len = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_set_request_context(s_engine, sid, "bearer", true));
+    esp_mcp_handle_message(s_engine, (const uint8_t *)s_runtime_tools, strlen(s_runtime_tools), &response, &response_len);
+    TEST_ASSERT_NOT_NULL(response);
+    bool engine_session_cleared = strstr((const char *)response, "initialize must be first interaction") != NULL;
+    printf("Rotation %s: initialize completed; engine tools/list -> %s\n", rotation_point, (const char *)response);
+    esp_mcp_mgr_req_destroy_response(s_mgr, response);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_set_request_context(s_engine, NULL, NULL, false));
+    runtime_post(ROTATED_AUTH, sid, s_runtime_tools, &ctx);
+    httpd_err_code_t reuse_error = ctx.last_err_code;
+    printf("Rotation %s: reuse of retired HTTP session -> %s\n", rotation_point,
+           reuse_error == HTTPD_404_NOT_FOUND ? "404 Not Found" : "expected 404 Not Found");
+    teardown_server();
+    TEST_ASSERT_EQUAL(HTTPD_404_NOT_FOUND, reuse_error);
+    TEST_ASSERT_TRUE_MESSAGE(engine_session_cleared, "Retired engine session must require initialize");
+}
+
+static void test_admitted_initialize_cleans_transient_session(void)
+{
+    setup_server();
+    s_rotate_on_protocol_header = ROTATED_TOKEN;
+    verify_retired_initialize_cleanup("before session registration");
+}
+
+static void test_admitted_initialize_cleans_session_retired_during_body_read(void)
+{
+    setup_server();
+    s_rotate_on_body_read = ROTATED_TOKEN;
+    verify_retired_initialize_cleanup("during body read");
+}
+
+typedef struct {
+    const char *token;
+    esp_err_t result;
+} validator_bearer_update_t;
+
+static esp_err_t update_bearer_in_validator(const esp_mcp_request_context_t *context, void *user_ctx)
+{
+    (void)context;
+    validator_bearer_update_t *update = user_ctx;
+    update->result = update->token ? esp_mcp_mgr_set_server_bearer_token(s_mgr, update->token)
+                     : esp_mcp_mgr_clear_server_bearer_token(s_mgr);
+    return ESP_OK;
+}
+
+static void verify_bearer_update_rejected_in_validator(const char *token)
+{
+    setup_server();
+    validator_bearer_update_t update = {.token = token, .result = ESP_FAIL};
+    esp_mcp_tool_t *tool = esp_mcp_tool_create("credential_tool", "credential test", test_tool_cb);
+    TEST_ASSERT_NOT_NULL(tool);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_tool_set_request_validator(tool, update_bearer_in_validator, &update));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_add_tool(s_engine, tool));
+
+    char sid[64];
+    create_initialized_session(INITIAL_AUTH, "2025-03-26", sid);
+    expect_runtime_head(INITIAL_AUTH, "204 No Content");
+    expect_runtime_head(ROTATED_AUTH, "403 Forbidden");
+    static fake_req_ctx_t ctx;
+    runtime_post(INITIAL_AUTH, sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"credential_tool\",\"arguments\":{}}}", &ctx);
+    TEST_ASSERT_NOT_NULL(strstr(ctx.body, "tool-ok"));
+
+    runtime_post(INITIAL_AUTH, sid, s_runtime_tools, &ctx);
+    bool session_usable = strstr(ctx.body, "credential_tool") != NULL;
+    char old_status[sizeof(ctx.last_status)];
+    snprintf(old_status, sizeof(old_status), "%s", runtime_head(INITIAL_AUTH)->last_status);
+    const char *new_status = runtime_head(ROTATED_AUTH)->last_status;
+    printf("Validator %s -> %s; original credential -> %s; replacement -> %s; existing session -> %s\n",
+           token ? "set" : "clear", esp_err_to_name(update.result), old_status, new_status,
+           session_usable ? "tools/list succeeded" : "tools/list rejected");
+    teardown_server();
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, update.result);
+    TEST_ASSERT_EQUAL_STRING("204 No Content", old_status);
+    TEST_ASSERT_EQUAL_STRING("403 Forbidden", new_status);
+    TEST_ASSERT_TRUE(session_usable);
+}
+
+static void test_sync_validator_cannot_rotate_bearer_token(void)
+{
+    verify_bearer_update_rejected_in_validator(ROTATED_TOKEN);
+}
+
+static void test_sync_validator_cannot_clear_bearer_token(void)
+{
+    verify_bearer_update_rejected_in_validator(NULL);
+}
+
+static void test_runtime_updates_remove_subscriptions_without_allocating(void)
+{
+    setup_server();
+    esp_mcp_resource_t *resource = esp_mcp_resource_create("test://resource", "resource", NULL, NULL, NULL, NULL, NULL);
+    TEST_ASSERT_NOT_NULL(resource);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_add_resource(s_engine, resource));
+
+    for (unsigned clear = 0; clear < 2; ++clear) {
+        const char *auth = clear ? ROTATED_AUTH : INITIAL_AUTH;
+        for (unsigned session = 0; session < 2; ++session) {
+            char sid[64];
+            create_initialized_session(auth, "2025-03-26", sid);
+            static fake_req_ctx_t ctx;
+            runtime_post(auth, sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/subscribe\","
+                         "\"params\":{\"uri\":\"test://resource\"}}", &ctx);
+            TEST_ASSERT_NOT_NULL(strstr(ctx.body, "\"result\":{}"));
+        }
+        unsigned notifications = 0;
+        s_resource_updates = &notifications;
+        esp_err_t remove_result = esp_mcp_remove_resource(s_engine, resource);
+        s_resource_updates = NULL;
+        TEST_ASSERT_EQUAL(ESP_OK, remove_result);
+        TEST_ASSERT_EQUAL_UINT(2, notifications);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_add_resource(s_engine, resource));
+
+        s_allocations = 0;
+        s_measure_allocations = true;
+        esp_err_t update_result = clear ? esp_mcp_mgr_clear_server_bearer_token(s_mgr)
+                                  : esp_mcp_mgr_set_server_bearer_token(s_mgr, ROTATED_TOKEN);
+        s_measure_allocations = false;
+        TEST_ASSERT_EQUAL(ESP_OK, update_result);
+        TEST_ASSERT_EQUAL_UINT(0, s_allocations);
+        notifications = 0;
+        s_resource_updates = &notifications;
+        remove_result = esp_mcp_remove_resource(s_engine, resource);
+        s_resource_updates = NULL;
+        TEST_ASSERT_EQUAL(ESP_OK, remove_result);
+        TEST_ASSERT_EQUAL_UINT(0, notifications);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_add_resource(s_engine, resource));
+    }
+    teardown_server();
+}
+
+static void write_runtime_request(int fd, uint16_t port, const char *path, const char *method,
+                                  const char *accept, const char *auth, const char *sid,
+                                  const char *last_id, const char *body)
+{
+    char req[1024];
+    int len = snprintf(req, sizeof(req),
+                       "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: %s\r\n"
+                       "Accept: %s\r\nContent-Type: application/json\r\n"
+                       "%s%s%s%s%s%sContent-Length: %zu\r\n\r\n%s",
+                       method, path, port, auth, accept,
+                       sid ? "MCP-Session-Id: " : "", sid ? sid : "", sid ? "\r\n" : "",
+                       last_id ? "Last-Event-ID: " : "", last_id ? last_id : "", last_id ? "\r\n" : "",
+                       body ? strlen(body) : 0, body ? body : "");
+    TEST_ASSERT_TRUE(len > 0 && len < sizeof(req));
+    tcp_send_all(fd, req, (size_t)len);
+}
+
+static int send_runtime_request(uint16_t port, const char *method, const char *auth, const char *sid,
+                                const char *last_id, const char *body, char headers[1024])
+{
+    int fd = connect_loopback(port);
+    write_runtime_request(fd, port, "/mcp", method,
+                          strcmp(method, "GET") == 0 ? "text/event-stream" : "application/json",
+                          auth, sid, last_id, body);
+    TEST_ASSERT_TRUE(tcp_read_headers_exact(fd, headers, 1024, 2000) > 0);
+    return fd;
+}
+
+static void expect_tcp_head(uint16_t port, const char *auth, const char *status)
+{
+    char headers[1024];
+    close(send_runtime_request(port, "HEAD", auth, NULL, NULL, NULL, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, status), headers);
+}
+
+static uint16_t start_other_runtime_instance(esp_mcp_t **engine, esp_mcp_mgr_handle_t *manager)
+{
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.server_port = pick_free_loopback_port();
+    cfg.ctrl_port = pick_free_loopback_port();
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_create(engine));
+    esp_mcp_mgr_config_t config = {.transport = esp_mcp_transport_http_server, .config = &cfg, .instance = *engine};
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_init(config, manager));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_start(*manager));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_register_endpoint(*manager, "mcp", NULL));
+    return cfg.server_port;
+}
+
+static void stop_other_runtime_instance(esp_mcp_t *engine, esp_mcp_mgr_handle_t manager)
+{
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_stop(manager));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_deinit(manager));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_destroy(engine));
+}
+
+static void test_running_instances_use_separate_tokens(void)
+{
+    uint16_t a = start_real_httpd_server();
+    esp_mcp_t *engine_b = NULL;
+    esp_mcp_mgr_handle_t manager_b = 0;
+    uint16_t b = start_other_runtime_instance(&engine_b, &manager_b);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(manager_b, "second-instance"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, ROTATED_TOKEN));
+    expect_tcp_head(a, ROTATED_AUTH, "204 No Content");
+    expect_tcp_head(a, "Bearer second-instance", "403 Forbidden");
+    expect_tcp_head(b, "Bearer second-instance", "204 No Content");
+    expect_tcp_head(b, ROTATED_AUTH, "403 Forbidden");
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
+    expect_tcp_head(a, ROTATED_AUTH, "403 Forbidden");
+    expect_tcp_head(b, "Bearer second-instance", "204 No Content");
+
+    stop_other_runtime_instance(engine_b, manager_b);
+    stop_real_httpd_server();
+}
+
+static void read_runtime_session_id(const char *headers, char sid[64])
+{
+    const char *header = strstr(headers, "MCP-Session-Id: ");
+    TEST_ASSERT_NOT_NULL(header);
+    TEST_ASSERT_EQUAL_INT(1, sscanf(header, "MCP-Session-Id: %63s", sid));
+}
+
+static void notify_tcp_session_initialized(uint16_t port, const char *auth, const char *sid)
+{
+    char headers[1024];
+    close(send_runtime_request(port, "POST", auth, sid, NULL,
+                               "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "202 Accepted"), headers);
+}
+
+static void initialize_tcp_session(uint16_t port, const char *auth, char sid[64])
+{
+    char headers[1024];
+    close(send_runtime_request(port, "POST", auth, NULL, NULL, s_runtime_initialize, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "200 OK"), headers);
+    read_runtime_session_id(headers, sid);
+    notify_tcp_session_initialized(port, auth, sid);
+}
+
+static void expect_tcp_tools_list(uint16_t port, const char *auth, const char *sid, unsigned request_id)
+{
+    char request[80];
+    snprintf(request, sizeof(request), "{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"tools/list\"}", request_id);
+    char headers[1024];
+    int fd = send_runtime_request(port, "POST", auth, sid, NULL, request, headers);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "200 OK"), headers);
+
+    char body[1024];
+    long length;
+    TEST_ASSERT_TRUE(parse_content_length_hdr(headers, &length));
+    TEST_ASSERT_TRUE(length > 0 && length < (long)sizeof(body));
+    int64_t deadline = test_wall_clock_us() + 2000000;
+    size_t received = 0;
+    while (received < (size_t)length) {
+        TEST_ASSERT_EQUAL_INT(0, tcp_wait_ready(fd, POLLIN, deadline, NULL));
+        ssize_t count = recv(fd, body + received, (size_t)length - received, 0);
+        TEST_ASSERT_TRUE(count > 0);
+        received += (size_t)count;
+    }
+    close(fd);
+    body[received] = '\0';
+    char response_id[32];
+    snprintf(response_id, sizeof(response_id), "\"id\":%u,", request_id);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(body, response_id), body);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(body, "\"result\":{\"tools\":"), body);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(body, "\"name\":\"ping_tool\""), body);
+}
+
+#if !CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE || CONFIG_MCP_HTTP_SSE_ENABLE
+static const struct {
+    const char *token;
+    const char *description;
+} s_malformed_runtime_tokens[] = {
+    {"syntax-fixture\n", "trailing LF"},
+    {"syntax-fixture\r", "lone CR"},
+    {"syntax-fixture\r\n", "CRLF"},
+    {"syntax fixture", "embedded space"},
+    {"syntax\tfixture", "tab"},
+    {" syntax-fixture", "leading space"},
+    {"syntax-fixture ", "trailing space"},
+    {"syntax:fixture", "colon"},
+    {"syntax@fixture", "at sign"},
+    {"syntax-\x80", "non-ASCII byte"},
+    {"=", "padding only"},
+    {"=syntax-fixture", "leading padding"},
+    {"syntax=fixture1", "data after padding"},
+};
+#endif
+
+#if !CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE
+static void test_runtime_token_rejects_malformed_syntax(void)
+{
+    uint16_t port = start_real_httpd_server();
+    for (unsigned i = 0; i < sizeof(s_malformed_runtime_tokens) / sizeof(s_malformed_runtime_tokens[0]); ++i) {
+        char sid[64];
+        initialize_tcp_session(port, INITIAL_AUTH, sid);
+        TEST_ASSERT_EQUAL_MESSAGE(ESP_ERR_INVALID_ARG,
+                                  esp_mcp_mgr_set_server_bearer_token(s_mgr, s_malformed_runtime_tokens[i].token),
+                                  s_malformed_runtime_tokens[i].description);
+        expect_tcp_head(port, INITIAL_AUTH, "204 No Content");
+        expect_tcp_tools_list(port, INITIAL_AUTH, sid, 100 + i);
+    }
+
+    char token[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN + 2];
+    memset(token, 'a', sizeof(token) - 1);
+    token[sizeof(token) - 1] = '\0';
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(s_mgr, ""));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, esp_mcp_mgr_set_server_bearer_token(s_mgr, token));
+    token[0] = ':';
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, esp_mcp_mgr_set_server_bearer_token(s_mgr, token));
+    token[0] = 'a';
+    token[sizeof(token) - 2] = '\0';
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, token));
+    stop_real_httpd_server();
+}
+#endif
+
+static void test_runtime_token_rotates_with_valid_syntax(void)
+{
+    uint16_t port = start_real_httpd_server();
+    char max_auth[sizeof("Bearer ") + ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN] = "Bearer ";
+    memset(max_auth + sizeof("Bearer ") - 1, 'Z', ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN);
+    const char *const authorizations[] = {
+        "Bearer r", "Bearer aZ0-._~+/", "Bearer padded=", "Bearer padded==", "Bearer padded===", max_auth,
+    };
+    char sid[64];
+    const char *old_auth = INITIAL_AUTH;
+    initialize_tcp_session(port, old_auth, sid);
+    for (unsigned i = 0; i < sizeof(authorizations) / sizeof(authorizations[0]); ++i) {
+        const char *auth = authorizations[i];
+        TEST_ASSERT_EQUAL_MESSAGE(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, auth + sizeof("Bearer ") - 1), auth);
+        expect_tcp_head(port, old_auth, "403 Forbidden");
+        expect_tcp_head(port, auth, "204 No Content");
+        char headers[1024];
+        close(send_runtime_request(port, "POST", auth, sid, NULL, s_runtime_tools, headers));
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "404 Not Found"), headers);
+        initialize_tcp_session(port, auth, sid);
+        expect_tcp_tools_list(port, auth, sid, 300 + i);
+        old_auth = auth;
+    }
+    stop_real_httpd_server();
+}
+
+#if CONFIG_MCP_HTTP_SSE_ENABLE
+static void emit_runtime_event(const char *sid, const char *marker)
+{
+    char message[128];
+    snprintf(message, sizeof(message), "{\"jsonrpc\":\"2.0\",\"method\":\"%s\"}", marker);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_emit_message(s_mgr, sid, message));
+}
+
+static void wait_runtime_event(int fd, const char *marker, char buffer[2048])
+{
+    int64_t deadline = test_wall_clock_us() + 2000000;
+    size_t size = 0;
+    do {
+        TEST_ASSERT_EQUAL_INT(0, tcp_wait_ready(fd, POLLIN, deadline, NULL));
+        ssize_t received = recv(fd, buffer + size, 2047 - size, 0);
+        TEST_ASSERT_TRUE(received > 0);
+        size += (size_t)received;
+        buffer[size] = '\0';
+    } while (!strstr(buffer, marker));
+}
+
+typedef enum {
+    MAINT_GET,
+    MAINT_LEGACY_GET,
+    MAINT_POST,
+} maintenance_entry_t;
+
+static const char *const s_entry_names[] = {"GET", "legacy GET", "initialize POST"};
+
+static int connect_maintenance_stream(uint16_t port, maintenance_entry_t entry, const char *auth,
+                                      const char *sid, const char *cursor)
+{
+    int fd = connect_loopback(port);
+    write_runtime_request(fd, port, entry == MAINT_LEGACY_GET ? "/mcp_sse" : "/mcp",
+                          entry == MAINT_POST ? "POST" : "GET", "text/event-stream", auth, sid,
+                          cursor, entry == MAINT_POST ? s_runtime_initialize : NULL);
+    return fd;
+}
+
+static void expect_busy_update(const char *phase)
+{
+    esp_err_t set_result = esp_mcp_mgr_set_server_bearer_token(s_mgr, "busy-maintenance-fixture");
+    esp_err_t clear_result = esp_mcp_mgr_clear_server_bearer_token(s_mgr);
+    printf("Maintenance %s: set=%s clear=%s\n", phase,
+           esp_err_to_name(set_result), esp_err_to_name(clear_result));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, set_result);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, clear_result);
+}
+
+static void assert_reserved_update_results(const maintenance_probe_t *probe)
+{
+    printf("Reserved before native begin: set=%s clear=%s\n",
+           esp_err_to_name(probe->set_before_begin), esp_err_to_name(probe->clear_before_begin));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, probe->set_before_begin);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, probe->clear_before_begin);
+    if (probe->begins) {
+        printf("Reserved after native begin: set=%s clear=%s\n",
+               esp_err_to_name(probe->set_after_begin), esp_err_to_name(probe->clear_after_begin));
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, probe->set_after_begin);
+        TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, probe->clear_after_begin);
+    }
+}
+
+static void finish_maintenance_stream(int fd, const char *sid, maintenance_probe_t *probe)
+{
+    s_async_completing = xSemaphoreCreateBinary();
+    SemaphoreHandle_t allow_native_complete = xSemaphoreCreateBinary();
+    probe->native_complete_done = xSemaphoreCreateBinary();
+    probe->allow_complete_return = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(s_async_completing);
+    TEST_ASSERT_NOT_NULL(allow_native_complete);
+    TEST_ASSERT_NOT_NULL(probe->native_complete_done);
+    TEST_ASSERT_NOT_NULL(probe->allow_complete_return);
+    s_allow_async_complete = allow_native_complete;
+
+    /* Model the next write failure after an ordinary subscriber disconnect. */
+    probe->fail_stream_write = true;
+    close(fd);
+    emit_runtime_event(sid, "finish-stream");
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_async_completing, pdMS_TO_TICKS(2500)));
+    TEST_ASSERT_EQUAL_UINT(0, probe->custom_closes);
+    TEST_ASSERT_EQUAL_UINT(0, probe->user_releases);
+    TEST_ASSERT_EQUAL_UINT(0, probe->transport_releases);
+    expect_busy_update("worker waiting to complete");
+    s_allow_async_complete = NULL;
+    xSemaphoreGive(allow_native_complete);
+
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(probe->native_complete_done, pdMS_TO_TICKS(2500)));
+    expect_busy_update("native complete done, SDK call still in progress");
+    TEST_ASSERT_EQUAL_UINT(0, probe->close_submissions);
+    xSemaphoreGive(probe->allow_complete_return);
+    /* The caller waits for SDK completion before disposing of the probe and gates. */
+    vSemaphoreDelete(allow_native_complete);
+    vSemaphoreDelete(s_async_completing);
+    s_async_completing = NULL;
+}
+
+static void retry_maintenance_update(bool clear, const char *token)
+{
+    int64_t deadline = test_wall_clock_us() + 2000000;
+    esp_err_t ret;
+    do {
+        ret = clear ? esp_mcp_mgr_clear_server_bearer_token(s_mgr)
+              : esp_mcp_mgr_set_server_bearer_token(s_mgr, token);
+        if (ret != ESP_ERR_INVALID_STATE) {
+            break;
+        }
+        vTaskDelay(1);
+    } while (test_wall_clock_us() < deadline);
+    printf("Maintenance retry after handback: %s\n", esp_err_to_name(ret));
+    TEST_ASSERT_EQUAL(ESP_OK, ret);
+}
+
+static void test_runtime_token_checks_syntax_before_sse_busy(void)
+{
+    uint16_t port = start_real_httpd_server();
+    char sid[64];
+    initialize_tcp_session(port, INITIAL_AUTH, sid);
+    maintenance_probe_t probe = {0};
+    s_maintenance_probe = &probe;
+    char headers[1024];
+    int fd = send_runtime_request(port, "GET", INITIAL_AUTH, sid, NULL, NULL, headers);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "text/event-stream"), headers);
+    char stream[2048];
+    wait_runtime_event(fd, "\ndata:\n\n", stream);
+
+    char previous_event_id[64] = "";
+    for (unsigned i = 0; i < sizeof(s_malformed_runtime_tokens) / sizeof(s_malformed_runtime_tokens[0]); ++i) {
+        TEST_ASSERT_EQUAL_MESSAGE(ESP_ERR_INVALID_ARG,
+                                  esp_mcp_mgr_set_server_bearer_token(s_mgr, s_malformed_runtime_tokens[i].token),
+                                  s_malformed_runtime_tokens[i].description);
+        expect_tcp_head(port, INITIAL_AUTH, "204 No Content");
+        expect_tcp_tools_list(port, INITIAL_AUTH, sid, 200 + i);
+
+        char marker[32], event_data[100];
+        snprintf(marker, sizeof(marker), "token-syntax-%u", i);
+        snprintf(event_data, sizeof(event_data), "data: {\"jsonrpc\":\"2.0\",\"method\":\"%s\"}\n", marker);
+        emit_runtime_event(sid, marker);
+        wait_runtime_event(fd, event_data, stream);
+        const char *id = strstr(stream, "id: ");
+        TEST_ASSERT_NOT_NULL(id);
+        char event_id[64];
+        TEST_ASSERT_EQUAL_INT(1, sscanf(id, "id: %63s", event_id));
+        TEST_ASSERT_TRUE(strcmp(previous_event_id, event_id) != 0);
+        strcpy(previous_event_id, event_id);
+    }
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_set_server_bearer_token(s_mgr, ROTATED_TOKEN));
+
+    finish_maintenance_stream(fd, sid, &probe);
+    retry_maintenance_update(false, ROTATED_TOKEN);
+    s_maintenance_probe = NULL;
+    vSemaphoreDelete(probe.native_complete_done);
+    vSemaphoreDelete(probe.allow_complete_return);
+    stop_real_httpd_server();
+}
+
+static void count_custom_release(void *ctx)
+{
+    atomic_fetch_add((atomic_uint *)ctx, 1);
+}
+
+static esp_err_t maintenance_custom_open(httpd_handle_t server, int fd)
+{
+    esp_err_t ret = test_custom_transport_open_fn(server, fd);
+    maintenance_probe_t *probe = s_maintenance_probe;
+    if (ret == ESP_OK && probe && atomic_exchange(&probe->track_next_connection, false)) {
+        httpd_sess_set_ctx(server, fd, &probe->user_releases, count_custom_release);
+        httpd_sess_set_transport_ctx(server, fd, &probe->transport_releases, count_custom_release);
+    }
+    return ret;
+}
+
+static void maintenance_custom_close(httpd_handle_t server, int fd)
+{
+    maintenance_probe_t *probe = s_maintenance_probe;
+    if (probe && httpd_sess_get_transport_ctx(server, fd) == &probe->transport_releases) {
+        probe->contexts_preserved = httpd_sess_get_ctx(server, fd) == &probe->user_releases &&
+                                    probe->user_releases == 0 && probe->transport_releases == 0;
+        probe->custom_closes++;
+    }
+    close(fd);
+}
+
+static void verify_maintenance_busy(maintenance_entry_t entry)
+{
+    bool custom = entry == MAINT_LEGACY_GET;
+    uint16_t port = custom ? start_real_httpd_server_ex(maintenance_custom_open, maintenance_custom_close)
+                    : start_real_httpd_server();
+    char sid[64] = {0};
+    if (entry != MAINT_POST) {
+        initialize_tcp_session(port, INITIAL_AUTH, sid);
+    }
+
+    maintenance_probe_t probe = {.check_busy = true, .fail_notification = custom, .track_next_connection = custom};
+    s_maintenance_probe = &probe;
+    int fd = connect_maintenance_stream(port, entry, INITIAL_AUTH, sid[0] ? sid : NULL, NULL);
+    char headers[1024];
+    TEST_ASSERT_TRUE(tcp_read_headers_exact(fd, headers, sizeof(headers), 2000) > 0);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "text/event-stream"), headers);
+    if (entry == MAINT_POST) {
+        read_runtime_session_id(headers, sid);
+        notify_tcp_session_initialized(port, INITIAL_AUTH, sid);
+    }
+    assert_reserved_update_results(&probe);
+
+    char stream[2048];
+    emit_runtime_event(sid, "cursor-event");
+    wait_runtime_event(fd, "cursor-event", stream);
+    const char *id = strstr(stream, "id: ");
+    TEST_ASSERT_NOT_NULL(id);
+    char cursor[64];
+    TEST_ASSERT_EQUAL_INT(1, sscanf(id, "id: %63s", cursor));
+
+    expect_busy_update(s_entry_names[entry]);
+    esp_err_t same_result = strlen(CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN) > ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN
+                            ? ESP_ERR_INVALID_SIZE : ESP_OK;
+    TEST_ASSERT_EQUAL(same_result,
+                      esp_mcp_mgr_set_server_bearer_token(s_mgr, CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN));
+#if CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG,
+                      esp_mcp_mgr_set_server_bearer_token(s_mgr, CONFIG_MCP_HTTP_AUTH_LOW_SCOPE_TOKEN));
+#endif
+
+    expect_tcp_head(port, INITIAL_AUTH, "204 No Content");
+    expect_tcp_head(port, ROTATED_AUTH, "403 Forbidden");
+    int other = send_runtime_request(port, "POST", INITIAL_AUTH, sid, NULL, s_runtime_tools, headers);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "200 OK"), headers);
+    wait_runtime_event(other, "ping_tool", stream);
+    close(other);
+    if (custom) {
+        unsigned attempts = probe.begin_attempts;
+        other = connect_loopback(port);
+        write_runtime_request(other, port, "/mcp_sse", "POST", "application/json",
+                              INITIAL_AUTH, sid, NULL, "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/list\"}");
+        TEST_ASSERT_TRUE(tcp_read_headers_exact(other, headers, sizeof(headers), 2000) > 0);
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "202 Accepted"), headers);
+        close(other);
+        wait_runtime_event(fd, "ping_tool", stream);
+        TEST_ASSERT_EQUAL_UINT(attempts, probe.begin_attempts);
+    }
+    if (entry == MAINT_GET) {
+        esp_mcp_t *other_engine = NULL;
+        esp_mcp_mgr_handle_t other_mgr = 0;
+        uint16_t other_port = start_other_runtime_instance(&other_engine, &other_mgr);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(other_mgr, "other-maintenance"));
+        expect_tcp_head(other_port, "Bearer other-maintenance", "204 No Content");
+        TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(other_mgr));
+        stop_other_runtime_instance(other_engine, other_mgr);
+    }
+    emit_runtime_event(sid, "maintenance-replay");
+    wait_runtime_event(fd, "maintenance-replay", stream);
+
+    finish_maintenance_stream(fd, sid, &probe);
+    maintenance_probe_t replay_probe = {0};
+    if (entry == MAINT_GET) {
+        s_maintenance_probe = &replay_probe;
+        int replay = connect_maintenance_stream(port, entry, INITIAL_AUTH, sid, cursor);
+        TEST_ASSERT_TRUE(tcp_read_headers_exact(replay, headers, sizeof(headers), 2000) > 0);
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "text/event-stream"), headers);
+        wait_runtime_event(replay, "maintenance-replay", stream);
+        finish_maintenance_stream(replay, sid, &replay_probe);
+    }
+
+    bool clear = entry == MAINT_POST;
+    retry_maintenance_update(clear, ROTATED_TOKEN);
+    TEST_ASSERT_EQUAL_UINT(probe.begins, probe.completes);
+    TEST_ASSERT_EQUAL_UINT(0, probe.close_submissions);
+    expect_tcp_head(port, INITIAL_AUTH, "403 Forbidden");
+    if (clear) {
+        TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
+        expect_tcp_head(port, ROTATED_AUTH, "403 Forbidden");
+        TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, ROTATED_TOKEN));
+    }
+    expect_tcp_head(port, ROTATED_AUTH, "204 No Content");
+    close(send_runtime_request(port, "GET", ROTATED_AUTH, sid, cursor, NULL, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "404 Not Found"), headers);
+
+    if (custom) {
+        TEST_ASSERT_TRUE(probe.contexts_preserved);
+        TEST_ASSERT_EQUAL_UINT(1, probe.custom_closes);
+        TEST_ASSERT_EQUAL_UINT(1, probe.user_releases);
+        TEST_ASSERT_EQUAL_UINT(1, probe.transport_releases);
+    }
+    s_maintenance_probe = NULL;
+    vSemaphoreDelete(probe.native_complete_done);
+    vSemaphoreDelete(probe.allow_complete_return);
+    if (entry == MAINT_GET) {
+        TEST_ASSERT_EQUAL_UINT(1, replay_probe.completes);
+        vSemaphoreDelete(replay_probe.native_complete_done);
+        vSemaphoreDelete(replay_probe.allow_complete_return);
+
+        initialize_tcp_session(port, ROTATED_AUTH, sid);
+        maintenance_probe_t new_probe = {0};
+        s_maintenance_probe = &new_probe;
+        int next = connect_maintenance_stream(port, entry, ROTATED_AUTH, sid, cursor);
+        TEST_ASSERT_TRUE(tcp_read_headers_exact(next, headers, sizeof(headers), 2000) > 0);
+        TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, ROTATED_TOKEN));
+        emit_runtime_event(sid, "new-generation");
+        wait_runtime_event(next, "new-generation", stream);
+        TEST_ASSERT_NULL(strstr(stream, "maintenance-replay"));
+        finish_maintenance_stream(next, sid, &new_probe);
+        retry_maintenance_update(true, NULL);
+        s_maintenance_probe = NULL;
+        vSemaphoreDelete(new_probe.native_complete_done);
+        vSemaphoreDelete(new_probe.allow_complete_return);
+    }
+    stop_real_httpd_server();
+}
+
+static void test_maintenance_waits_for_all_sse_entries(void)
+{
+    verify_maintenance_busy(MAINT_GET);
+    verify_maintenance_busy(MAINT_LEGACY_GET);
+    verify_maintenance_busy(MAINT_POST);
+}
+
+static void test_maintenance_commit_precedes_old_sse_reservation(void)
+{
+    uint16_t port = start_real_httpd_server();
+    for (maintenance_entry_t entry = MAINT_GET; entry <= MAINT_POST; ++entry) {
+        TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, "old-fixture"));
+        char headers[1024];
+        int peer = send_runtime_request(port, "HEAD", "Bearer old-fixture", NULL, NULL, NULL, headers);
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "204 No Content"), headers);
+        maintenance_probe_t probe = {0};
+        s_maintenance_probe = &probe;
+        s_injected_update_result = ESP_FAIL;
+        s_rotate_on_protocol_header = ROTATED_TOKEN;
+        int fd = connect_maintenance_stream(port, entry, "Bearer old-fixture", NULL, NULL);
+        TEST_ASSERT_TRUE(tcp_read_headers_exact(fd, headers, sizeof(headers), 2000) > 0);
+        close(fd);
+        s_maintenance_probe = NULL;
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "403 Forbidden"), headers);
+        TEST_ASSERT_EQUAL(ESP_OK, s_injected_update_result);
+        TEST_ASSERT_EQUAL_UINT(0, probe.begin_attempts);
+        write_runtime_request(peer, port, "/mcp", "HEAD", "application/json", ROTATED_AUTH, NULL, NULL, NULL);
+        TEST_ASSERT_TRUE(tcp_read_headers_exact(peer, headers, sizeof(headers), 2000) > 0);
+        TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "204 No Content"), headers);
+        close(peer);
+        printf("Maintenance committed first (%s): old snapshot skipped native begin\n", s_entry_names[entry]);
+    }
+    stop_real_httpd_server();
+}
+
+static void test_maintenance_releases_failed_sse_reservations(void)
+{
+    for (maintenance_entry_t entry = MAINT_GET; entry <= MAINT_POST; ++entry) {
+        uint16_t port = start_real_httpd_server();
+        for (unsigned fail_task = 0; fail_task <= 1; ++fail_task) {
+            TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, "old-fixture"));
+            char sid[64] = {0};
+            if (entry != MAINT_POST) {
+                initialize_tcp_session(port, "Bearer old-fixture", sid);
+            }
+            maintenance_probe_t probe = {.check_busy = true, .fail_begin = !fail_task, .fail_task = fail_task};
+            s_maintenance_probe = &probe;
+            int fd = connect_maintenance_stream(port, entry, "Bearer old-fixture", sid[0] ? sid : NULL, NULL);
+            char response[1024] = {0};
+            bool disconnected = false;
+            tcp_read_until_close(fd, response, sizeof(response), 2500, &disconnected, NULL);
+            close(fd);
+            s_maintenance_probe = NULL;
+
+            TEST_ASSERT_TRUE(disconnected);
+            if (!fail_task) {
+                TEST_ASSERT_NOT_NULL_MESSAGE(strstr(response, "503 Service Unavailable"), response);
+            }
+            assert_reserved_update_results(&probe);
+            TEST_ASSERT_EQUAL_UINT(1, probe.begin_attempts);
+            TEST_ASSERT_EQUAL_UINT(fail_task, probe.begins);
+            TEST_ASSERT_EQUAL_UINT(fail_task, probe.completes);
+            TEST_ASSERT_EQUAL_UINT(0, probe.close_submissions);
+            TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, ROTATED_TOKEN));
+            expect_tcp_head(port, ROTATED_AUTH, "204 No Content");
+            printf("Maintenance rollback (%s, %s): begin=%u complete=%u\n", s_entry_names[entry],
+                   fail_task ? "task failure" : "begin failure", atomic_load(&probe.begins),
+                   atomic_load(&probe.completes));
+        }
+        stop_real_httpd_server();
+    }
+}
+
+static void count_listener_release(void *arg)
+{
+    unsigned *releases = arg;
+    (*releases)++;
+}
+
+static void test_stop_retries_after_async_timeout_and_listener_failure(void)
+{
+    unsigned releases = 0;
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.global_user_ctx = &releases;
+    config.global_user_ctx_free_fn = count_listener_release;
+    TEST_ASSERT_EQUAL(ESP_OK, try_start_real_httpd_server(&config));
+    char sid[64];
+    initialize_tcp_session(config.server_port, INITIAL_AUTH, sid);
+    char headers[1024];
+    int fd = send_runtime_request(config.server_port, "GET", INITIAL_AUTH, sid, NULL, NULL, headers);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "text/event-stream"), headers);
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_deinit(s_mgr));
+    /* Resource broadcasts traverse the retained engine binding and reach the open stream. */
+    esp_mcp_resource_t *resource = esp_mcp_resource_create("test://binding", "binding", NULL, NULL, NULL, NULL, NULL);
+    TEST_ASSERT_NOT_NULL(resource);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_add_resource(s_engine, resource));
+    char stream[2048];
+    wait_runtime_event(fd, "notifications/resources/list_changed", stream);
+
+    s_async_completing = xSemaphoreCreateBinary();
+    s_allow_async_complete = xSemaphoreCreateBinary();
+    TEST_ASSERT_NOT_NULL(s_async_completing);
+    TEST_ASSERT_NOT_NULL(s_allow_async_complete);
+    TEST_ASSERT_EQUAL(ESP_ERR_TIMEOUT, esp_mcp_mgr_stop(s_mgr));
+    TEST_ASSERT_EQUAL(pdTRUE, xSemaphoreTake(s_async_completing, 0));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_deinit(s_mgr));
+    TEST_ASSERT_EQUAL_UINT(0, releases);
+
+    xSemaphoreGive(s_allow_async_complete);
+    s_fail_next_httpd_stop = true;
+    TEST_ASSERT_EQUAL(ESP_FAIL, esp_mcp_mgr_stop(s_mgr));
+    TEST_ASSERT_EQUAL_UINT(0, releases);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_deinit(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_stop(s_mgr));
+    TEST_ASSERT_EQUAL_UINT(1, releases);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_stop(s_mgr));
+    close(fd);
+    stop_real_httpd_server();
+    TEST_ASSERT_EQUAL_UINT(1, releases);
+    vSemaphoreDelete(s_allow_async_complete);
+    vSemaphoreDelete(s_async_completing);
+    s_allow_async_complete = NULL;
+    s_async_completing = NULL;
+}
+#endif
+#endif
+
 void app_main(void)
 {
     /* Ignore SIGPIPE so client sends on closed test sockets yield EPIPE and a
@@ -3165,16 +4254,45 @@ void app_main(void)
         RUN_TEST(test_negative_self_check);
         exit(UNITY_END() == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
     }
-    RUN_TEST(test_bearer_rejection_matrix_and_zero_side_effects);
-    RUN_TEST(test_rejected_requests_do_not_renew_session_ttl);
-    RUN_TEST(test_valid_requests_and_public_routes_work);
-    RUN_TEST(test_real_httpd_reject_close_concurrent_clients);
-    RUN_TEST(test_real_httpd_post_unread_body_closes_without_stalling);
-    RUN_TEST(test_real_httpd_head_rejection_zero_body_and_keepalive_reuse);
-    RUN_TEST(test_real_httpd_head_send_failure);
-    RUN_TEST(test_real_httpd_head_rejection_header_quota);
-    RUN_TEST(test_real_httpd_preserves_caller_tcp_nodelay);
-    RUN_TEST(test_real_httpd_custom_transport_close_fn_sends_trailer);
+    RUN_TEST(test_runtime_token_auth_and_session_atomicity);
+#if CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE
+    RUN_TEST(test_runtime_rejects_reserved_scope_token);
+#endif
+    RUN_TEST(test_admitted_initialize_cleans_transient_session);
+    RUN_TEST(test_admitted_initialize_cleans_session_retired_during_body_read);
+    RUN_TEST(test_sync_validator_cannot_rotate_bearer_token);
+    RUN_TEST(test_sync_validator_cannot_clear_bearer_token);
+    RUN_TEST(test_runtime_updates_remove_subscriptions_without_allocating);
+    RUN_TEST(test_running_instances_use_separate_tokens);
+#if !CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE
+    RUN_TEST(test_runtime_token_rejects_malformed_syntax);
+#endif
+    RUN_TEST(test_runtime_token_rotates_with_valid_syntax);
+#if CONFIG_MCP_HTTP_SSE_ENABLE
+    RUN_TEST(test_runtime_token_checks_syntax_before_sse_busy);
+    RUN_TEST(test_maintenance_waits_for_all_sse_entries);
+    RUN_TEST(test_maintenance_commit_precedes_old_sse_reservation);
+    RUN_TEST(test_maintenance_releases_failed_sse_reservations);
+    RUN_TEST(test_stop_retries_after_async_timeout_and_listener_failure);
+#endif
+    /* The original suite uses the short default credential and legacy SSE URI. */
+#if CONFIG_MCP_HTTP_SSE_ENABLE
+    const bool legacy_routes_enabled = true;
+#else
+    const bool legacy_routes_enabled = false;
+#endif
+    if (legacy_routes_enabled && strcmp(INITIAL_AUTH, "Bearer test-valid-token") == 0) {
+        RUN_TEST(test_bearer_rejection_matrix_and_zero_side_effects);
+        RUN_TEST(test_rejected_requests_do_not_renew_session_ttl);
+        RUN_TEST(test_valid_requests_and_public_routes_work);
+        RUN_TEST(test_real_httpd_reject_close_concurrent_clients);
+        RUN_TEST(test_real_httpd_post_unread_body_closes_without_stalling);
+        RUN_TEST(test_real_httpd_head_rejection_zero_body_and_keepalive_reuse);
+        RUN_TEST(test_real_httpd_head_send_failure);
+        RUN_TEST(test_real_httpd_head_rejection_header_quota);
+        RUN_TEST(test_real_httpd_preserves_caller_tcp_nodelay);
+        RUN_TEST(test_real_httpd_custom_transport_close_fn_sends_trailer);
+    }
 #elif CONFIG_MCP_HTTP_AUTH_ENABLE && CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_SIGNATURE
     RUN_TEST(test_jwt_rejection_short_circuit_and_valid_jwt);
 #elif CONFIG_MCP_HTTP_AUTH_ENABLE && CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE && CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_SIGNATURE

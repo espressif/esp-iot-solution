@@ -37,6 +37,11 @@ esp_err_t esp_mcp_http_client_set_sse_event_callback(esp_mcp_transport_handle_t 
                                                      void *user_ctx);
 #endif
 
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+esp_err_t esp_mcp_http_server_set_bearer_token(esp_mcp_transport_handle_t handle, const char *token);
+esp_err_t esp_mcp_http_server_clear_bearer_token(esp_mcp_transport_handle_t handle);
+#endif
+
 typedef enum {
     ESP_MCP_POST_INIT = 0,
     ESP_MCP_POST_TOOLS_LIST,
@@ -113,6 +118,22 @@ static bool esp_mcp_mgr_uses_builtin_http_client_transport(const esp_mcp_mgr_t *
            mcp_ctx->config.transport.start == esp_mcp_transport_http_client.start &&
            mcp_ctx->config.transport.request == esp_mcp_transport_http_client.request &&
            mcp_ctx->config.transport.open_stream == esp_mcp_transport_http_client.open_stream;
+#else
+    (void)mcp_ctx;
+    return false;
+#endif
+}
+
+static bool esp_mcp_mgr_uses_builtin_http_server_transport(const esp_mcp_mgr_t *mcp_ctx)
+{
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+    return mcp_ctx &&
+           mcp_ctx->config.transport.init == esp_mcp_transport_http_server.init &&
+           mcp_ctx->config.transport.deinit == esp_mcp_transport_http_server.deinit &&
+           mcp_ctx->config.transport.start == esp_mcp_transport_http_server.start &&
+           mcp_ctx->config.transport.stop == esp_mcp_transport_http_server.stop &&
+           mcp_ctx->config.transport.register_endpoint == esp_mcp_transport_http_server.register_endpoint &&
+           mcp_ctx->config.transport.unregister_endpoint == esp_mcp_transport_http_server.unregister_endpoint;
 #else
     (void)mcp_ctx;
     return false;
@@ -523,14 +544,19 @@ esp_err_t esp_mcp_mgr_deinit(esp_mcp_mgr_handle_t handle)
     esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
     ESP_RETURN_ON_FALSE(mcp_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid MCP handle");
 
-    esp_mcp_mgr_detach_engine_if_bound(mcp_ctx);
-
     const esp_mcp_transport_t *transport = &mcp_ctx->config.transport;
+    bool builtin_http_server = esp_mcp_mgr_uses_builtin_http_server_transport(mcp_ctx);
+    if (builtin_http_server) {
+        esp_err_t ret = transport->deinit(mcp_ctx->transport_handle);
+        ESP_RETURN_ON_ERROR(ret, TAG, "HTTP server deinit failed");
+    }
+
+    esp_mcp_mgr_detach_engine_if_bound(mcp_ctx);
     if (transport->delete_config) {
         transport->delete_config(mcp_ctx->transport_config);
     }
 
-    if (transport->deinit) {
+    if (!builtin_http_server && transport->deinit) {
         transport->deinit(mcp_ctx->transport_handle);
     }
 
@@ -1423,6 +1449,34 @@ esp_err_t esp_mcp_mgr_set_bearer_token(esp_mcp_mgr_handle_t handle, const char *
 #endif
 }
 
+esp_err_t esp_mcp_mgr_set_server_bearer_token(esp_mcp_mgr_handle_t handle, const char *bearer_token)
+{
+    esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
+    ESP_RETURN_ON_FALSE(mcp_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid MCP handle");
+    ESP_RETURN_ON_FALSE(bearer_token && bearer_token[0] != '\0',
+                        ESP_ERR_INVALID_ARG, TAG, "Invalid bearer token");
+    ESP_RETURN_ON_FALSE(esp_mcp_mgr_uses_builtin_http_server_transport(mcp_ctx),
+                        ESP_ERR_NOT_SUPPORTED, TAG, "HTTP server transport not active");
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+    return esp_mcp_http_server_set_bearer_token(mcp_ctx->transport_handle, bearer_token);
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t esp_mcp_mgr_clear_server_bearer_token(esp_mcp_mgr_handle_t handle)
+{
+    esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
+    ESP_RETURN_ON_FALSE(mcp_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid MCP handle");
+    ESP_RETURN_ON_FALSE(esp_mcp_mgr_uses_builtin_http_server_transport(mcp_ctx),
+                        ESP_ERR_NOT_SUPPORTED, TAG, "HTTP server transport not active");
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+    return esp_mcp_http_server_clear_bearer_token(mcp_ctx->transport_handle);
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
 esp_err_t esp_mcp_mgr_set_auth_callback(esp_mcp_mgr_handle_t handle,
                                         esp_mcp_mgr_auth_cb_t cb,
                                         void *user_ctx)
@@ -1498,6 +1552,16 @@ esp_err_t esp_mcp_mgr_set_request_context(esp_mcp_mgr_handle_t handle,
     ESP_RETURN_ON_FALSE(engine, ESP_ERR_INVALID_STATE, TAG, "MCP instance not configured");
     return esp_mcp_set_request_context(engine, session_id, auth_subject, is_authenticated);
 }
+
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER && CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+bool esp_mcp_mgr_engine_locked_by_current_task(esp_mcp_mgr_handle_t handle)
+{
+    esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
+    esp_mcp_t *engine = mcp_ctx->config.instance;
+    TaskHandle_t owner = engine && engine->mutex ? xSemaphoreGetMutexHolder(engine->mutex) : NULL;
+    return owner && owner == xTaskGetCurrentTaskHandle();
+}
+#endif
 
 esp_err_t esp_mcp_mgr_clear_session_state(esp_mcp_mgr_handle_t handle, const char *session_id)
 {

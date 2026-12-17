@@ -2,6 +2,12 @@ idf_component_register(SRCS "test_mcp_http_auth.c"
                        PRIV_REQUIRES mcp-c-sdk esp_http_server esp_event unity)
 
 set(WRAPPED_SYMS
+    malloc
+    calloc
+    realloc
+    strdup
+    strndup
+    esp_mcp_mgr_emit_message
     httpd_start
     httpd_stop
     httpd_register_uri_handler
@@ -23,6 +29,7 @@ set(WRAPPED_SYMS
     httpd_req_async_handler_complete
     httpd_req_to_sockfd
     httpd_sess_trigger_close
+    xTaskCreatePinnedToCore
     esp_fill_random
     esp_mcp_mgr_req_handle
     esp_mcp_mgr_set_request_context
