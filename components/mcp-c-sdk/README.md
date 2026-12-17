@@ -539,6 +539,22 @@ If other sessions must keep progressing while the event queue is full, disable b
 - **SSE response headers on ESP-IDF v5.4.2.** Response headers may be incorrect on `GET /mcp`, legacy `GET /mcp_sse`, and `POST /mcp` with an SSE-only `initialize` request, so prefer ESP-IDF v6.1 for SSE or disable `CONFIG_MCP_HTTP_SSE_ENABLE` for JSON-only operation.
 - **Maintenance rotation validation.** On an ESP32-C3 without PSRAM running ESP-IDF v6.1, maintenance rotation passed 10 of 10 device rounds with SSE enabled and plaintext HTTP over default TCP on the device's loopback interface, with real Wi-Fi round-trip latency, TLS, ESP-IDF v5.4.2, device custom transports, scope-enabled authentication, JWT, auth-off, and SSE-off outside the device test scope.
 
+#### HTTPS listener
+
+Use `esp_mcp_mgr_set_http_listener()` from `esp_mcp_http_listener.h` after manager init and before the first start. Keep the built-in HTTP server transport and pass an `httpd_config_t` to manager init. The paired start callback receives its minimum URI capacity and returns a dedicated HTTPD handle. An HTTPS backend creates a fresh `HTTPD_SSL_CONFIG_DEFAULT()` on every start and uses `httpd_ssl_start()` and `httpd_ssl_stop()`. The application declares its own `esp_https_server` dependency and keeps the PEM and context valid through manager deinit.
+
+Set the listener's HTTPS flag and disable `CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE`. Configuration returns `ESP_ERR_NOT_SUPPORTED` when HTTPS and metadata are both enabled. The HTTPS Bearer challenge omits `resource_metadata`. The supported example profile uses JSON with a preconfigured Bearer token and `CONFIG_MCP_HTTP_SSE_ENABLE` disabled. The SDK still manages instance authentication, sessions and maintenance rotation.
+
+Use static routes with the opt-in listener. In one application control flow, isolate the new listener from all request sources before start. This includes all interfaces, IPv6, loopback clients and direct application dispatch. Keep it isolated until the SDK has installed global routes and the application has completed all endpoint changes. Publish only after all required routes are installed. After publication, change routes by stopping successfully, restoring isolation and starting a new listener. The SDK relies on the application to keep this isolation window.
+
+If route setup fails, keep the listener isolated and unpublished. Stop before restarting. A failed backend stop leaves the original handle valid for retry under the callback contract. Keep the manager, engine and listener context alive until stop succeeds. The SDK drain timeout covers work before the backend stop call. ESP-IDF can block independently while stopping its listener.
+
+On stock ESP-IDF v5.4 through v5.4.3, v5.5 through v5.5.3, and v6.0, `httpd_ssl_start()` may leave TLS allocations behind if the underlying HTTP server fails to start after the TLS context is created. No usable listener handle is returned. Keep the listener isolated and unpublished. For in-process startup retries, use a backend with TLS start-failure cleanup. The first fixed releases in the affected series are v5.4.4, v5.5.4, and v6.0.1.
+
+On stock ESP-IDF v5.4 through v5.4.5, v5.5 through v5.5.5, and v6.0 through v6.0.2, failing to allocate the URI copy during route registration can leave a stale route slot. Keep the listener isolated and unpublished. Ordinary stop or retry may fail to recover it. Rollback after exhausting handler slots covers a separate path.
+
+The [HTTPS example](../../examples/mcp/mcp_https_server/README.md) shows certificate configuration and a client request sequence.
+
 ### Custom Transport
 
 The SDK supports custom transport implementations via the transport vtable `esp_mcp_transport_t`

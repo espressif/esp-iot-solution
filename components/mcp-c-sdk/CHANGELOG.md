@@ -4,6 +4,7 @@
 
 ### Added
 
+- Add opt-in paired listener callbacks for the built-in MCP HTTP transport and an ESP32-C3 example using the ESP-IDF HTTPS server with JSON and preconfigured Bearer authentication.
 - Add per-instance runtime maintenance rotation for the built-in HTTP server's non-JWT Bearer token. Set and clear can change the credential only when no SDK SSE request is reserved, active, or still being handed back to HTTPD. While SSE is busy, a change returns `ESP_ERR_INVALID_STATE`, leaves the current credential, sessions, replay history and stream state intact, and must be retried by the application. Setting the same valid value or repeating a clear has no effect when the instance's lifecycle state permits the call. A successful change invalidates prior sessions and replay history. Clients using those sessions must initialize again. Already authorized ordinary requests may finish.
 
 ### Fixed

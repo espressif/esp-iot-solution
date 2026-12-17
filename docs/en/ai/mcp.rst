@@ -13,6 +13,8 @@ Examples
 
 1. MCP Server Example: :example:`mcp/mcp_server`. Runs an MCP server on ESP32 over HTTP, exposing JSON-RPC tools for simple device controls (volume, brightness, theme, HSV/RGB color).
 
+   The :example:`mcp/mcp_https_server` example uses application-managed TLS on ESP32-C3 with JSON Streamable HTTP and a preconfigured Bearer token.
+
 2. MCP Client Example: :example:`mcp/mcp_client`. Runs an MCP client on ESP32 over HTTP, accessing a remote MCP server.
 
 API Reference
