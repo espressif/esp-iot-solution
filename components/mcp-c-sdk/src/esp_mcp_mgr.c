@@ -24,6 +24,7 @@
 #include "esp_mcp_item.h"
 #include "esp_mcp_priv.h"
 #include "esp_mcp_error.h"
+#include "esp_mcp_http_listener.h"
 
 static const char *TAG = "esp_mcp_mgr";
 
@@ -38,6 +39,10 @@ esp_err_t esp_mcp_http_client_set_sse_event_callback(esp_mcp_transport_handle_t 
 #endif
 
 #if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+esp_err_t esp_mcp_http_server_set_listener(esp_mcp_transport_handle_t handle,
+                                           esp_mcp_http_listener_start_t start,
+                                           esp_mcp_http_listener_stop_t stop,
+                                           void *ctx, bool https);
 esp_err_t esp_mcp_http_server_set_bearer_token(esp_mcp_transport_handle_t handle, const char *token);
 esp_err_t esp_mcp_http_server_clear_bearer_token(esp_mcp_transport_handle_t handle);
 #endif
@@ -65,6 +70,7 @@ typedef struct esp_mcp_mgr_s {
     esp_mcp_mgr_config_t config;                    /*!< MCP configuration */
     void *transport_config;                         /*!< MCP transport configuration pointer */
     esp_mcp_transport_handle_t transport_handle;    /*!< MCP transport handle */
+    esp_err_t (*rollback_listener_endpoint)(struct esp_mcp_mgr_s *mgr, const char *ep_name);
 
     SLIST_HEAD(ep_table_t, esp_mcp_mgr_ep) endpoints;   /*!< Endpoint list head */
     SemaphoreHandle_t endpoints_mutex;              /*!< Mutex to protect endpoints list */
@@ -185,6 +191,16 @@ static esp_err_t esp_mcp_mgr_new(esp_mcp_mgr_t **mcp_ctx)
     return ESP_OK;
 }
 
+static void esp_mcp_mgr_clear_endpoints(esp_mcp_mgr_t *mcp_ctx)
+{
+    esp_mcp_mgr_ep_t *ep, *ep_next;
+    SLIST_FOREACH_SAFE(ep, &mcp_ctx->endpoints, next, ep_next) {
+        SLIST_REMOVE_HEAD(&mcp_ctx->endpoints, next);
+        free((void *)ep->ep_name);
+        free(ep);
+    }
+}
+
 static esp_err_t esp_mcp_mgr_delete(esp_mcp_mgr_t *mcp_ctx)
 {
     ESP_RETURN_ON_FALSE(mcp_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid arguments");
@@ -194,16 +210,7 @@ static esp_err_t esp_mcp_mgr_delete(esp_mcp_mgr_t *mcp_ctx)
         if (ep_locked != pdTRUE) {
             ESP_LOGE(TAG, "Failed to acquire endpoints mutex for cleanup, forcing cleanup");
         }
-        esp_mcp_mgr_ep_t *ep, *ep_next;
-        SLIST_FOREACH_SAFE(ep, &mcp_ctx->endpoints, next, ep_next) {
-            SLIST_REMOVE(&mcp_ctx->endpoints, ep, esp_mcp_mgr_ep, next);
-            if (ep) {
-                if (ep->ep_name) {
-                    free((void *)ep->ep_name);
-                }
-                free(ep);
-            }
-        }
+        esp_mcp_mgr_clear_endpoints(mcp_ctx);
         if (ep_locked == pdTRUE) {
             xSemaphoreGive(mcp_ctx->endpoints_mutex);
         }
@@ -581,7 +588,13 @@ esp_err_t esp_mcp_mgr_stop(esp_mcp_mgr_handle_t handle)
 
     const esp_mcp_transport_t *transport = &mcp_ctx->config.transport;
 
-    return transport->stop(mcp_ctx->transport_handle);
+    esp_err_t ret = transport->stop(mcp_ctx->transport_handle);
+    if (ret == ESP_OK && mcp_ctx->rollback_listener_endpoint) {
+        xSemaphoreTake(mcp_ctx->endpoints_mutex, portMAX_DELAY);
+        esp_mcp_mgr_clear_endpoints(mcp_ctx);
+        xSemaphoreGive(mcp_ctx->endpoints_mutex);
+    }
+    return ret;
 }
 
 esp_err_t esp_mcp_mgr_register_endpoint(esp_mcp_mgr_handle_t handle, const char *ep_name, void *priv_data)
@@ -594,7 +607,11 @@ esp_err_t esp_mcp_mgr_register_endpoint(esp_mcp_mgr_handle_t handle, const char 
 
     const esp_mcp_transport_t *transport = &mcp_ctx->config.transport;
 
-    return transport->register_endpoint(mcp_ctx->transport_handle, ep_name, priv_data);
+    ret = transport->register_endpoint(mcp_ctx->transport_handle, ep_name, priv_data);
+    if (ret != ESP_OK && mcp_ctx->rollback_listener_endpoint) {
+        (void)mcp_ctx->rollback_listener_endpoint(mcp_ctx, ep_name);
+    }
+    return ret;
 }
 
 esp_err_t esp_mcp_mgr_unregister_endpoint(esp_mcp_mgr_handle_t handle, const char *ep_name)
@@ -602,10 +619,18 @@ esp_err_t esp_mcp_mgr_unregister_endpoint(esp_mcp_mgr_handle_t handle, const cha
     esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
     ESP_RETURN_ON_FALSE(mcp_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid MCP handle");
 
+    const esp_mcp_transport_t *transport = &mcp_ctx->config.transport;
+    if (mcp_ctx->rollback_listener_endpoint) {
+        ESP_RETURN_ON_FALSE(ep_name, ESP_ERR_INVALID_ARG, TAG, "Invalid endpoint name");
+        ESP_RETURN_ON_FALSE(esp_mcp_mgr_search_endpoint(mcp_ctx, ep_name),
+                            ESP_ERR_NOT_FOUND, TAG, "Endpoint %s not found", ep_name);
+        esp_err_t ret = transport->unregister_endpoint(mcp_ctx->transport_handle, ep_name);
+        ESP_RETURN_ON_ERROR(ret, TAG, "Failed to unregister endpoint");
+        return esp_mcp_mgr_remove_endpoint_internal(mcp_ctx, ep_name);
+    }
+
     esp_err_t ret = esp_mcp_mgr_remove_endpoint_internal(mcp_ctx, ep_name);
     ESP_RETURN_ON_ERROR(ret, TAG, "Failed to remove endpoint: %s", esp_err_to_name(ret));
-
-    const esp_mcp_transport_t *transport = &mcp_ctx->config.transport;
 
     return transport->unregister_endpoint(mcp_ctx->transport_handle, ep_name);
 }
@@ -1445,6 +1470,29 @@ esp_err_t esp_mcp_mgr_set_bearer_token(esp_mcp_mgr_handle_t handle, const char *
     return esp_mcp_http_client_set_bearer_token(mcp_ctx->transport_handle, bearer_token);
 #else
     (void)bearer_token;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t esp_mcp_mgr_set_http_listener(esp_mcp_mgr_handle_t handle,
+                                        esp_mcp_http_listener_start_t start,
+                                        esp_mcp_http_listener_stop_t stop,
+                                        void *ctx, bool https)
+{
+    esp_mcp_mgr_t *mcp_ctx = (esp_mcp_mgr_t *)handle;
+    ESP_RETURN_ON_FALSE(mcp_ctx && start && stop, ESP_ERR_INVALID_ARG, TAG, "Invalid HTTP listener");
+    ESP_RETURN_ON_FALSE(esp_mcp_mgr_uses_builtin_http_server_transport(mcp_ctx),
+                        ESP_ERR_NOT_SUPPORTED, TAG, "HTTP server transport not active");
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+    esp_err_t ret = esp_mcp_http_server_set_listener(mcp_ctx->transport_handle, start, stop, ctx, https);
+    if (ret == ESP_OK) {
+        // Only applications configuring a listener need this rollback from register.
+        mcp_ctx->rollback_listener_endpoint = esp_mcp_mgr_remove_endpoint_internal;
+    }
+    return ret;
+#else
+    (void)ctx;
+    (void)https;
     return ESP_ERR_NOT_SUPPORTED;
 #endif
 }
