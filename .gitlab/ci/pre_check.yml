@@ -35,7 +35,7 @@ check_mcp_c_sdk_host:
     - |
       set -euo pipefail
       auth_app="$(pwd)/components/mcp-c-sdk/test_apps/host_http_auth"
-      for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off long_bearer sse_off; do
+      for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off long_bearer sse_off listener_https; do
         build_dir="${auth_app}/build/${cfg}"
         if [ "${cfg}" = "bearer_scope" ]; then
           defaults="sdkconfig.defaults"
