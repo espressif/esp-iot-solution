@@ -13,6 +13,11 @@
 #else
 #include "esp_flash_encrypt.h"
 #endif
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#include "esp_private/bootloader_flash_internal.h"
+#else
+#include "bootloader_flash_priv.h"
+#endif
 #include "bootloader_utility.h"
 #include "bootloader_custom_ota.h"
 #include "soc/soc_caps.h"

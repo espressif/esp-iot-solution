@@ -10,7 +10,6 @@
 #include "esp_log.h"
 
 #include "bootloader_diff_ddelta.h"
-#include "bootloader_flash_priv.h"
 #include "bootloader_custom_malloc.h"
 
 #ifdef CONFIG_BOOTLOADER_DIFF_DDELTA

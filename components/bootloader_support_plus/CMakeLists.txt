@@ -12,6 +12,13 @@ if("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_GREATER_EQUAL "6.0")
     list(APPEND requires "esp_hal_wdt" "efuse")
 endif()
 
+# Since IDF v6.2 the cache HAL (hal/cache_ll.h) graduated into esp_hal_cache
+# and image verification (esp_image_verify) moved out of bootloader_support
+# into esp_image_verify.
+if("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_GREATER_EQUAL "6.2")
+    list(APPEND requires "esp_hal_cache" "esp_image_verify")
+endif()
+
 if(BOOTLOADER_BUILD)
     list(APPEND srcs "src/bootloader_custom_ota.c"
                      "src/bootloader_custom_utility.c"

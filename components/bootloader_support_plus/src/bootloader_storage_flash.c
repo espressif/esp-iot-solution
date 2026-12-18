@@ -9,7 +9,6 @@
 #include <string.h>
 
 #include "esp_log.h"
-#include "bootloader_flash_priv.h"
 #include "bootloader_storage_flash.h"
 #include "bootloader_custom_malloc.h" // Note, this header is just used to provide malloc() and free() support.
 #include "bootloader_custom_utility.h"

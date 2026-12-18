@@ -11,8 +11,6 @@
 #include "bootloader_decompressor_common.h"
 #include "bootloader_custom_utility.h"
 
-#include "bootloader_flash_priv.h"
-
 static bootloader_custom_ota_config_t *custom_ota_config;
 static bootloader_custom_ota_header_t *custom_ota_header;
 static bootloader_custom_ota_engine_t **custom_ota_engines;

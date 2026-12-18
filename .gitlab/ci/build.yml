@@ -169,6 +169,7 @@
       - IMAGE: espressif/idf:v6.0.1
       - IMAGE: espressif/idf:release-v6.0
       - IMAGE: espressif/idf:release-v6.1
+      - IMAGE: espressif/idf:release-v6.2
 
 build_example_ai_esp_dl_emotion_recognition:
   extends:
@@ -1038,6 +1039,7 @@ build_example_ota_simple_ota_example_esp32s31:
   parallel:
     matrix:
       - IMAGE: espressif/idf:release-v6.1
+      - IMAGE: espressif/idf:release-v6.2
   variables:
     EXAMPLE_DIR: examples/ota/simple_ota_example
     WARNING_STR: "1/2 app partitions are too small"
