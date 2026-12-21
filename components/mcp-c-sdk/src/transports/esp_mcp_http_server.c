@@ -36,6 +36,7 @@
 #include "esp_mcp_item.h"
 #include "esp_mcp_priv.h"
 #include "esp_mcp_mgr.h"
+#include "esp_mcp_http_listener.h"
 
 static const char *TAG = "esp_mcp_http_server";
 
@@ -125,6 +126,10 @@ typedef struct esp_mcp_sse_client_s {
 struct esp_mcp_http_item_s {
     esp_mcp_mgr_handle_t handle;     /*!< MCP handle */
     httpd_handle_t   httpd;      /*!< HTTP server handle */
+    esp_mcp_http_listener_start_t listener_start;
+    esp_mcp_http_listener_stop_t listener_stop;
+    void *listener_ctx;
+    bool listener_https;
     bool uses_default_tcp_transport;
     volatile bool sse_teardown;
     bool lifecycle_busy;
@@ -785,13 +790,6 @@ static void esp_mcp_http_build_www_authenticate(httpd_req_t *req,
         return;
     }
     out_header[0] = '\0';
-    size_t host_len = httpd_req_get_hdr_value_len(req, "Host");
-    char host[128] = {0};
-    const char *host_val = NULL;
-    if (host_len > 0 && host_len < sizeof(host) &&
-            httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK) {
-        host_val = host;
-    }
     size_t used = 0;
     int w = snprintf(out_header, out_header_size, "Bearer realm=\"mcp\"");
     if (w < 0) {
@@ -843,7 +841,15 @@ static void esp_mcp_http_build_www_authenticate(httpd_req_t *req,
     }
 #endif
 
-    if (host_val && used < out_header_size) {
+    const esp_mcp_http_server_item_t *mcp_http = req->user_ctx;
+    if (mcp_http->listener_https || used >= out_header_size) {
+        return;
+    }
+
+    char host[128];
+    size_t host_len = httpd_req_get_hdr_value_len(req, "Host");
+    if (host_len > 0 && host_len < sizeof(host) &&
+            httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK) {
         const char *uri = req->uri;
         bool endpoint_path_present = uri &&
                                      uri[0] == '/' &&
@@ -853,14 +859,14 @@ static void esp_mcp_http_build_www_authenticate(httpd_req_t *req,
             w = snprintf(out_header + used,
                          out_header_size - used,
                          ", resource_metadata=\"http://%s%s%s\"",
-                         host_val,
+                         host,
                          ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN,
                          uri);
         } else {
             w = snprintf(out_header + used,
                          out_header_size - used,
                          ", resource_metadata=\"http://%s%s\"",
-                         host_val,
+                         host,
                          ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN);
         }
         if (w < 0 || (size_t)w >= (out_header_size - used)) {
@@ -3227,6 +3233,25 @@ static esp_err_t esp_mcp_http_get_handler(httpd_req_t *req)
 #endif
 }
 
+static esp_err_t esp_mcp_http_remove_routes(esp_mcp_http_server_item_t *mcp_http,
+                                            const httpd_uri_t *routes, size_t count)
+{
+    esp_err_t ret = ESP_OK;
+    for (size_t i = 0; i < count; ++i) {
+        esp_err_t err = httpd_unregister_uri_handler(mcp_http->httpd, routes[i].uri, routes[i].method);
+        if (err != ESP_OK && ret == ESP_OK) {
+            ret = err;
+        }
+    }
+    if (ret != ESP_OK && mcp_http->listener_start) {
+        // A partial removal requires stopping this listener before reuse.
+        xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY);
+        mcp_http->sse_teardown = true;
+        xSemaphoreGive(mcp_http->sse_mutex);
+    }
+    return ret;
+}
+
 #if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
 static bool esp_mcp_http_add_string_array(cJSON *root,
                                           const char *key,
@@ -3404,122 +3429,82 @@ static char *esp_mcp_http_build_oauth_metadata_appended_uri(const char *well_kno
     return uri;
 }
 
-static esp_err_t esp_mcp_http_register_oauth_metadata_endpoint_variants(esp_mcp_http_server_item_t *mcp_http,
-                                                                        const char *ep_name)
+typedef enum {
+    ESP_MCP_HTTP_METADATA_REGISTER,
+    ESP_MCP_HTTP_METADATA_REMOVE_OWNED,
+    ESP_MCP_HTTP_METADATA_REMOVE_LEGACY,
+} esp_mcp_http_metadata_operation_t;
+
+static esp_err_t esp_mcp_http_update_oauth_metadata_endpoint_variants(esp_mcp_http_server_item_t *mcp_http,
+                                                                      const char *ep_name,
+                                                                      esp_mcp_http_metadata_operation_t op)
 {
     ESP_RETURN_ON_FALSE(mcp_http && mcp_http->httpd && ep_name && ep_name[0],
                         ESP_ERR_INVALID_ARG,
                         TAG,
                         "Invalid args");
 
-    char *resource_inserted =
-        esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name);
-    char *resource_appended =
-        esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name);
-    char *auth_inserted =
-        esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name);
-    char *auth_appended =
-        esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name);
-
-    if (!(resource_inserted && resource_appended && auth_inserted && auth_appended)) {
-        free(resource_inserted);
-        free(resource_appended);
-        free(auth_inserted);
-        free(auth_appended);
-        return ESP_ERR_NO_MEM;
-    }
-
-    esp_err_t ret = ESP_OK;
-    httpd_uri_t handlers[] = {
+    httpd_uri_t routes[] = {
         {
-            .uri = resource_inserted,
+            .uri = esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name),
             .method = HTTP_GET,
             .handler = esp_mcp_http_oauth_protected_resource_handler,
             .user_ctx = mcp_http,
         },
         {
-            .uri = resource_appended,
+            .uri = esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name),
             .method = HTTP_GET,
             .handler = esp_mcp_http_oauth_protected_resource_handler,
             .user_ctx = mcp_http,
         },
         {
-            .uri = auth_inserted,
+            .uri = esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name),
             .method = HTTP_GET,
             .handler = esp_mcp_http_oauth_authorization_server_handler,
             .user_ctx = mcp_http,
         },
         {
-            .uri = auth_appended,
+            .uri = esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name),
             .method = HTTP_GET,
             .handler = esp_mcp_http_oauth_authorization_server_handler,
             .user_ctx = mcp_http,
         },
     };
+    const size_t count = sizeof(routes) / sizeof(routes[0]);
+    esp_err_t ret = ESP_OK;
+    for (size_t i = 0; i < count; ++i) {
+        if (!routes[i].uri) {
+            ret = ESP_ERR_NO_MEM;
+            goto cleanup;
+        }
+    }
 
-    for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); ++i) {
-        ret = httpd_register_uri_handler(mcp_http->httpd, &handlers[i]);
-        if (ret != ESP_OK) {
-            for (size_t j = 0; j < i; ++j) {
-                (void)httpd_unregister_uri_handler(mcp_http->httpd, handlers[j].uri, handlers[j].method);
+    if (op == ESP_MCP_HTTP_METADATA_REMOVE_OWNED) {
+        ret = esp_mcp_http_remove_routes(mcp_http, routes, count);
+    } else if (op == ESP_MCP_HTTP_METADATA_REMOVE_LEGACY) {
+        for (size_t i = 0; i < count; ++i) {
+            esp_err_t err = httpd_unregister_uri(mcp_http->httpd, routes[i].uri);
+            if (err != ESP_OK && err != ESP_ERR_NOT_FOUND && ret == ESP_OK) {
+                ret = err;
             }
-            break;
+        }
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            ret = httpd_register_uri_handler(mcp_http->httpd, &routes[i]);
+            if (ret != ESP_OK) {
+                (void)esp_mcp_http_remove_routes(mcp_http, routes, i);
+                break;
+            }
         }
     }
 
-    free(resource_inserted);
-    free(resource_appended);
-    free(auth_inserted);
-    free(auth_appended);
+cleanup:
+    for (size_t i = 0; i < count; ++i) {
+        free((void *)routes[i].uri);
+    }
     return ret;
 }
 
-static esp_err_t esp_mcp_http_unregister_oauth_metadata_endpoint_variants(esp_mcp_http_server_item_t *mcp_http,
-                                                                          const char *ep_name)
-{
-    ESP_RETURN_ON_FALSE(mcp_http && mcp_http->httpd && ep_name && ep_name[0],
-                        ESP_ERR_INVALID_ARG,
-                        TAG,
-                        "Invalid args");
-
-    char *resource_inserted =
-        esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name);
-    char *resource_appended =
-        esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name);
-    char *auth_inserted =
-        esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name);
-    char *auth_appended =
-        esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name);
-
-    if (!(resource_inserted && resource_appended && auth_inserted && auth_appended)) {
-        free(resource_inserted);
-        free(resource_appended);
-        free(auth_inserted);
-        free(auth_appended);
-        return ESP_ERR_NO_MEM;
-    }
-
-    esp_err_t ret = ESP_OK;
-    const char *uris[] = {
-        resource_inserted,
-        resource_appended,
-        auth_inserted,
-        auth_appended,
-    };
-
-    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); ++i) {
-        esp_err_t one_ret = httpd_unregister_uri(mcp_http->httpd, uris[i]);
-        if (one_ret != ESP_OK && one_ret != ESP_ERR_NOT_FOUND && ret == ESP_OK) {
-            ret = one_ret;
-        }
-    }
-
-    free(resource_inserted);
-    free(resource_appended);
-    free(auth_inserted);
-    free(auth_appended);
-    return ret;
-}
 #endif
 
 static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_only)
@@ -4078,6 +4063,30 @@ static esp_err_t esp_mcp_http_server_delete_config(void *config)
     return ESP_OK;
 }
 
+esp_err_t esp_mcp_http_server_set_listener(esp_mcp_transport_handle_t handle,
+                                           esp_mcp_http_listener_start_t start,
+                                           esp_mcp_http_listener_stop_t stop,
+                                           void *ctx, bool https)
+{
+    esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+    ESP_RETURN_ON_FALSE(!https, ESP_ERR_NOT_SUPPORTED, TAG, "Disable OAuth metadata for an HTTPS listener");
+#endif
+    ESP_RETURN_ON_FALSE(!mcp_http->listener_start && !mcp_http->httpd &&
+                        !mcp_http->lifecycle_busy && !mcp_http->stopped,
+                        ESP_ERR_INVALID_STATE, TAG, "Configure the listener before the first start");
+    mcp_http->listener_start = start;
+    mcp_http->listener_stop = stop;
+    mcp_http->listener_ctx = ctx;
+    mcp_http->listener_https = https;
+    return ESP_OK;
+}
+
+static esp_err_t esp_mcp_http_stop_listener(esp_mcp_http_server_item_t *mcp_http, httpd_handle_t httpd)
+{
+    return mcp_http->listener_stop ? mcp_http->listener_stop(mcp_http->listener_ctx, httpd) : httpd_stop(httpd);
+}
+
 static esp_err_t esp_mcp_http_server_start(esp_mcp_transport_handle_t handle, void *config)
 {
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "Invalid handle");
@@ -4094,14 +4103,22 @@ static esp_err_t esp_mcp_http_server_start(esp_mcp_transport_handle_t handle, vo
         return ESP_ERR_INVALID_STATE;
     }
     mcp_http->lifecycle_busy = true;
-    mcp_http->uses_default_tcp_transport = !http_config->open_fn && !http_config->close_fn;
+    mcp_http->uses_default_tcp_transport = !mcp_http->listener_start && !http_config->open_fn && !http_config->close_fn;
     xSemaphoreGive(mcp_http->sse_mutex);
 
     httpd_handle_t httpd = NULL;
-    esp_err_t ret = httpd_start(&httpd, http_config);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start HTTP server: %s", esp_err_to_name(ret));
-        ret = ESP_FAIL;
+    esp_err_t ret;
+    if (mcp_http->listener_start) {
+        ret = mcp_http->listener_start(mcp_http->listener_ctx, http_config->max_uri_handlers, &httpd);
+        if (ret == ESP_OK && !httpd) {
+            ret = ESP_ERR_INVALID_STATE;
+        }
+    } else {
+        ret = httpd_start(&httpd, http_config);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to start HTTP server: %s", esp_err_to_name(ret));
+            ret = ESP_FAIL;
+        }
     }
 
 #if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
@@ -4124,9 +4141,12 @@ static esp_err_t esp_mcp_http_server_start(esp_mcp_transport_handle_t handle, vo
         ret = httpd_register_uri_handler(httpd, &oauth_auth_server_handler);
     }
     if (ret != ESP_OK && httpd) {
-        ESP_LOGE(TAG, "OAuth metadata handler register failed: %s", esp_err_to_name(ret));
-        if (httpd_stop(httpd) == ESP_OK) {
+        ESP_LOGE(TAG, "HTTP listener start failed: %s", esp_err_to_name(ret));
+        esp_err_t stop_ret = esp_mcp_http_stop_listener(mcp_http, httpd);
+        if (stop_ret == ESP_OK) {
             httpd = NULL;
+        } else {
+            ESP_LOGE(TAG, "HTTP listener rollback failed: %s", esp_err_to_name(stop_ret));
         }
     }
 #endif
@@ -4168,7 +4188,7 @@ static esp_err_t esp_mcp_http_server_stop(esp_mcp_transport_handle_t handle)
     esp_mcp_http_close_sockfds(httpd, sockfds, sockfd_count);
     esp_err_t ret = esp_mcp_http_wait_for_teardown(mcp_http);
     if (ret == ESP_OK) {
-        ret = httpd_stop(httpd);
+        ret = esp_mcp_http_stop_listener(mcp_http, httpd);
     }
 
     if (ret == ESP_OK) {
@@ -4190,52 +4210,14 @@ static esp_err_t esp_mcp_http_server_stop(esp_mcp_transport_handle_t handle)
     return ESP_OK;
 }
 
-static esp_err_t esp_mcp_http_server_register_endpoint(esp_mcp_transport_handle_t handle, const char *ep_name, void *priv_data)
+static esp_err_t esp_mcp_http_server_update_endpoint(esp_mcp_http_server_item_t *mcp_http,
+                                                     const char *ep_name, bool remove)
 {
-    ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "Invalid handle");
-    ESP_RETURN_ON_FALSE(ep_name, ESP_ERR_INVALID_ARG, TAG, "Invalid endpoint name");
-
-    esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
-
     size_t ep_uri_len = strlen(ep_name) + 2;
     char *ep_uri = calloc(1, ep_uri_len);
     ESP_RETURN_ON_FALSE(ep_uri, ESP_ERR_NO_MEM, TAG, "Malloc failed for ep uri");
 
     snprintf(ep_uri, ep_uri_len, "/%s", ep_name);
-
-    httpd_uri_t config_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_POST,
-        .handler  = esp_mcp_http_post_handler,
-        .user_ctx = mcp_http
-    };
-
-    httpd_uri_t get_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_GET,
-        .handler  = esp_mcp_http_get_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t delete_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_DELETE,
-        .handler  = esp_mcp_http_delete_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t head_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_HEAD,
-        .handler  = esp_mcp_http_head_handler,
-        .user_ctx = mcp_http
-    };
-#if CONFIG_MCP_HTTP_CORS_ENABLE
-    httpd_uri_t options_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_OPTIONS,
-        .handler  = esp_mcp_http_options_handler,
-        .user_ctx = mcp_http
-    };
-#endif
 
 #if CONFIG_MCP_HTTP_SSE_ENABLE
     size_t sse_ep_uri_len = strlen(ep_name) + 6;
@@ -4245,93 +4227,80 @@ static esp_err_t esp_mcp_http_server_register_endpoint(esp_mcp_transport_handle_
         ESP_LOGE(TAG, "Malloc failed for sse ep uri");
         return ESP_ERR_NO_MEM;
     }
-
     snprintf(sse_ep_uri, sse_ep_uri_len, "/%s_sse", ep_name);
-
-    httpd_uri_t sse_post_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_POST,
-        .handler  = esp_mcp_http_post_sse_only_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t sse_get_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_GET,
-        .handler  = esp_mcp_http_get_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t sse_delete_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_DELETE,
-        .handler  = esp_mcp_http_delete_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t sse_head_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_HEAD,
-        .handler  = esp_mcp_http_head_handler,
-        .user_ctx = mcp_http
-    };
-#if CONFIG_MCP_HTTP_CORS_ENABLE
-    httpd_uri_t sse_options_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_OPTIONS,
-        .handler  = esp_mcp_http_options_handler,
-        .user_ctx = mcp_http
-    };
-#endif
 #endif
 
-    httpd_uri_t *handlers[10] = {0};
-    size_t handlers_count = 0;
-    handlers[handlers_count++] = &config_handler;
-    handlers[handlers_count++] = &get_handler;
-    handlers[handlers_count++] = &delete_handler;
-    handlers[handlers_count++] = &head_handler;
+    const httpd_uri_t handlers[] = {
+        { .uri = ep_uri, .method = HTTP_POST, .handler = esp_mcp_http_post_handler, .user_ctx = mcp_http },
+        { .uri = ep_uri, .method = HTTP_GET, .handler = esp_mcp_http_get_handler, .user_ctx = mcp_http },
+        { .uri = ep_uri, .method = HTTP_DELETE, .handler = esp_mcp_http_delete_handler, .user_ctx = mcp_http },
+        { .uri = ep_uri, .method = HTTP_HEAD, .handler = esp_mcp_http_head_handler, .user_ctx = mcp_http },
 #if CONFIG_MCP_HTTP_CORS_ENABLE
-    handlers[handlers_count++] = &options_handler;
+        { .uri = ep_uri, .method = HTTP_OPTIONS, .handler = esp_mcp_http_options_handler, .user_ctx = mcp_http },
 #endif
 #if CONFIG_MCP_HTTP_SSE_ENABLE
-    handlers[handlers_count++] = &sse_post_handler;
-    handlers[handlers_count++] = &sse_get_handler;
-    handlers[handlers_count++] = &sse_delete_handler;
-    handlers[handlers_count++] = &sse_head_handler;
+        { .uri = sse_ep_uri, .method = HTTP_POST, .handler = esp_mcp_http_post_sse_only_handler, .user_ctx = mcp_http },
+        { .uri = sse_ep_uri, .method = HTTP_GET, .handler = esp_mcp_http_get_handler, .user_ctx = mcp_http },
+        { .uri = sse_ep_uri, .method = HTTP_DELETE, .handler = esp_mcp_http_delete_handler, .user_ctx = mcp_http },
+        { .uri = sse_ep_uri, .method = HTTP_HEAD, .handler = esp_mcp_http_head_handler, .user_ctx = mcp_http },
 #if CONFIG_MCP_HTTP_CORS_ENABLE
-    handlers[handlers_count++] = &sse_options_handler;
+        { .uri = sse_ep_uri, .method = HTTP_OPTIONS, .handler = esp_mcp_http_options_handler, .user_ctx = mcp_http },
 #endif
 #endif
+    };
+    const size_t count = sizeof(handlers) / sizeof(handlers[0]);
 
     esp_err_t ret = ESP_OK;
-    size_t registered_count = 0;
-    for (size_t i = 0; i < handlers_count; ++i) {
-        ret = httpd_register_uri_handler(mcp_http->httpd, handlers[i]);
+    if (remove) {
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+        // Allocate the metadata paths before changing any route.
+        ret = esp_mcp_http_update_oauth_metadata_endpoint_variants(mcp_http, ep_name, ESP_MCP_HTTP_METADATA_REMOVE_OWNED);
+#endif
+        if (ret == ESP_OK) {
+            ret = esp_mcp_http_remove_routes(mcp_http, handlers, count);
+        }
+    } else {
+        size_t installed = 0;
+        for (; installed < count; ++installed) {
+            ret = httpd_register_uri_handler(mcp_http->httpd, &handlers[installed]);
+            if (ret != ESP_OK) {
+                break;
+            }
+        }
+
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+        if (ret == ESP_OK) {
+            ret = esp_mcp_http_update_oauth_metadata_endpoint_variants(mcp_http, ep_name, ESP_MCP_HTTP_METADATA_REGISTER);
+        }
+#endif
+
         if (ret != ESP_OK) {
-            break;
-        }
-        registered_count++;
-    }
-
+            (void)esp_mcp_http_remove_routes(mcp_http, handlers, installed);
 #if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
-    if (ret == ESP_OK) {
-        ret = esp_mcp_http_register_oauth_metadata_endpoint_variants(mcp_http, ep_name);
-    }
+            if (!mcp_http->listener_start) {
+                (void)esp_mcp_http_update_oauth_metadata_endpoint_variants(mcp_http, ep_name, ESP_MCP_HTTP_METADATA_REMOVE_LEGACY);
+            }
 #endif
-
-    if (ret != ESP_OK) {
-        for (size_t i = 0; i < registered_count; ++i) {
-            (void)httpd_unregister_uri_handler(mcp_http->httpd, handlers[i]->uri, handlers[i]->method);
         }
-#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
-        (void)esp_mcp_http_unregister_oauth_metadata_endpoint_variants(mcp_http, ep_name);
-#endif
     }
 
 #if CONFIG_MCP_HTTP_SSE_ENABLE
     free(sse_ep_uri);
 #endif
     free(ep_uri);
-    ESP_RETURN_ON_ERROR(ret, TAG, "Uri handler register failed: %s", esp_err_to_name(ret));
+    return ret;
+}
 
+static esp_err_t esp_mcp_http_server_register_endpoint(esp_mcp_transport_handle_t handle, const char *ep_name, void *priv_data)
+{
+    ESP_RETURN_ON_FALSE(handle && ep_name, ESP_ERR_INVALID_ARG, TAG, "Invalid handle or endpoint name");
+
+    esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
+    ESP_RETURN_ON_FALSE(!mcp_http->listener_start ||
+                        (mcp_http->httpd && !mcp_http->sse_teardown && !mcp_http->lifecycle_busy),
+                        ESP_ERR_INVALID_STATE, TAG, "HTTP listener is not accepting endpoints");
+    esp_err_t ret = esp_mcp_http_server_update_endpoint(mcp_http, ep_name, false);
+    ESP_RETURN_ON_ERROR(ret, TAG, "Uri handler register failed: %s", esp_err_to_name(ret));
     return ESP_OK;
 }
 
@@ -4341,6 +4310,14 @@ static esp_err_t esp_mcp_http_server_unregister_endpoint(esp_mcp_transport_handl
     ESP_RETURN_ON_FALSE(ep_name, ESP_ERR_INVALID_ARG, TAG, "Invalid endpoint name");
 
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
+
+    ESP_RETURN_ON_FALSE(!mcp_http->listener_start ||
+                        (mcp_http->httpd && !mcp_http->sse_teardown && !mcp_http->lifecycle_busy),
+                        ESP_ERR_INVALID_STATE, TAG, "HTTP listener is not accepting endpoint changes");
+
+    if (mcp_http->listener_start) {
+        return esp_mcp_http_server_update_endpoint(mcp_http, ep_name, true);
+    }
 
     size_t ep_uri_len = strlen(ep_name) + 2;
     char *ep_uri = calloc(1, ep_uri_len);
@@ -4362,7 +4339,7 @@ static esp_err_t esp_mcp_http_server_unregister_endpoint(esp_mcp_transport_handl
     }
 #endif
 #if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
-    esp_err_t ret_oauth = esp_mcp_http_unregister_oauth_metadata_endpoint_variants(mcp_http, ep_name);
+    esp_err_t ret_oauth = esp_mcp_http_update_oauth_metadata_endpoint_variants(mcp_http, ep_name, ESP_MCP_HTTP_METADATA_REMOVE_LEGACY);
     if (ret == ESP_OK && ret_oauth != ESP_OK && ret_oauth != ESP_ERR_NOT_FOUND) {
         ret = ret_oauth;
     }

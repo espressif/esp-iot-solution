@@ -2096,6 +2096,24 @@
     - <<: *if-dev-push
       changes: *patterns-example_mcp_server
 
+.rules:build:example_mcp_https_server:
+  rules:
+    - <<: *if-protected
+    - <<: *if-label-build
+    - <<: *if-trigger-job
+    - <<: *if-dev-push
+      changes: *patterns-build_system
+    - <<: *if-dev-push
+      changes: *patterns-components_mcp_c_sdk
+    - <<: *if-dev-push
+      changes:
+        - "examples/mcp/mcp_https_server/**/*"
+        - "examples/.build-rules.yml"
+        - ".gitlab/ci/build.yml"
+        - ".gitlab/ci/rules.yml"
+        - "tools/build_apps.py"
+        - "tools/.build-rules.yml"
+
 .rules:build:example_mcp_client:
   rules:
     - <<: *if-protected

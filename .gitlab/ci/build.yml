@@ -1904,6 +1904,17 @@ build_example_mcp_server:
   variables:
     EXAMPLE_DIR: examples/mcp/mcp_server
 
+build_example_mcp_https_server:
+  extends:
+    - .build_examples_template
+    - .rules:build:example_mcp_https_server
+  parallel:
+    matrix:
+      - IMAGE: [espressif/idf:v5.4.2, espressif/idf:v5.5.6, espressif/idf:v6.0.1, espressif/idf:v6.1]
+  script:
+    - pip install idf_build_apps==3.0.2
+    - bash examples/mcp/mcp_https_server/ci_build.sh
+
 build_example_mcp_client:
   extends:
     - .build_examples_template

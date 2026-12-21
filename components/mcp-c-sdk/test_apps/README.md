@@ -30,10 +30,13 @@ following from this directory to test the production HTTP server transport
 against both a fake HTTPD responder and real `esp_http_server` loopback TCP
 connections across bearer-only, bearer/scope, JWT claims, JWT signature
 verification, and auth-off profiles. The matrix also exercises runtime Bearer
-updates with a long Kconfig credential and with SSE disabled.
+updates with a long Kconfig credential and with SSE disabled. The listener
+tests use stock HTTPD to exercise callback ownership, retry, and HTTPS
+challenge policy over loopback. The `listener_https` profile disables SSE and
+OAuth metadata. TLS handshakes require a separate ESP32-C3 run.
 
 ```sh
-for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off long_bearer sse_off; do
+for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off long_bearer sse_off listener_https; do
   if [ "${cfg}" = "bearer_scope" ]; then
     defaults="sdkconfig.defaults"
   else

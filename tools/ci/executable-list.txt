@@ -18,6 +18,7 @@ examples/elf_loader/elf_console_example/main/fs_image/xtensa/test_app.elf
 examples/elf_loader/elf_console_example/main/fs_image/xtensa/test_so.elf
 examples/elf_loader/elf_loader_example/main/test_riscv.elf
 examples/elf_loader/elf_loader_example/main/test_xtensa.elf
+examples/mcp/mcp_https_server/ci_build.sh
 examples/mcp/mcp_server/gen_es256_test_materials.sh
 examples/touch/touch_button_sensor/tools/live_touch_button_capture.py
 examples/usb/device/bootloader_uf2/utils/redirect.sh

@@ -32,6 +32,7 @@
 #include "esp_http_server.h"
 #include "esp_mcp_data.h"
 #include "esp_mcp_engine.h"
+#include "esp_mcp_http_listener.h"
 #include "esp_mcp_mgr.h"
 #include "esp_mcp_tool.h"
 #include "sdkconfig.h"
@@ -1970,7 +1971,7 @@ static void stop_real_httpd_server(void)
     TEST_ASSERT_EQUAL(ESP_OK, ret);
 }
 
-static esp_err_t try_start_real_httpd_server(httpd_config_t *cfg)
+static esp_err_t init_real_httpd_server(httpd_config_t *cfg)
 {
     require_real_httpd_released();
     esp_err_t ret = esp_event_loop_create_default();
@@ -2009,7 +2010,12 @@ static esp_err_t try_start_real_httpd_server(httpd_config_t *cfg)
         .config = cfg,
         .instance = s_engine,
     };
-    ret = esp_mcp_mgr_init(mgr_cfg, &s_mgr);
+    return esp_mcp_mgr_init(mgr_cfg, &s_mgr);
+}
+
+static esp_err_t try_start_real_httpd_server(httpd_config_t *cfg)
+{
+    esp_err_t ret = init_real_httpd_server(cfg);
     if (ret == ESP_OK) {
         ret = esp_mcp_mgr_start(s_mgr);
     }
@@ -4241,6 +4247,232 @@ static void test_stop_retries_after_async_timeout_and_listener_failure(void)
 #endif
 #endif
 
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+typedef struct {
+    httpd_config_t config;
+    httpd_handle_t server;
+    const httpd_uri_t *extra_route;
+    unsigned min_uri_handlers;
+    unsigned route_limit;
+    unsigned starts;
+    unsigned stops;
+    esp_err_t start_error;
+    bool empty_start;
+    bool fail_stop;
+} listener_fixture_t;
+
+/* Stock HTTPD stands in for the application TLS backend in this Host test. */
+static esp_err_t fixture_listener_start(void *ctx, unsigned min_uri_handlers, httpd_handle_t *server)
+{
+    listener_fixture_t *fixture = ctx;
+    fixture->starts++;
+    fixture->min_uri_handlers = min_uri_handlers;
+    if (*server || fixture->server) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (fixture->start_error != ESP_OK || fixture->empty_start) {
+        return fixture->start_error;
+    }
+    httpd_config_t config = fixture->config;
+    if (fixture->route_limit) {
+        config.max_uri_handlers = fixture->route_limit;
+    }
+    esp_err_t ret = httpd_start(server, &config);
+    if (ret == ESP_OK && fixture->extra_route) {
+        ret = httpd_register_uri_handler(*server, fixture->extra_route);
+        if (ret != ESP_OK) {
+            TEST_ASSERT_EQUAL(ESP_OK, httpd_stop(*server));
+            *server = NULL;
+        }
+    }
+    fixture->server = *server;
+    return ret;
+}
+
+static esp_err_t fixture_listener_stop(void *ctx, httpd_handle_t server)
+{
+    listener_fixture_t *fixture = ctx;
+    fixture->stops++;
+    if (!server || server != fixture->server || fixture->fail_stop) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = httpd_stop(server);
+    if (ret == ESP_OK) {
+        fixture->server = NULL;
+    }
+    return ret;
+}
+
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+static esp_err_t listener_extra_handler(httpd_req_t *req)
+{
+    return httpd_resp_send(req, NULL, 0);
+}
+
+static void expect_listener_response(uint16_t port, const char *path, const char *method, const char *status)
+{
+    char headers[1024];
+    int fd = connect_loopback(port);
+    write_runtime_request(fd, port, path, method, "application/json", INITIAL_AUTH, NULL, NULL, NULL);
+    ssize_t received = tcp_read_headers_exact(fd, headers, sizeof(headers), 2000);
+    close(fd);
+    TEST_ASSERT_GREATER_THAN(0, received);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, status), headers);
+}
+
+static void test_listener_route_ownership(void)
+{
+    const char *global = "/.well-known/oauth-protected-resource";
+    const char *owned = "mcp/.well-known/oauth-protected-resource";
+    const httpd_uri_t extra = { .uri = "/discard", .method = HTTP_PUT, .handler = listener_extra_handler };
+    listener_fixture_t fixture = { .config = HTTPD_DEFAULT_CONFIG(), .route_limit = 32, .extra_route = &extra };
+    TEST_ASSERT_EQUAL(ESP_OK, init_real_httpd_server(&fixture.config));
+    TEST_ASSERT_EQUAL(ESP_OK,
+                      esp_mcp_mgr_set_http_listener(s_mgr, fixture_listener_start, fixture_listener_stop, &fixture, false));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_register_endpoint(s_mgr, owned, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_mcp_mgr_unregister_endpoint(s_mgr, global + 1));
+
+    // The second metadata variant for /mcp collides with the independent endpoint.
+    TEST_ASSERT_EQUAL(ESP_ERR_HTTPD_HANDLER_EXISTS, esp_mcp_mgr_register_endpoint(s_mgr, "mcp", NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_FOUND, esp_mcp_mgr_unregister_endpoint(s_mgr, "mcp"));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_register_endpoint(s_mgr, "discard", NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_unregister_endpoint(s_mgr, "discard"));
+
+    // Open client traffic only after all routing work is complete.
+    uint16_t port = fixture.config.server_port;
+    expect_listener_response(port, global, "GET", "200 OK");
+    expect_listener_response(port, "/mcp/.well-known/oauth-protected-resource", "HEAD", "204 No Content");
+    expect_listener_response(port, "/.well-known/oauth-protected-resource/mcp", "GET", "404 Not Found");
+    expect_listener_response(port, "/mcp", "HEAD", "404 Not Found");
+    expect_listener_response(port, "/discard", "HEAD", "405 Method Not Allowed");
+    expect_listener_response(port, "/discard", "PUT", "200 OK");
+    expect_listener_response(port, "/.well-known/oauth-protected-resource/discard", "GET", "404 Not Found");
+    stop_real_httpd_server();
+}
+
+static void test_listener_metadata_rollback_and_retry(void)
+{
+    listener_fixture_t fixture = { .config = HTTPD_DEFAULT_CONFIG(), .route_limit = 1 };
+    TEST_ASSERT_EQUAL(ESP_OK, init_real_httpd_server(&fixture.config));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED,
+                      esp_mcp_mgr_set_http_listener(s_mgr, fixture_listener_start, fixture_listener_stop, &fixture, true));
+    TEST_ASSERT_EQUAL(ESP_OK,
+                      esp_mcp_mgr_set_http_listener(s_mgr, fixture_listener_start, fixture_listener_stop, &fixture, false));
+
+    TEST_ASSERT_EQUAL(ESP_ERR_HTTPD_HANDLERS_FULL, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_NULL(fixture.server);
+    TEST_ASSERT_EQUAL_UINT(1, fixture.stops);
+
+    fixture.fail_stop = true;
+    TEST_ASSERT_EQUAL(ESP_ERR_HTTPD_HANDLERS_FULL, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_NOT_NULL(fixture.server);
+    TEST_ASSERT_EQUAL_UINT(2, fixture.stops);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_deinit(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_register_endpoint(s_mgr, "mcp", NULL));
+    fixture.fail_stop = false;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_stop(s_mgr));
+    TEST_ASSERT_EQUAL_UINT(3, fixture.stops);
+
+    fixture.route_limit = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_register_endpoint(s_mgr, "mcp", NULL));
+    expect_tcp_head(fixture.config.server_port, INITIAL_AUTH, "204 No Content");
+    stop_real_httpd_server();
+}
+#else
+static void test_https_listener_lifecycle_and_json(void)
+{
+    listener_fixture_t fixture = { .config = HTTPD_DEFAULT_CONFIG() };
+    TEST_ASSERT_EQUAL(ESP_OK, init_real_httpd_server(&fixture.config));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_http_listener(s_mgr, fixture_listener_start, NULL, &fixture, true));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_http_listener(s_mgr, NULL, fixture_listener_stop, &fixture, true));
+    TEST_ASSERT_EQUAL(ESP_OK,
+                      esp_mcp_mgr_set_http_listener(s_mgr, fixture_listener_start, fixture_listener_stop, &fixture, true));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE,
+                      esp_mcp_mgr_set_http_listener(s_mgr, fixture_listener_start, fixture_listener_stop, &fixture, true));
+
+    fixture.start_error = ESP_ERR_NO_MEM;
+    TEST_ASSERT_EQUAL(ESP_ERR_NO_MEM, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_NULL(fixture.server);
+    TEST_ASSERT_EQUAL_UINT(0, fixture.stops);
+    fixture.start_error = ESP_OK;
+    fixture.empty_start = true;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_stop(s_mgr));
+    fixture.empty_start = false;
+
+    fixture.route_limit = 2;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_ERR_HTTPD_HANDLERS_FULL, esp_mcp_mgr_register_endpoint(s_mgr, "mcp", NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_stop(s_mgr));
+    fixture.route_limit = 0;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL_UINT(fixture.config.max_uri_handlers, fixture.min_uri_handlers);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL_UINT(4, fixture.starts);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_register_endpoint(s_mgr, "mcp", NULL));
+
+    uint16_t port = fixture.config.server_port;
+    char headers[1024];
+    close(send_runtime_request(port, "HEAD", "", NULL, NULL, NULL, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "401 Unauthorized"), headers);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "WWW-Authenticate: Bearer realm=\"mcp\""), headers);
+    TEST_ASSERT_NULL_MESSAGE(strstr(headers, "resource_metadata="), headers);
+
+    char sid[64];
+    initialize_tcp_session(port, INITIAL_AUTH, sid);
+    const char *call = "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/call\","
+                       "\"params\":{\"name\":\"ping_tool\",\"arguments\":{}}}";
+    close(send_runtime_request(port, "POST", ROTATED_AUTH, sid, NULL, call, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "403 Forbidden"), headers);
+    TEST_ASSERT_EQUAL_INT(0, s_tool_calls);
+    expect_tcp_tools_list(port, INITIAL_AUTH, sid, 82);
+    close(send_runtime_request(port, "GET", INITIAL_AUTH, NULL, NULL, NULL, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "405 Method Not Allowed"), headers);
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(s_mgr, ROTATED_TOKEN));
+    expect_tcp_head(port, INITIAL_AUTH, "403 Forbidden");
+    close(send_runtime_request(port, "POST", ROTATED_AUTH, sid, NULL, s_runtime_tools, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "404 Not Found"), headers);
+    initialize_tcp_session(port, ROTATED_AUTH, sid);
+    expect_tcp_tools_list(port, ROTATED_AUTH, sid, 83);
+
+    fixture.fail_stop = true;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_stop(s_mgr));
+    TEST_ASSERT_NOT_NULL(fixture.server);
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_deinit(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_unregister_endpoint(s_mgr, "mcp"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_set_server_bearer_token(s_mgr, INITIAL_AUTH + 7));
+    fixture.fail_stop = false;
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_stop(s_mgr));
+    TEST_ASSERT_EQUAL_UINT(3, fixture.stops);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_start(s_mgr));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_register_endpoint(s_mgr, "mcp", NULL));
+    close(send_runtime_request(port, "POST", ROTATED_AUTH, sid, NULL, s_runtime_tools, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "404 Not Found"), headers);
+    initialize_tcp_session(port, ROTATED_AUTH, sid);
+    expect_tcp_tools_list(port, ROTATED_AUTH, sid, 84);
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(s_mgr));
+    expect_tcp_head(port, ROTATED_AUTH, "403 Forbidden");
+    stop_real_httpd_server();
+}
+
+static void test_default_http_retains_bearer_discovery_hint(void)
+{
+    uint16_t port = start_real_httpd_server();
+    char headers[1024];
+    close(send_runtime_request(port, "HEAD", "", NULL, NULL, NULL, headers));
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "401 Unauthorized"), headers);
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(headers, "resource_metadata=\"http://"), headers);
+    stop_real_httpd_server();
+}
+#endif
+#endif
+
 void app_main(void)
 {
     /* Ignore SIGPIPE so client sends on closed test sockets yield EPIPE and a
@@ -4255,6 +4487,13 @@ void app_main(void)
         exit(UNITY_END() == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
     }
     RUN_TEST(test_runtime_token_auth_and_session_atomicity);
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+    RUN_TEST(test_listener_route_ownership);
+    RUN_TEST(test_listener_metadata_rollback_and_retry);
+#else
+    RUN_TEST(test_https_listener_lifecycle_and_json);
+    RUN_TEST(test_default_http_retains_bearer_discovery_hint);
+#endif
 #if CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE
     RUN_TEST(test_runtime_rejects_reserved_scope_token);
 #endif
