@@ -10,11 +10,11 @@
 
 #include "bootloader_common.h"
 
-#include "bootloader_flash_priv.h"
-
 #include "bootloader_custom_utility.h"
 
+#ifndef FLASH_SECTOR_SIZE
 #define FLASH_SECTOR_SIZE                   0x1000
+#endif
 
 static const char *TAG = "boot_c_uti";
 

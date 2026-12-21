@@ -1,5 +1,9 @@
 # ChangeLog
 
+## v0.9.1 - 2026-12-18
+
+- Add ESP-IDF v6.2 compatibility: conditionally include `esp_private/bootloader_flash_internal.h` on IDF >= 6.2 in `bootloader_custom_utility.h` (keeping `bootloader_flash_priv.h` on IDF < 6.2), remove duplicate `bootloader_flash_priv.h` includes from source files, guard `FLASH_SECTOR_SIZE` with `#ifndef`, and explicitly declare `esp_hal_cache` and `esp_image_verify` in `CMakeLists.txt` `PRIV_REQUIRES` on IDF >= 6.2.
+
 ## v0.9.0 - 2026-12-15
 
 - Raise the minimum supported ESP-IDF version to v5.3 (`idf: ">=5.3"`), dropping support for EOL ESP-IDF v5.0–v5.2 (including ESP32-S3's 16 KiB bootloader `dram_seg` on IDF v5.2). Projects that must stay on ESP-IDF v5.0–v5.2 should pin `bootloader_support_plus` `<=0.8.0` or upgrade ESP-IDF.

@@ -14,7 +14,6 @@
 #ifdef CONFIG_BOOTLOADER_WDT_ENABLE
 #include "hal/wdt_hal.h"
 #endif
-#include "bootloader_flash_priv.h"
 #include "esp_image_format.h"
 
 #include "bootloader_custom_ota.h"

@@ -31,7 +31,6 @@
 #include "esp_rom_crc.h"
 
 #include "bootloader_custom_utility.h"
-#include "bootloader_flash_priv.h"
 #include "bootloader_custom_image_format.h"
 
 #ifdef CONFIG_SECURE_BOOT_V2_ENABLED

@@ -43,7 +43,7 @@ IGNORE_WARNINGS = [
     r'1/2 app partitions are too small',
     r'The current IDF version does not support using the gptimer API',
     r'DeprecationWarning: pkg_resources is deprecated as an API',
-    r'Warning: The smallest app partition is nearly full',
+    r'(?:Warning|WARNING): The smallest app partition is nearly full',
     r'\'ADC_ATTEN_DB_11\' is deprecated',
     r'warning: unknown kconfig symbol*',
     r'warning High Performance Mode \(QSPI Flash > 80MHz\) is optional feature that depends on flash model. Read Docs First!',
@@ -68,7 +68,8 @@ class CustomApp(CMakeApp):
     BMGR_KEYS: ClassVar[t.Tuple[str, ...]] = ('espressif/esp_board_manager', 'esp_board_manager')
     DIFF_OTA_APP_DIR: ClassVar[Path] = (PROJECT_ROOT / 'examples' / 'ota' / 'simple_ota_example').resolve()
     DIFF_OTA_SIZE_WARNING_RE: ClassVar[t.Pattern[str]] = re.compile(
-        r'Warning:\s*1/3 app partitions are too small for binary simple_ota\.bin size 0x[0-9a-fA-F]+:'
+        r'Warning:\s*1/3 app partitions are too small for binary simple_ota\.bin size 0x[0-9a-fA-F]+:',
+        re.IGNORECASE,
     )
     DIFF_OTA_STAGING_SLOT_RE: ClassVar[t.Pattern[str]] = re.compile(r"^\s*-\s+Part 'ota_2'(?:\s|$)")
     PARTITION_ENTRY_RE: ClassVar[t.Pattern[str]] = re.compile(r"^\s*-\s+Part '")
