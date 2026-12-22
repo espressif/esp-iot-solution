@@ -60,7 +60,8 @@ struct esp_display_present_te_sync_context {
     int64_t te_period_us;
     int64_t tx_start_time_us;
     int64_t last_tx_duration_us;
-    int64_t estimated_tx_duration_us;
+    te_strategy_t reported_strategy;
+    gpio_int_type_t reported_edge;
     int64_t blanking_duration_us;
     bool tx_in_progress;
     bool isr_registered, isr_removed;
@@ -433,8 +434,7 @@ esp_err_t esp_display_present_te_sync_destroy_checked(esp_display_present_te_syn
 static te_schedule_window_t te_update_schedule_locked(
     esp_display_present_te_sync_context_t *ctx, size_t transfer_bytes)
 {
-    ctx->estimated_tx_duration_us = te_estimate_transfer_time_us(ctx, transfer_bytes);
-    int64_t duration = ctx->estimated_tx_duration_us;
+    int64_t duration = te_estimate_transfer_time_us(ctx, transfer_bytes);
     if (ctx->last_tx_duration_us > duration) {
         duration = ctx->last_tx_duration_us;
     }
@@ -448,46 +448,35 @@ static te_schedule_window_t te_update_schedule_locked(
     return schedule;
 }
 
-static void update_schedule(esp_display_present_te_sync_context_t *ctx, size_t transfer_bytes)
+static void te_log_schedule(const te_schedule_window_t *schedule)
 {
-    portENTER_CRITICAL(&ctx->lock);
-    te_strategy_t previous_strategy = ctx->schedule.strategy;
-    gpio_int_type_t previous_edge = ctx->schedule.sync_edge;
-    te_schedule_window_t schedule = te_update_schedule_locked(ctx, transfer_bytes);
-    bool strategy_changed = schedule.strategy != TE_STRATEGY_UNKNOWN &&
-                            (schedule.strategy != previous_strategy || schedule.sync_edge != previous_edge);
-    portEXIT_CRITICAL(&ctx->lock);
-    int64_t duration_us = schedule.transfer_us;
-    int64_t period_us = schedule.frame_period_us;
-
-    if (strategy_changed) {
-        const uint16_t required =
-            te_window_required_percent(duration_us, period_us);
-        if (schedule.strategy == TE_STRATEGY_OVERRUN) {
-            ESP_LOGW(TAG,
-                     "TE schedule=%s edge=%s Tf/Tb/Ta/Ttx=%lld/%lld/%lld/%lld required=%u%%; no safe full-frame window",
-                     te_strategy_name(schedule.strategy),
-                     te_edge_name(schedule.sync_edge),
-                     (long long)schedule.frame_period_us,
-                     (long long)schedule.blanking_us,
-                     (long long)schedule.active_scan_us,
-                     (long long)schedule.transfer_us, required);
-        } else {
-            ESP_LOGI(TAG,
-                     "TE schedule=%s edge=%s Tf/Tb/Ta/Ttx=%lld/%lld/%lld/%lld phase=[%lld,%lld] blank_reuse=%lld required=%u%%",
-                     te_strategy_name(schedule.strategy),
-                     te_edge_name(schedule.sync_edge),
-                     (long long)schedule.frame_period_us,
-                     (long long)schedule.blanking_us,
-                     (long long)schedule.active_scan_us,
-                     (long long)schedule.transfer_us,
-                     (long long)schedule.phase_begin_us,
-                     (long long)schedule.phase_end_us,
-                     (long long)schedule.blanking_reuse_us,
-                     required);
-        }
+    int64_t duration_us = schedule->transfer_us;
+    int64_t period_us = schedule->frame_period_us;
+    const uint16_t required =
+        te_window_required_percent(duration_us, period_us);
+    if (schedule->strategy == TE_STRATEGY_OVERRUN) {
+        ESP_LOGW(TAG,
+                 "TE schedule=%s edge=%s Tf/Tb/Ta/Ttx=%lld/%lld/%lld/%lld required=%u%%; no safe full-frame window",
+                 te_strategy_name(schedule->strategy),
+                 te_edge_name(schedule->sync_edge),
+                 (long long)schedule->frame_period_us,
+                 (long long)schedule->blanking_us,
+                 (long long)schedule->active_scan_us,
+                 (long long)schedule->transfer_us, required);
+    } else {
+        ESP_LOGI(TAG,
+                 "TE schedule=%s edge=%s Tf/Tb/Ta/Ttx=%lld/%lld/%lld/%lld phase=[%lld,%lld] blank_reuse=%lld required=%u%%",
+                 te_strategy_name(schedule->strategy),
+                 te_edge_name(schedule->sync_edge),
+                 (long long)schedule->frame_period_us,
+                 (long long)schedule->blanking_us,
+                 (long long)schedule->active_scan_us,
+                 (long long)schedule->transfer_us,
+                 (long long)schedule->phase_begin_us,
+                 (long long)schedule->phase_end_us,
+                 (long long)schedule->blanking_reuse_us,
+                 required);
     }
-
 }
 
 void esp_display_present_te_sync_record_tx_start(esp_display_present_te_sync_context_t *ctx)
@@ -566,11 +555,19 @@ esp_err_t esp_display_present_te_sync_admit(esp_display_present_te_sync_context_
     }
     /* A poll is not a new frame request. Admission depends on the current
      * measured window, never on an old edge's unconditional freshness shortcut. */
-    update_schedule(ctx, bytes);
     portENTER_CRITICAL(&ctx->lock);
-    /* Measurements can change while the log above runs. Refresh the model
-     * under the same lock as both physical edge timestamps and the clock. */
-    (void)te_update_schedule_locked(ctx, bytes);
+    te_schedule_window_t schedule = te_update_schedule_locked(ctx, bytes);
+    if (schedule.strategy != TE_STRATEGY_UNKNOWN &&
+            (schedule.strategy != ctx->reported_strategy || schedule.sync_edge != ctx->reported_edge)) {
+        ctx->reported_strategy = schedule.strategy;
+        ctx->reported_edge = schedule.sync_edge;
+        portEXIT_CRITICAL(&ctx->lock);
+        te_log_schedule(&schedule);
+        portENTER_CRITICAL(&ctx->lock);
+        /* Recheck edges and timing after logging. If the strategy changed
+         * meanwhile, use it now and report it on the next poll. */
+        (void)te_update_schedule_locked(ctx, bytes);
+    }
     int64_t now = esp_timer_get_time();
     bool measured = ctx->schedule.frame_period_us > 0 && ctx->schedule.blanking_us > 0;
     /* A schedule update may change the selected polarity between interrupts.

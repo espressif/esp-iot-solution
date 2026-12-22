@@ -111,7 +111,7 @@ static void rectangle_reference(void)
         assert(present_image_full(&image) == full);
         present_image_prepare_repair(&image, true);
         if (trial == 0) {
-            assert(!image.repair_by_band && !image.repair_by_column);
+            assert(image.repair_mode == PRESENT_REPAIR_TRACK);
         }
         esp_display_present_rect_t area;
         while (present_image_next_repair(&image, &area)) {
@@ -135,7 +135,9 @@ static void repair_fragmentation(void)
     present_image_builder_t image;
     assert(present_image_init(&image, 65, 96, 2) == ESP_OK);
     assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {0, 0, 65, 96}) == ESP_OK);
+    assert(present_image_cover(&image, (esp_display_present_rect_t) {
+        0, 0, 65, 96
+    }) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
     for (unsigned stagger = 0; stagger < 2; ++stagger) {
         assert(present_image_begin(&image, 1, 0) == ESP_OK);
@@ -144,7 +146,7 @@ static void repair_fragmentation(void)
             assert(present_image_cover(&image, bar) == ESP_OK);
         }
         present_image_prepare_repair(&image, false);
-        assert(image.repair_by_band && image.repair_by_column == stagger);
+        assert(image.repair_mode == (stagger ? PRESENT_REPAIR_COLUMNS : PRESENT_REPAIR_ROWS));
         esp_display_present_rect_t area, retry;
         unsigned copies = 0;
         while (present_image_next_repair(&image, &area)) {
@@ -475,11 +477,113 @@ static void whole_frame_without_workspace(void)
     fail_coverage_alloc = false;
 }
 
+/* The accepted repairs of one slot and the writes of the other slot
+ * alternate across the entire screen. No coverage bitmap is available. */
+static void disjoint_repair_coverage(void)
+{
+    enum { N = PRESENT_MAX_DAMAGE_AREAS };
+    present_image_builder_t image;
+    esp_display_present_rect_t r;
+    assert(present_image_init(&image, 2 * N, 16, 2) == ESP_OK);
+    assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
+    assert(present_image_cover(&image, (esp_display_present_rect_t) {
+        0, 0, 2 * N, 16
+    }) == ESP_OK);
+    assert(present_image_commit(&image) == ESP_OK);
+    for (size_t i = 0; i < 2; ++i) {
+        assert(present_image_begin(&image, 1 - i, i) == ESP_OK);
+        for (unsigned x = i; x < 2 * N; x += 2) {
+            assert(present_image_cover(&image, (esp_display_present_rect_t) {
+                x, 0, 1, 16
+            }) == ESP_OK);
+        }
+        present_image_prepare_repair(&image, false);
+        fail_coverage_alloc = true;
+        unsigned copies = 0;
+        while (present_image_next_repair(&image, &r)) {
+            assert(!present_image_full(&image));
+            assert(present_image_mark_repaired(&image, &r) == ESP_OK);
+            ++copies;
+        }
+        fail_coverage_alloc = false;
+        assert(copies == N && present_image_full(&image));
+        assert(present_image_commit(&image) == ESP_OK);
+    }
+    present_image_deinit(&image);
+}
+
+/* Three slots accumulate two disjoint sets of 31 writes. Left-hand columns
+ * cross all row boundaries on the right, but none of the written pixels. */
+static void alternating_damage_overflow(bool repeated)
+{
+    enum { W = 96, H = 64, N = 31 };
+    uint8_t pixels[3][H][W] = {0}, reference[H][W] = {0};
+    present_image_builder_t image;
+    assert(present_image_init(&image, W, H, 3) == ESP_OK);
+    size_t baseline = SIZE_MAX;
+    for (unsigned frame = 0; frame <= 5; ++frame) {
+        size_t slot = frame % 3;
+        assert(present_image_begin(&image, slot, baseline) == ESP_OK);
+        for (unsigned i = 0; i < (frame ? N : 1); ++i) {
+            esp_display_present_rect_t r = {0, 0, W, H};
+            if (frame & 1) {
+                r = (esp_display_present_rect_t) {
+                    64, 2 * i, 32, 1
+                };
+            } else if (frame) {
+                r = (esp_display_present_rect_t) {
+                    2 * i, 0, 1, H
+                };
+            }
+            /* A fixed indicator updated in both sets needs no baseline copy. */
+            if (repeated && i == N - 1) {
+                r = (esp_display_present_rect_t) {
+                    62, 63, 1, 1
+                };
+            }
+            /* Leave one pixel of frame 3 untouched. Slot 2 still has frame 1
+             * there, so dropping the older damage would silently lose it. */
+            if (frame == 5 && i == 0) {
+                --r.width;
+            }
+            assert(present_image_cover(&image, r) == ESP_OK);
+            for (unsigned y = r.y; y < r.y + r.height; ++y) {
+                memset(&pixels[slot][y][r.x], frame + 1, r.width);
+                memset(&reference[y][r.x], frame + 1, r.width);
+            }
+        }
+        present_image_prepare_repair(&image, false);
+        unsigned copies = 0, repaired = 0;
+        esp_display_present_rect_t r;
+        while (present_image_next_repair(&image, &r)) {
+            ++copies;
+            repaired += r.width * r.height;
+            assert(baseline < 3 && copies <= W * H);
+            assert(r.x < W && r.y < H && r.width <= W - r.x && r.height <= H - r.y);
+            for (unsigned y = r.y; y < r.y + r.height; ++y) {
+                memcpy(&pixels[slot][y][r.x], &pixels[baseline][y][r.x], r.width);
+            }
+            assert(present_image_mark_repaired(&image, &r) == ESP_OK);
+        }
+        assert(!memcmp(pixels[slot], reference, sizeof(reference)));
+        if (frame == 3 || frame == 4) {
+            assert(copies == N - (unsigned)repeated);
+            assert(repaired == copies * (frame == 3 ? H : 32));
+        }
+        assert(present_image_commit(&image) == ESP_OK);
+        baseline = slot;
+    }
+    present_image_deinit(&image);
+}
+
 int main(void)
 {
     whole_frame_without_workspace();
     seeded_bitmap_band();
     stale_slot_reference();
+    alternating_damage_overflow(false);
+    alternating_damage_overflow(true);
+    disjoint_repair_coverage();
     lazy_coverage();
     rectangle_reference();
     repair_fragmentation();

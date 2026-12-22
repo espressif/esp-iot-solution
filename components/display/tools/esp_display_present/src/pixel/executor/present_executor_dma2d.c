@@ -9,6 +9,7 @@
 #endif
 #define PRESENT_PLUGIN_ENABLED PRESENT_HOST_DMA2D
 #else
+#include "sdkconfig.h"
 #include "soc/soc_caps.h"
 #define PRESENT_PLUGIN_ENABLED (SOC_DMA2D_SUPPORTED && (PRESENT_IDF_ASYNC_DMA2D_API || PRESENT_IDF_COLOR_CONVERT_DMA2D_API))
 #endif
@@ -255,7 +256,14 @@ esp_err_t esp_display_present_executor_dma2d_create(esp_display_present_executor
     }
     esp_err_t error;
 #if PRESENT_IDF_COLOR_CONVERT_DMA2D_API
-    async_color_convert_config_t cfg = {.backlog = 1, .dma_burst_size = 128};
+    async_color_convert_config_t cfg = {
+        .backlog = 1,
+#if CONFIG_ESP_DISPLAY_PRESENT_DMA2D_BURST_32
+        .dma_burst_size = 32,
+#else
+        .dma_burst_size = 128,
+#endif
+    };
     error = esp_async_color_convert_install_dma2d(&cfg, &plugin->dma);
 #else
     async_memcpy_dma2d_config_t cfg = {.backlog = 1};

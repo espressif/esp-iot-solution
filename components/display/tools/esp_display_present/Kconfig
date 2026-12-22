@@ -52,6 +52,17 @@ config ESP_DISPLAY_PRESENT_BACKEND_TASK_STACK_SIZE
         public presenter. Measure task stack high-water mark under target
         rotation/accelerator workloads before lowering below 4096.
 
+config ESP_DISPLAY_PRESENT_DMA2D_BURST_32
+    bool "Use 32-byte bursts for ESP32-S31 DMA2D pixel copies"
+    depends on IDF_TARGET_ESP32S31 && SOC_DMA2D_SUPPORTED
+    default n
+    help
+        Request 32-byte data bursts instead of 128 bytes for the presenter's
+        DMA2D copies through esp_async_color_convert. Shorter bursts may help
+        avoid RGB LCD underruns when scanout and copies share PSRAM, at the
+        cost of lower copy throughput. This affects all presenter instances
+        in this build. LCD scanout and PPA burst settings are unchanged.
+
 config ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES
     int "Default input tile byte target"
     range 64 1048576

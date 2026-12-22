@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "core/present_engine.h"
+#include "core/present_producer.h"
 #include "sync_panel.h"
 #include "../../src/platform/te/present_te_timer.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <unistd.h>
 #define OK(x) assert((x) == ESP_OK)
@@ -202,7 +204,9 @@ static void manual_without_phase_timer(void)
 }
 
 typedef struct {
-    unsigned admit_calls;
+    atomic_uint admit_calls;
+    atomic_bool opened;
+    bool has_timer;
 } gate_poll_state_t;
 
 static esp_err_t gate_poll_admit(void *user, size_t transfer_bytes, uint64_t after_edge, uint64_t *edge)
@@ -210,31 +214,44 @@ static esp_err_t gate_poll_admit(void *user, size_t transfer_bytes, uint64_t aft
     (void)transfer_bytes;
     (void)after_edge;
     gate_poll_state_t *state = user;
-    if (++state->admit_calls < 3) {
+    unsigned calls = ++state->admit_calls;
+    if (state->has_timer ? !state->opened : calls < 3) {
         return ESP_ERR_TIMEOUT;
     }
     *edge = test_now_us();
     return ESP_OK;
 }
 
-static bool gate_has_no_phase_timer(void *user)
+static bool gate_has_phase_timer(void *user)
 {
-    (void)user;
-    return false;
+    return ((gate_poll_state_t *)user)->has_timer;
 }
 
-static void te_gate_poll_without_phase_timer(void)
+static esp_display_present_tx_result_t reject_once(void *context, const esp_display_present_surface_t *surface,
+                                                   const esp_display_present_rect_t *area, uint64_t cookie)
+{
+    sync_panel_t *panel = context;
+    if (panel->panel.reject) {
+        panel->panel.reject = false;
+        return (esp_display_present_tx_result_t) {ESP_DISPLAY_PRESENT_TX_REJECTED, ESP_FAIL};
+    }
+    return sync_submit(context, surface, area, cookie);
+}
+
+static void te_gate_wait(unsigned images, unsigned slots, bool has_timer)
 {
     sync_panel_t panel;
     sync_panel_init(&panel);
-    gate_poll_state_t gate_state = {0};
+    unsigned frames = has_timer && images == 2 && slots > 1 ? 2 : 1;
+    gate_poll_state_t gate_state = {.has_timer = has_timer};
     esp_display_present_engine_config_t config = {
         .backend = {
-            .width = 4, .height = 4, .tile_rows = 2, .buffer_count = 2, .max_frames = 2,
+            .width = 4, .height = 4, .tile_rows = 2, .buffer_count = 2, .max_frames = slots,
             .format = ESP_DISPLAY_PRESENT_FORMAT_RGB565, .panel = sync_panel_interface(&panel),
+            .compose_count = images,
             .te_gate = {
                 .admit = gate_poll_admit,
-                .has_phase_timer = gate_has_no_phase_timer,
+                .has_phase_timer = gate_has_phase_timer,
                 .user = &gate_state,
             },
         },
@@ -242,20 +259,43 @@ static void te_gate_poll_without_phase_timer(void)
         .timeout_ms = 1000,
         .background_service = true,
     };
+    if (!has_timer && images) {
+        /* The worker must find the next window without owner or ISR help. */
+        panel.panel.reject = true;
+        config.backend.panel.submit = reject_once;
+    }
     esp_display_present_engine_t *presenter;
     OK(esp_display_present_engine_create(&config, &presenter));
     frame(presenter);
-    for (unsigned ms = 0; ms < 200; ++ms) {
-        usleep(1000);
-        pthread_mutex_lock(&panel.mutex);
-        unsigned count = panel.panel.count;
-        pthread_mutex_unlock(&panel.mutex);
-        if (count == 1) {
-            break;
+    if (has_timer) {
+        /* Seal all available images behind the closed gate. */
+        if (frames == 2) {
+            frame(presenter);
         }
+        for (unsigned ms = 0; !gate_state.admit_calls && ms < 200; ++ms) {
+            usleep(1000);
+        }
+        unsigned before = gate_state.admit_calls;
+        assert(before);
+        esp_display_present_frame_request_t request = {0};
+        assert(present_presenter_begin_budget(presenter, &request, 20) == ESP_ERR_TIMEOUT);
+        /* Allow the initial query and commit kick, but no worker/owner loop. */
+        assert(gate_state.admit_calls - before <= 3);
+        gate_state.opened = true;
+        esp_display_present_engine_notify_te(presenter, test_now_us());
     }
-    assert(panel.panel.count == 1 && gate_state.admit_calls >= 3);
-    sync_complete(&panel);
+    for (unsigned i = 0; i < frames; i++) {
+        unsigned count = 0;
+        for (unsigned ms = 0; !count && ms < 200; ++ms) {
+            usleep(1000);
+            pthread_mutex_lock(&panel.mutex);
+            count = panel.panel.count;
+            pthread_mutex_unlock(&panel.mutex);
+        }
+        assert(count == 1);
+        sync_complete(&panel);
+    }
+    assert(gate_state.admit_calls >= (has_timer ? 2u : images ? 4u : 3u));
     OK(esp_display_present_engine_drain(presenter, 1000));
     OK(esp_display_present_engine_stop(presenter, 1000));
     OK(esp_display_present_engine_destroy(presenter));
@@ -265,7 +305,11 @@ static void te_gate_poll_without_phase_timer(void)
 int main(void)
 {
     manual_without_phase_timer();
-    te_gate_poll_without_phase_timer();
+    for (unsigned images = 0; images <= 2; ++images) {
+        te_gate_wait(images, 2, false);
+        te_gate_wait(images, 2, true);
+    }
+    te_gate_wait(2, 1, true);
     esp_display_present_engine_config_t invalid = {.backend_kind = (esp_display_present_engine_backend_t)99};
     esp_display_present_engine_t *p = (void *)1;
     assert(esp_display_present_engine_create(&invalid, &p) == ESP_ERR_INVALID_ARG && p == NULL);

@@ -598,6 +598,12 @@ static size_t preferred_fb_rows(const esp_display_presenter_config_t *input,
 static esp_err_t create_planned_engine(present_resources_t *resources, const esp_display_presenter_config_t *input,
                                        esp_display_present_plan_config_t *config)
 {
+    /* Only the internal executor can share a ticket across independent rectangles. */
+    if (FB_LINKED && config->presenter.backend_kind == ESP_DISPLAY_PRESENT_ENGINE_FB &&
+            config->presenter.backend.copy_on_backend_worker &&
+            config->presenter.backend.render_contract == ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_PARTITION) {
+        config->presenter.backend.continue_repair = present_engine_continue_repair;
+    }
     /* Single resolve per attempt: status.plan is the plan actually used. */
     config->presenter.backend.copy_execute = config->presenter.backend.async_copy ? copy_execute : NULL;
     config->presenter.backend.copy_is_cpu = copy_is_cpu;

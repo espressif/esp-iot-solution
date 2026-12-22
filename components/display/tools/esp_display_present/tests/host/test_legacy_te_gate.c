@@ -4,10 +4,12 @@
  * Virtual clock/timer makes the boundary checks deterministic and sleep-free. */
 #include "driver/gpio.h"
 static void (*log_hook)(void);
+static unsigned log_count;
 static void test_log(const char *tag, const char *fmt, ...)
 {
     (void)tag;
     (void)fmt;
+    ++log_count;
     if (log_hook) {
         void (*hook)(void) = log_hook;
         log_hook = NULL;
@@ -207,7 +209,6 @@ int main(void)
     /* The model, edge and clock must all belong to the same locked snapshot.
      * Logging provides a deterministic ISR interleaving point: stale 10 ms
      * timing would admit at 10 ms, the new 20 ms timing must wait. */
-    ctx->schedule.strategy = TE_STRATEGY_UNKNOWN;
     ctx->te_period_us = 10000;
     ctx->blanking_duration_us = 1000;
     ctx->last_rise_time_us = 1000;
@@ -218,6 +219,18 @@ int main(void)
     log_hook = change_period_during_log;
     assert(esp_display_present_te_sync_admit(ctx, 1000, 0, &edge) == ESP_ERR_TIMEOUT);
     assert(log_hook == NULL && virtual_phase_timer->due == 20000);
+    /* During the slow/end report the measured period doubles. Admission
+     * must use fast/start immediately, then report it once on the next poll. */
+    ctx->te_period_us = 10000;
+    log_hook = change_period_during_log;
+    unsigned before = log_count;
+    assert(esp_display_present_te_sync_admit(ctx, 12000, 0, &edge) == ESP_OK);
+    assert(ctx->sync_edge == GPIO_INTR_POSEDGE && edge == 1000);
+    assert(!log_hook && log_count == before + 1);
+    assert(esp_display_present_te_sync_admit(ctx, 12000, edge, &edge) == ESP_ERR_TIMEOUT);
+    assert(log_count == before + 2);
+    assert(esp_display_present_te_sync_admit(ctx, 12000, edge, &edge) == ESP_ERR_TIMEOUT);
+    assert(log_count == before + 2);
     timer_busy = true;
     assert(esp_display_present_te_sync_destroy_budget(ctx, 0) == ESP_ERR_TIMEOUT);
     assert(removes == 1 && stop_budget == 0);

@@ -347,7 +347,11 @@ esp_err_t mock_dma_install(const mock_dma_config_t *c, mock_dma_handle_t *h)
 {
     assert(c->backlog == 1);
 #if PRESENT_IDF_COLOR_CONVERT_DMA2D_API
+#if CONFIG_ESP_DISPLAY_PRESENT_DMA2D_BURST_32
+    assert(c->dma_burst_size == 32);
+#else
     assert(c->dma_burst_size == 128);
+#endif
 #endif
     *h = (void *)create_client();
     return ESP_OK;

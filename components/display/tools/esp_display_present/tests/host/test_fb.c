@@ -1000,40 +1000,76 @@ static void single_tile_cpu_inline(void)
     }
 }
 
-static void single_tile_cpu_keeps_repair_queued(void)
+static bool allow_repair(void *user)
+{
+    return *(const bool *)user;
+}
+
+static void shared_worker_repairs(bool enable, bool allow)
 {
     scan_panel_t panel = {0};
     inline_copy_probe_t probe = {.cpu = true};
     esp_display_present_backend_config_t cfg = config(&panel, 2, ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_PARTITION);
+    cfg.width = 64;
+    cfg.height = 2;
     cfg.tile_count = 1;
     cfg.async_copy = cfg.copy_on_backend_worker = true;
     cfg.on_work = external_copy_ready;
+    cfg.continue_repair = enable ? allow_repair : NULL;
+    cfg.work_user = &allow;
     cfg.copy_execute = probe_copy;
     cfg.copy_is_cpu = probe_cpu;
     cfg.copy_user = &probe;
     present_backend_t *backend;
     OK(ops->create(&cfg, &backend));
-    esp_display_present_receipt_t first = full(backend, 0x1111);
-    finish(backend, &panel, first);
+
     esp_display_present_frame_t frame = begin(backend);
-    write_rect(backend, frame, (esp_display_present_rect_t) {
-        0, 0, 1, 1
-    }, 0x3333);
-    unsigned before_repair = probe.calls;
-    esp_display_present_receipt_t second;
-    OK(ops->end(backend, frame, &second));
-    /* Tile returned immediately, but baseline repair still needs worker work. */
-    assert(probe.calls == before_repair && !panel.cookie);
+    write_rect(backend, frame, (esp_display_present_rect_t) {0, 0, 64, 2}, 0x1111);
+    esp_display_present_receipt_t receipt;
+    OK(ops->end(backend, frame, &receipt));
+    OK(ops->service(backend));
+    finish(backend, &panel, receipt);
+    /* Two separate updates become stale when the first buffer is reused. */
+    frame = begin(backend);
+    write_rect(backend, frame, (esp_display_present_rect_t) {0, 0, 1, 1}, 0x2222);
+    write_rect(backend, frame, (esp_display_present_rect_t) {63, 0, 1, 1}, 0x3333);
+    unsigned before = probe.calls;
+    OK(ops->end(backend, frame, &receipt));
+    /* The single CPU tile returns immediately. Repairs still run on the worker. */
+    assert(probe.calls == before && !panel.cookie);
     assert(ops->copy_work(backend));
     for (unsigned i = 0; !panel.cookie && i < 32; ++i) {
         OK(ops->service(backend));
         (void)ops->copy_work(backend);
     }
-    assert(panel.cookie && probe.calls > before_repair);
-    finish(backend, &panel, second);
+    assert(panel.cookie && probe.calls > before);
+    finish(backend, &panel, receipt);
     const uint16_t *pixels = panel.current.pixels;
-    for (unsigned i = 0; i < 16; ++i) {
-        assert(pixels[i] == (i ? 0x1111 : 0x3333));
+    for (unsigned x = 0; x < 64; ++x) {
+        assert(pixels[x] == (x == 0 ? 0x2222 : x == 63 ? 0x3333 : 0x1111));
+        assert(pixels[x + 64] == 0x1111);
+    }
+
+    frame = begin(backend);
+    /* 31 writes plus two stale pixels exceed the 32-entry tracking list. */
+    for (unsigned x = 0; x < 62; x += 2) {
+        write_rect(backend, frame, (esp_display_present_rect_t) {x, 1, 1, 1}, 0x4444);
+    }
+    OK(ops->end(backend, frame, &receipt));
+    before = probe.calls;
+    assert(ops->copy_work(backend));
+    assert(probe.calls == before + (enable && allow ? 2 : 1));
+    OK(ops->service(backend));
+    if (!enable || !allow) {
+        assert(!panel.cookie && ops->copy_work(backend));
+        OK(ops->service(backend));
+    }
+    assert(panel.cookie && probe.calls == before + 2);
+    finish(backend, &panel, receipt);
+    pixels = panel.current.pixels;
+    for (unsigned x = 0; x < 64; ++x) {
+        assert(pixels[x] == (x == 0 ? 0x2222 : x == 63 ? 0x3333 : 0x1111));
+        assert(pixels[x + 64] == (x < 62 && !(x & 1) ? 0x4444 : 0x1111));
     }
     OK(ops->stop(backend, 1000));
     OK(ops->destroy(backend));
@@ -1233,7 +1269,9 @@ int main(void)
     borrowed_logical_canvas_across_rotation();
     aligned_internal_capacity_across_rotation();
     serial_full_conversion();
-    single_tile_cpu_keeps_repair_queued();
+    shared_worker_repairs(false, true);
+    shared_worker_repairs(true, false);
+    shared_worker_repairs(true, true);
     single_tile_cpu_inline();
     synchronous_copy_validation_rejects_bad_request();
     synchronous_full_rotation_90();

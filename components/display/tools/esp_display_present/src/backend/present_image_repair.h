@@ -23,7 +23,15 @@ typedef struct {
     bool full;                                                  /**< True when full-frame coverage applies. */
 } present_damage_set_t;
 
-/** @brief Conservative missing regions for one physical image; overflow repairs in full. */
+/** @brief Region tracking and cursor strategies, stored in one byte. */
+enum {
+    PRESENT_REPAIR_TRACK,   /**< Track accepted coverage for possibly overlapping regions. */
+    PRESENT_REPAIR_ROWS,    /**< Sweep uncovered gaps by horizontal bands. */
+    PRESENT_REPAIR_COLUMNS, /**< Sweep in transposed coordinates. */
+    PRESENT_REPAIR_RECTS,   /**< Copy independent rectangles without subdividing them. */
+};
+
+/** @brief Missing regions for one image. On overflow, count retains the prefix for one frame. */
 typedef struct {
     esp_display_present_rect_t areas[PRESENT_IMAGE_STALE_AREAS];
     size_t count;
@@ -60,8 +68,7 @@ typedef struct {
     size_t rect;                 /**< Current repair rectangle index. */
     size_t offset;               /**< Pixel offset cursor within current repair rectangle. */
     bool repair_ready;           /**< True once repair spans have been prepared. */
-    bool repair_by_band;         /**< Advance all gaps in a fixed coverage band together. */
-    bool repair_by_column;       /**< Exact and repair rectangles use transposed coordinates. */
+    uint8_t repair_mode;         /**< How to traverse and account for missing regions. */
     bool full_covered;           /**< True when candidate is fully covered. */
     size_t repaired_pixels;      /**< Count of pixels repaired for telemetry/testing. */
 } present_image_builder_t;

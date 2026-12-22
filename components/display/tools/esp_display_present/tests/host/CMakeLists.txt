@@ -163,7 +163,7 @@ endif()
 # Compile independent plugin sets and both P4 SRM macro-block sizes.
 # Disabled plugins have no mock
 # driver symbols, so accidental dependencies fail the link (including CPU-only).
-foreach(variant cpu ppa dma2d both ppa_mb16 both_color both_legacy both_legacy_ecc both_legacy_flash)
+foreach(variant cpu ppa dma2d both ppa_mb16 both_color both_color_burst32 both_legacy both_legacy_ecc both_legacy_flash)
     set(has_ppa 0)
     set(has_dma2d 0)
     if(variant STREQUAL "ppa" OR variant MATCHES "^both" OR variant STREQUAL "ppa_mb16")
@@ -184,6 +184,9 @@ foreach(variant cpu ppa dma2d both ppa_mb16 both_color both_legacy both_legacy_e
         PRESENT_HOST_PPA_MB_HEIGHT=${ppa_mb_height})
     if(variant MATCHES "^both_(color|legacy)")
         target_compile_definitions(test_executor_${variant} PRIVATE PRESENT_IDF_COLOR_CONVERT_DMA2D_API=1)
+    endif()
+    if(variant STREQUAL "both_color_burst32")
+        target_compile_definitions(test_executor_${variant} PRIVATE CONFIG_ESP_DISPLAY_PRESENT_DMA2D_BURST_32=1)
     endif()
     if(variant MATCHES "^both_legacy")
         target_compile_definitions(test_executor_${variant} PRIVATE PRESENT_IDF_DMA2D_ALIGNMENT_API=0)
