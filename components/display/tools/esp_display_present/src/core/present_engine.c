@@ -813,8 +813,8 @@ esp_err_t present_engine_resolve_rows_impl(esp_display_present_engine_t *present
     if (out) {
         *out = 0;
     }
-    /* Caller checked the owner and holds the gate. valid_lease rejects a lease
-     * that belonged to the previous owner. */
+    /* Caller checked the owner and serialized the producer. Keep this a
+     * read-only query of producer state; workers run concurrently. */
     if (!out || !stride || !requested) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -1187,13 +1187,11 @@ esp_err_t present_presenter_resolve_lease_rows(esp_display_present_engine_t *pre
     if (ret != ESP_OK) {
         return ret;
     }
-    (void)present_mutex_take(presenter->gate, UINT32_MAX);
-    /* Construct a transient validation view from the authoritative held lease.
-     * The caller's token still passes valid_lease; no implicit reacquisition. */
+    /* The facade mutex excludes submit, cancel, rotation, rebind and stop.
+     * Neither worker nor ISR writes the held lease or its layout. Preserve
+     * native token validation without serializing with backend service. */
     const esp_display_present_lease_t lease = {.id = id, .surface = presenter->held.surface};
-    ret = present_engine_resolve_rows_impl(presenter, &lease, stride, requested, out);
-    present_engine_give_gate(presenter);
-    return ret;
+    return present_engine_resolve_rows_impl(presenter, &lease, stride, requested, out);
 }
 
 esp_err_t esp_display_present_engine_commit_frame(esp_display_present_engine_t *presenter, const esp_display_present_frame_coverage_t *coverage)

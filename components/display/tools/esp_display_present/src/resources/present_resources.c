@@ -162,9 +162,21 @@ static void resolve_worker_policy(esp_display_present_plan_config_t *plan)
         backend->copy_on_backend_worker = plan->resources.image_count == 1;
     }
 
+#if CONFIG_ESP_DISPLAY_PRESENT_REGION_INLINE
+    backend->deferred_submit = false;
+#else
     bool region = plan->presenter.backend_kind == ESP_DISPLAY_PRESENT_ENGINE_REGION;
     backend->deferred_submit = region && plan->resources.tile_count == 2;
+#endif
     plan->presenter.background_service = backend->async_copy || backend->deferred_submit;
+#if CONFIG_IDF_TARGET_ESP32S3
+    /* A single tile cannot overlap rendering with its CPU copy. Keep the
+     * background service for TE output while the caller fills the other image. */
+    if (plan->presenter.backend_kind == ESP_DISPLAY_PRESENT_ENGINE_TE &&
+            plan->resources.tile_count == 1 && plan->resources.image_count == 2) {
+        backend->async_copy = false;
+    }
+#endif
 
     /* All backend topologies share one application override. Zero snapshots
      * producer priority at creation/bind; frame processing never changes it. */
@@ -552,12 +564,55 @@ static esp_err_t create_lcd_io_adapter(present_resources_t *resources, const esp
     return esp_display_present_lcd_io_get_output_caps(resources->spi, &config->output);
 }
 
+#if CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES > CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES
+/* Keep the original tile count. Reserve the same 128 KiB for two tiles as
+ * default_tiles(), scaled to 64 KiB for a single tile. Heap checks are hints. */
+static size_t preferred_fb_rows(const esp_display_presenter_config_t *input,
+                                const esp_display_present_plan_config_t *config)
+{
+    size_t rows = config->presenter.backend.tile_rows;
+    size_t count = config->resources.tile_count;
+    if (!count || config->presenter.backend_kind != ESP_DISPLAY_PRESENT_ENGINE_FB ||
+            input->target.drawbuf.lines || input->target.drawbuf.in_psram ||
+            input->pixel_format != ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB565) {
+        return rows;
+    }
+    size_t stride = (size_t)input->width * 2;
+    size_t preferred = CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES / stride;
+    if (preferred > input->height) {
+        preferred = input->height;
+    }
+    if (preferred <= rows || !present_internal_dma_pool_available(preferred * stride)) {
+        return rows;
+    }
+#ifndef PRESENT_HOST
+    size_t available = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (available / count < preferred * stride + 64 * 1024) {
+        return rows;
+    }
+#endif
+    return preferred;
+}
+#endif
+
 static esp_err_t create_planned_engine(present_resources_t *resources, const esp_display_presenter_config_t *input,
                                        esp_display_present_plan_config_t *config)
 {
     /* Single resolve per attempt: status.plan is the plan actually used. */
     config->presenter.backend.copy_execute = config->presenter.backend.async_copy ? copy_execute : NULL;
     config->presenter.backend.copy_is_cpu = copy_is_cpu;
+#if CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES > CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES
+    size_t base_rows = config->presenter.backend.tile_rows;
+    size_t preferred = preferred_fb_rows(input, config);
+    if (preferred > base_rows) {
+        config->presenter.backend.tile_rows = preferred;
+        esp_err_t attempt = present_engine_create_with_plan(config, &resources->status.plan, &resources->presenter);
+        if (attempt != ESP_ERR_NO_MEM) {
+            return attempt;
+        }
+        config->presenter.backend.tile_rows = base_rows;
+    }
+#endif
     esp_err_t error = present_engine_create_with_plan(config, &resources->status.plan, &resources->presenter);
     if (error != ESP_ERR_NO_MEM || input->target.drawbuf.buffers != 0 || config->resources.tile_count != 2) {
         return error;
@@ -583,6 +638,31 @@ static esp_err_t create_planned_engine(present_resources_t *resources, const esp
     config->presenter.backend.copy_is_cpu = copy_is_cpu;
     return present_engine_create_with_plan(config, &resources->status.plan, &resources->presenter);
 }
+
+#ifndef PRESENT_HOST
+/* Report the final pools, including any allocation retry. TE compose images
+ * are not driver framebuffers. Keep the target line readable by 1.x tools. */
+static void log_target(const esp_display_present_resolved_plan_t *plan, const esp_display_present_hw_config_t *hw)
+{
+    static const char *const names[] = {
+        [ESP_DISPLAY_PRESENT_ENGINE_MODE_NONE] = "NONE",
+        [ESP_DISPLAY_PRESENT_ENGINE_MODE_DOUBLE_FULL] = "DOUBLE_FULL",
+        [ESP_DISPLAY_PRESENT_ENGINE_MODE_TRIPLE_FULL] = "TRIPLE_FULL",
+        [ESP_DISPLAY_PRESENT_ENGINE_MODE_DOUBLE_DIRECT] = "DOUBLE_DIRECT",
+        [ESP_DISPLAY_PRESENT_ENGINE_MODE_TRIPLE_PARTIAL] = "TRIPLE_PARTIAL",
+        [ESP_DISPLAY_PRESENT_ENGINE_MODE_TE_SYNC] = "TE_SYNC",
+        [ESP_DISPLAY_PRESENT_ENGINE_MODE_DOUBLE_PARTIAL] = "DOUBLE_PARTIAL",
+    };
+    bool fb = plan->normalized.backend_kind == ESP_DISPLAY_PRESENT_ENGINE_FB;
+    const char *panel = !fb ? "IO/GRAM" : hw->panel_type == ESP_DISPLAY_PRESENT_PANEL_RGB ? "RGB" : "MIPI_DSI";
+    unsigned mode = plan->normalized.mode;
+    ESP_LOGI("present_target", "target: mode=%s panel=%s gram=%u rotation=%d te=%u fb=%u drawbuf=%ux%u",
+             mode > 0 && mode < sizeof(names) / sizeof(names[0]) ? names[mode] : "UNKNOWN",
+             panel, (unsigned)!fb, (int)hw->rotation, (unsigned)(plan->normalized.backend_kind == ESP_DISPLAY_PRESENT_ENGINE_TE),
+             fb ? (unsigned)plan->images.count : 0, plan->tiles.count ? (unsigned)plan->normalized.backend.tile_rows : 0,
+             (unsigned)plan->tiles.count);
+}
+#endif
 
 esp_err_t present_resources_create(const esp_display_presenter_config_t *input, bool bounce,
                                    esp_display_present_scanout_vsync_fn on_vsync, void *vsync_user, present_resources_t **out)
@@ -646,6 +726,9 @@ esp_err_t present_resources_create(const esp_display_presenter_config_t *input, 
     }
     (void)present_resources_select_executor(resources, config.presenter.backend.rotation);
     resources->status.ready = resources->scanout == NULL && !resources->te_required;
+#ifndef PRESENT_HOST
+    log_target(plan, &input->target.hw);
+#endif
     *out = resources;
     return ESP_OK;
 

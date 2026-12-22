@@ -15,7 +15,7 @@ esp_err_t present_presenter_begin_budget(esp_display_present_engine_t *, const e
 /** @brief Cancel the active pre-commit frame on the owner task within an explicit budget. */
 esp_err_t present_presenter_cancel_budget(esp_display_present_engine_t *, uint32_t);
 
-/** @brief Resolve legal rows for @p stride in an unconsumed lease on the owner task. */
+/** @brief Owner-only row query. Caller must serialize producer and control calls (facade mutex). */
 esp_err_t present_presenter_resolve_lease_rows(esp_display_present_engine_t *, esp_display_present_lease_id_t,
                                                size_t stride, uint32_t requested, uint32_t *out);
 /** @brief Submit rendered buffer contents for an acquired lease on the owner task. */

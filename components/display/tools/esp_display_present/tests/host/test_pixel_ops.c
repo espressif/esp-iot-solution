@@ -6,9 +6,39 @@
 #include <assert.h>
 #include <string.h>
 
+/* Exercise the aligned pairs, mixed alignments and odd tails. */
+static void check_swap_rows(void)
+{
+    _Alignas(4) uint16_t source[24], destination[24], expected[24];
+    for (unsigned width = 1; width <= 21; ++width) {
+        for (unsigned mode = 0; mode < 6; ++mode) {
+            unsigned from = mode & 1U;
+            unsigned to = mode < 4 ? mode >> 1 : from;
+            uint16_t *output = mode < 4 ? destination : source;
+            for (unsigned i = 0; i < 24; ++i) {
+                source[i] = (uint16_t)(0x80ffU + i * 0x103U);
+            }
+            memset(destination, 0xa5, sizeof(destination));
+            memcpy(expected, output, sizeof(expected));
+            for (unsigned x = 0; x < width; ++x) {
+                uint16_t v = source[from + x];
+                expected[to + x] = (uint16_t)((v >> 8) | (v << 8));
+            }
+            esp_display_present_copy_request_t request = {
+                .src = {source + from, sizeof(source) - from * 2, {width, 1, width * 2, ESP_DISPLAY_PRESENT_FORMAT_RGB565, ESP_DISPLAY_PRESENT_ORDER_NATIVE}},
+                .dst = {output + to, sizeof(destination) - to * 2, {width, 1, width * 2, ESP_DISPLAY_PRESENT_FORMAT_RGB565, ESP_DISPLAY_PRESENT_ORDER_SWAPPED}},
+                .src_area = {0, 0, width, 1},
+            };
+            assert(esp_display_present_pixel_execute_cpu(&request) == ESP_OK);
+            assert(!memcmp(output, expected, sizeof(expected)));
+        }
+    }
+}
+
 /* Links only the stateless implementation: no OS/worker/engine library. */
 int main(void)
 {
+    check_swap_rows();
     const uint16_t source[] = {0x1234, 0x2345, 0x3456, 0x4567, 0x5678, 0x6789};
     uint16_t destination[6] = {0};
     esp_display_present_copy_request_t request = {

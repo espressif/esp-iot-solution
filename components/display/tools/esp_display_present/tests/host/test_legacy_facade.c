@@ -361,7 +361,7 @@ static void gram_count_selects_submission(void)
             esp_display_presenter_effective_config_t effective;
             OK(esp_display_presenter_get_effective_config(presenter, &effective));
             assert(effective.tile_count == expected && effective.draw_buffer_count == expected);
-            assert(backend_workers_created == backends_before + (expected == 2));
+            assert(backend_workers_created == backends_before + (REGION_USES_WORKER && expected == 2));
             assert(pixel_workers_created == pixels_before);
             start_frame(presenter, false, true);
             (void)draw(presenter, 0x1234);
@@ -1135,7 +1135,9 @@ static void aligned_row_bands(void)
     esp_display_present_area_t damage[64], output[64];
     for (size_t i = 0; i < 64; ++i) {
         int x = i % 8, y = i % 3 ? 0 : 3;
-        damage[i] = (esp_display_present_area_t) {x, y, x, y};
+        damage[i] = (esp_display_present_area_t) {
+            x, y, x, y
+        };
     }
     esp_display_present_surface_request_t request = {
         .dirty_areas = damage, .render_alignment = {.x_pixels = 8, .width_pixels = 8},
@@ -1158,7 +1160,9 @@ static void aligned_row_bands(void)
         request.dirty_area_count = cases[i].size;
         request.render_alignment.y_pixels = cases[i].y_step;
         request.render_alignment.height_pixels = cases[i].height_step;
-        damage[3] = cases[i].bridge ? (esp_display_present_area_t) {2, 1, 2, 2} : original;
+        damage[3] = cases[i].bridge ? (esp_display_present_area_t) {
+            2, 1, 2, 2
+} : original;
         size_t count;
         bool full;
         OK(begin_frame_eventually(presenter, &request, output, 64, &count, &full));
@@ -1180,10 +1184,14 @@ static void aligned_row_bands(void)
     size_t n = 0;
     for (int length = 1; length <= 8; ++length) {
         for (int x = 0; x + length <= 8; ++x) {
-            damage[n++] = (esp_display_present_area_t) {x, 0, x + length - 1, 0};
+            damage[n++] = (esp_display_present_area_t) {
+                x, 0, x + length - 1, 0
+            };
         }
     }
-    damage[n++] = (esp_display_present_area_t) {0, 3, 0, 3};
+    damage[n++] = (esp_display_present_area_t) {
+        0, 3, 0, 3
+    };
     request.dirty_area_count = n;
     request.render_alignment.y_pixels = request.render_alignment.height_pixels = 1;
     size_t count;
@@ -1457,6 +1465,8 @@ static void rotation_observes_tracking(void)
     cfg.pipeline_acquire_timeout_ms = 1;
     esp_display_presenter_t *presenter;
     OK(esp_display_presenter_create(&cfg, &presenter));
+    esp_display_presenter_drawbuf_t pool;
+    assert(esp_display_presenter_get_drawbuf(presenter, &pool) == ESP_ERR_INVALID_STATE);
     size_t count;
     bool full;
     assert(esp_display_presenter_begin_next_frame(presenter, NULL, NULL, 0, &count, &full) == ESP_ERR_TIMEOUT);
@@ -1625,7 +1635,7 @@ static void region_psram_fallback_path(void)
         assert(pixel_workers_created == pixels_before);
         /* DEFAULT remains CALLER even after PSRAM fallback. */
         /* The failed automatic D2 attempt joins its worker; final D1 has none. */
-        assert(backend_workers_created == backends_before + (profile == 2));
+        assert(backend_workers_created == backends_before + (REGION_USES_WORKER && profile == 2));
         unsigned allocations_before = allocation_index;
         immediate = true;
         start_frame(presenter, false, true);
@@ -2187,9 +2197,13 @@ static void large_damage_capacity(void)
     /* The 33rd point must survive compaction, including the gap we now ask
      * the producer to paint. No particular merge order is required. */
     for (int i = 0; i < 32; ++i) {
-        damage[i] = (esp_display_present_area_t) {i % 16, i / 16, i % 16, i / 16};
+        damage[i] = (esp_display_present_area_t) {
+            i % 16, i / 16, i % 16, i / 16
+        };
     }
-    damage[32] = (esp_display_present_area_t) {15, 3, 15, 3};
+    damage[32] = (esp_display_present_area_t) {
+        15, 3, 15, 3
+    };
     request.dirty_area_count = 33;
     OK(esp_display_presenter_begin_next_frame(presenter, &request, output, 128, &count, &full));
     assert(!full && count <= 32);
@@ -2808,6 +2822,10 @@ static void unbound_create_and_session_handoff(void)
     assert(esp_display_presenter_begin_next_frame(presenter, NULL, NULL, 0, &count, &full) == ESP_ERR_INVALID_STATE);
     assert(esp_display_presenter_set_rotation(presenter, ESP_DISPLAY_PRESENT_ROTATE_180) == ESP_ERR_INVALID_STATE);
     assert(esp_display_presenter_get_drawbuf(presenter, &pool) == ESP_ERR_INVALID_STATE);
+    /* A control task can inspect allocation counts without borrowing addresses. */
+    esp_display_presenter_effective_config_t effective;
+    OK(esp_display_presenter_get_effective_config(presenter, &effective));
+    assert(effective.tile_count == 1);
     assert(esp_display_presenter_release_producer(presenter) == ESP_ERR_INVALID_STATE);
 
     pthread_mutex_lock(&ctx.lock);

@@ -217,6 +217,17 @@ target_link_options(test_legacy_resources PRIVATE
 add_test(NAME legacy_resources COMMAND test_legacy_resources)
 set_tests_properties(legacy_resources PROPERTIES TIMEOUT 15)
 
+add_executable(test_fb_tile_growth test_fb_tile_growth.c ${PRESENT_RESOURCE_SOURCES})
+target_include_directories(test_fb_tile_growth PRIVATE ../../include ../../src)
+target_compile_definitions(test_fb_tile_growth PRIVATE PRESENT_HOST=1
+    CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES=64 CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES=128)
+target_compile_options(test_fb_tile_growth PRIVATE -Wall -Wextra -Werror -Wno-unused-function -UNDEBUG)
+target_link_libraries(test_fb_tile_growth PRIVATE present_engine)
+target_link_options(test_fb_tile_growth PRIVATE
+    -Wl,--wrap=present_alloc_pixels_in -Wl,--wrap=present_internal_dma_pool_available)
+add_test(NAME fb_tile_growth COMMAND test_fb_tile_growth)
+set_tests_properties(fb_tile_growth PROPERTIES TIMEOUT 15)
+
 # Keep facade/resource test link units separate from the internal engine.
 add_library(present_legacy_resources STATIC ${PRESENT_RESOURCE_SOURCES})
 target_include_directories(present_legacy_resources PUBLIC ../../include
@@ -328,13 +339,17 @@ target_link_libraries(test_resource_policy PRIVATE present_engine)
 target_link_options(test_resource_policy PRIVATE -Wl,--wrap=present_psram_can_fit)
 add_test(NAME resource_policy COMMAND test_resource_policy)
 
-# Same policy matrix with an explicit application override for every topology.
-add_executable(test_resource_priority_override test_resource_policy.c ../../src/resources/present_resources.c)
-target_link_libraries(test_resource_priority_override PRIVATE present_engine)
-target_compile_definitions(test_resource_priority_override PRIVATE PRESENT_HOST=1 CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY=9)
-target_compile_options(test_resource_priority_override PRIVATE -Wall -Wextra -Werror -Wno-unused-function -UNDEBUG)
-target_link_options(test_resource_priority_override PRIVATE -Wl,--wrap=present_psram_can_fit)
-add_test(NAME resource_priority_override COMMAND test_resource_priority_override)
+# Exercise priority overrides and the S3 single-tile path independently.
+foreach(variant IN ITEMS resource_priority_override resource_s3)
+    add_executable(test_${variant} test_resource_policy.c ../../src/resources/present_resources.c)
+    target_link_libraries(test_${variant} PRIVATE present_engine)
+    target_compile_definitions(test_${variant} PRIVATE PRESENT_HOST=1)
+    target_compile_options(test_${variant} PRIVATE -Wall -Wextra -Werror -Wno-unused-function -UNDEBUG)
+    target_link_options(test_${variant} PRIVATE -Wl,--wrap=present_psram_can_fit)
+    add_test(NAME ${variant} COMMAND test_${variant})
+endforeach()
+target_compile_definitions(test_resource_priority_override PRIVATE CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY=9)
+target_compile_definitions(test_resource_s3 PRIVATE CONFIG_IDF_TARGET_ESP32S3=1)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 

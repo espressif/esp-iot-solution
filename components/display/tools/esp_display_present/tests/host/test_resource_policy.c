@@ -11,7 +11,7 @@ bool __wrap_present_psram_can_fit(size_t bytes, size_t count)
     return psram_available;
 }
 
-/* Final input count alone selects the REGION submission task. Routing and
+/* The submit policy and final input count select the REGION submission task. Routing and
  * memory fallback must not change it. panel_io_emit checks wire ownership. */
 static const struct {
     bool prefer_psram, available, swap;
@@ -43,7 +43,7 @@ static void region_policy(void)
                     assert(!plan.presenter.backend.tx_staging && !plan.presenter.backend.async_copy);
                     assert(!plan.presenter.backend.in_place && !plan.presenter.backend.copy_on_backend_worker);
                     size_t tiles = count ? count : 2;
-                    bool deferred = tiles == 2;
+                    bool deferred = REGION_USES_WORKER && tiles == 2;
                     assert(plan.resources.tile_count == tiles);
                     assert(plan.presenter.backend.deferred_submit == deferred);
                     assert(plan.presenter.background_service == deferred);
@@ -90,7 +90,7 @@ static void full_screen_partition_budget(void)
     OK(esp_display_present_plan_resolve(&plan, &resolved));
     assert(resolved.tiles.count == 2 && resolved.tiles.bytes_each == 460800);
     assert(resolved.tiles.memory == ESP_DISPLAY_PRESENT_MEMORY_EXTERNAL && !resolved.conversion.count);
-    assert(resolved.pixel_bytes == 921600 && resolved.stack_bytes == 4096);
+    assert(resolved.pixel_bytes == 921600 && resolved.stack_bytes == (REGION_USES_WORKER ? 4096u : 0));
     input.target.drawbuf.lines = 16;
     OK(present_resources_plan(&input, false, &plan));
     assert(plan.extra_bytes == reserved); /* Internal S budget does not grow with D. */
@@ -130,7 +130,12 @@ static void framebuffer_and_te_workers(void)
                         size_t tiles = partial ? count ? count : 2 : 0;
                         assert(plan.resources.tile_count == tiles);
                         assert(plan.presenter.backend.copy_on_backend_worker == (te ? images == 1 : true));
-                        assert(plan.presenter.backend.async_copy && plan.presenter.background_service);
+                        bool inline_copy = false;
+#if CONFIG_IDF_TARGET_ESP32S3
+                        inline_copy = te && tiles == 1 && images == 2;
+#endif
+                        assert(plan.presenter.backend.async_copy == !inline_copy);
+                        assert(plan.presenter.background_service);
                         assert(!plan.presenter.backend.tx_staging && !plan.presenter.backend.in_place);
                         assert(!plan.presenter.backend.deferred_submit);
                         assert(plan.presenter.worker_priority == CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY);

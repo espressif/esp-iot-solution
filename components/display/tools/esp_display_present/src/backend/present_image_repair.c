@@ -9,18 +9,19 @@
 #include <string.h>
 #include <assert.h>
 
-static void damage_add(present_damage_set_t *damage, esp_display_present_rect_t a)
+/* Overflow leaves the exact rectangles intact for bitmap promotion. */
+static bool damage_try_add(present_damage_set_t *damage, esp_display_present_rect_t a)
 {
     if (damage->full) {
-        return;
+        return true;
     }
     for (size_t i = 0; i < damage->count; i++) {
         if (present_rect_contains(damage->areas[i], a)) {
-            return;
+            return true;
         }
         if (present_rect_contains(a, damage->areas[i])) {
             damage->areas[i] = a;
-            return;
+            return true;
         }
         if (present_rect_merge_adjacent(&damage->areas[i], a)) {
             for (size_t j = 0; j < damage->count;) {
@@ -35,15 +36,22 @@ static void damage_add(present_damage_set_t *damage, esp_display_present_rect_t 
                     j++;
                 }
             }
-            return;
+            return true;
         }
     }
     if (damage->count == PRESENT_MAX_DAMAGE_AREAS) {
-        damage->full = true;
-        damage->count = 0;
-        return;
+        return false;
     }
     damage->areas[damage->count++] = a;
+    return true;
+}
+
+static void damage_add(present_damage_set_t *damage, esp_display_present_rect_t a)
+{
+    if (!damage_try_add(damage, a)) {
+        damage->full = true;
+        damage->count = 0;
+    }
 }
 esp_err_t present_image_init(present_image_builder_t *builder, uint32_t w, uint32_t h, size_t history_slots)
 {
@@ -172,23 +180,21 @@ static esp_err_t cover_exact(present_image_builder_t *builder, esp_display_prese
         bitmap_cover(builder, area);
         return ESP_OK;
     }
-    present_damage_set_t previous = builder->workspace->exact;
-    damage_add(&builder->workspace->exact, area);
-    if (!builder->workspace->exact.full && builder->workspace->exact.count == 1 &&
-            builder->workspace->exact.areas[0].x == 0 && builder->workspace->exact.areas[0].y == 0 &&
-            builder->workspace->exact.areas[0].width == builder->width && builder->workspace->exact.areas[0].height == builder->height) {
-        builder->full_covered = true;
-    }
-    if (builder->workspace->exact.full) {
+    present_damage_set_t *exact = &builder->workspace->exact;
+    if (!damage_try_add(exact, area)) {
         builder->coverage = present_alloc_large(builder->coverage_bytes);
         if (!builder->coverage) {
-            builder->workspace->exact = previous;
             return builder->coverage_error = ESP_ERR_NO_MEM;
         }
-        for (size_t i = 0; i < previous.count; ++i) {
-            bitmap_cover(builder, previous.areas[i]);
+        for (size_t i = 0; i < exact->count; ++i) {
+            bitmap_cover(builder, exact->areas[i]);
         }
         bitmap_cover(builder, area);
+        exact->full = true;
+        exact->count = 0;
+    } else if (!exact->full && exact->count == 1 && exact->areas[0].x == 0 && exact->areas[0].y == 0 &&
+               exact->areas[0].width == builder->width && exact->areas[0].height == builder->height) {
+        builder->full_covered = true;
     }
     return ESP_OK;
 }

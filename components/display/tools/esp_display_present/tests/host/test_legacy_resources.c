@@ -591,7 +591,7 @@ static void tile_count_and_te_workers(void)
         esp_display_present_plan_config_t plan;
         OK(present_resources_plan(&input, false, &plan));
         assert(!plan.presenter.backend.async_copy);
-        bool expected = count != 1;
+        bool expected = REGION_USES_WORKER && count != 1;
         assert(plan.presenter.backend.deferred_submit == expected);
         assert(plan.presenter.background_service == expected);
         assert(plan.presenter.worker_priority == (expected ? CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY : 0));
@@ -612,7 +612,12 @@ static void tile_count_and_te_workers(void)
             input.target.drawbuf.buffers = tiles;
             esp_display_present_plan_config_t plan;
             OK(present_resources_plan(&input, false, &plan));
-            assert(plan.presenter.backend.async_copy && plan.presenter.background_service);
+            bool inline_copy = false;
+#if CONFIG_IDF_TARGET_ESP32S3
+            inline_copy = tiles == 1 && images == 2;
+#endif
+            assert(plan.presenter.backend.async_copy == !inline_copy);
+            assert(plan.presenter.background_service);
             assert(plan.presenter.backend.copy_on_backend_worker == (images == 1));
             assert(plan.presenter.worker_priority == CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY);
             plan.output = (esp_display_present_output_caps_t) {
@@ -620,7 +625,7 @@ static void tile_count_and_te_workers(void)
             };
             esp_display_present_resolved_plan_t resolved;
             OK(esp_display_present_plan_resolve(&plan, &resolved));
-            assert(resolved.stack_bytes == (images == 1 ? 4096 : 8192));
+            assert(resolved.stack_bytes == (images == 1 || inline_copy ? 4096 : 8192));
             if (images == 1) {
                 size_t shared_bytes = resolved.required_bytes;
                 plan.presenter.backend.copy_on_backend_worker = false;

@@ -15,6 +15,13 @@
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
+
+#if CONFIG_ESP_DISPLAY_PRESENT_REGION_INLINE
+#define REGION_USES_WORKER 0
+#else
+#define REGION_USES_WORKER 1
+#endif
+
 #define OK(x) assert((x) == ESP_OK)
 struct fake_lcd {
     unsigned available_fbs; /* Zero retains the three-FB fixture default. */

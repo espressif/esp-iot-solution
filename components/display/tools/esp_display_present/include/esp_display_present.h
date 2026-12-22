@@ -357,10 +357,16 @@ typedef struct {
 /**
  * @brief Inspect the presenter draw-buffer pool in PARTITION modes.
  *
+ * Query before the first frame or from the bound producer task. After a
+ * handoff, query again from the new producer. Other tasks can read the
+ * allocated tile count with esp_display_presenter_get_effective_config().
+ *
  * @param[in]  presenter   Presenter handle.
  * @param[out] out_drawbuf Draw-buffer pool descriptor populated on success.
  *
- * @return ESP_OK on success, ESP_ERR_INVALID_ARG on NULL arguments, or ESP_ERR_NOT_SUPPORTED for non-PARTITION modes.
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG on NULL arguments, or
+ *         ESP_ERR_INVALID_STATE if the pool is unavailable, the mode is not
+ *         PARTITION, or a different task owns the producer.
  */
 esp_err_t esp_display_presenter_get_drawbuf(
     const esp_display_presenter_t *presenter,

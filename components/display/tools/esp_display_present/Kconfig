@@ -1,5 +1,13 @@
 menu "Display presenter"
 
+config ESP_DISPLAY_PRESENT_REGION_INLINE
+    bool "Submit REGION tiles from the caller"
+    default n
+    help
+        Skip the background submit task for two Panel IO draw buffers
+        without TE. This can improve continuous throughput but may increase
+        caller latency and delay lower priority tasks on the same core.
+
 choice ESP_DISPLAY_PRESENT_BACKENDS
     prompt "Linked display backends"
     default ESP_DISPLAY_PRESENT_BACKENDS_ALL
@@ -52,6 +60,18 @@ config ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES
         Used only when drawbuf.lines is zero. Rounded down to logical whole
         rows and capped by height. At least one row is allocated, so a single
         row may exceed this target. Explicit drawbuf.lines takes precedence.
+
+config ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES
+    int "Optional larger partial framebuffer tile target (bytes)"
+    depends on ESP_DISPLAY_PRESENT_BACKENDS_ALL || ESP_DISPLAY_PRESENT_BACKENDS_FB
+    range 0 1048576
+    default 0
+    help
+        Zero keeps the default tile size. With automatic rows and internal
+        RGB565 partial framebuffer tiles, try this larger target only when
+        internal DMA memory permits. For example, 49152 gives 30 rows at
+        width 800 or 24 at width 1024. On allocation failure, retry the
+        default rows before reducing an automatic buffer count.
 
 config ESP_DISPLAY_PRESENT_IO_STAGING_SLOT_BYTES
     int "Panel IO internal DMA staging byte limit per slot"

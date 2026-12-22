@@ -80,11 +80,17 @@ static void PRESENT_PIXEL_OPS_ATTR swap_row_rgb565(uint16_t *dst, const uint16_t
 {
     uint32_t x = 0;
     if ((((uintptr_t)dst | (uintptr_t)src) & 3u) == 0) {
-        uint32_t *d32 = (uint32_t *)dst;
-        const uint32_t *s32 = (const uint32_t *)src;
+        typedef uint32_t pair_t __attribute__((__may_alias__));
+        pair_t *d32 = (pair_t *)dst;
+        const pair_t *s32 = (const pair_t *)src;
+        uint32_t mask = 0x00ff00ffu;
+#ifdef __XTENSA__
+        /* Avoid GCC lowering the swap to a byte reverse and SAR rotates. */
+        __asm__("" : "+r"(mask));
+#endif
         for (; x + 2 <= width; x += 2) {
             uint32_t v = *s32++;
-            *d32++ = ((v & 0x00ff00ffu) << 8) | ((v & 0xff00ff00u) >> 8);
+            *d32++ = ((v & mask) << 8) | ((v >> 8) & mask);
         }
     }
     for (; x < width; ++x) {
