@@ -54,6 +54,15 @@ configuration. RGB/MIPI select `DOUBLE_PARTIAL` or `TRIPLE_PARTIAL` according to
 the actual driver framebuffer count. A zero-initialized mode is `NONE`, which
 RGB/MIPI do not support.
 
+The default links both Panel IO modes and adds framebuffer support on chips
+with RGB or MIPI-DSI. In 2.1.0 or later, select one backend under
+**Display presenter → Linked display backends** to save flash. Use
+`CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_FB` for RGB/MIPI,
+`CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_REGION` for Panel IO with `NONE`, or
+`CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_TE` for `TE_SYNC`. Mode selection,
+including `AUTO`, is unchanged. An excluded backend returns
+`ESP_ERR_NOT_SUPPORTED`. Keep all backends if the application switches between them.
+
 ### Buffers and background tasks
 
 - **D (Draw buffer)**: renderer storage for a tile or band. Use one or two, with a preference for internal memory or PSRAM.
@@ -70,12 +79,19 @@ The mode and actual buffer counts determine background tasks automatically.
 performs copies, rotation, and composition. Counts below exclude GUI, driver,
 and system tasks.
 
+The table shows the default policy. In 2.1.0 or later,
+`CONFIG_ESP_DISPLAY_PRESENT_REGION_INLINE=y` lets the caller submit both
+draw buffers in `NONE` mode without a backend task. This can improve
+continuous throughput but increase caller latency and delay lower-priority
+tasks on the same core. Compare both policies at the intended frame rate.
+
 | Mode and buffers | Background tasks | Work distribution and overlap |
 |---|---|---|
 | `NONE`: 1 D | 0 | Caller processes and submits pixels; D becomes drawable again after transfer completion |
 | `NONE`: 2 D | 1 backend | Backend processes and sends D0 while the application can render D1 |
-| `TE_SYNC`: 1/2 D + 1 C | 1 backend | Backend handles composition and output; the single C alternates between composition and transfer |
-| `TE_SYNC`: 1/2 D + 2 C | backend + pixel, 2 total | Pixel composes the next C while backend sends the previous C |
+| ESP32-S3 only, `TE_SYNC` with 1 D and 1 or 2 C | 1 backend | The caller copies D into C during submit. The backend handles TE and output. Two C allow composition during the previous transfer. Inline copying can increase submit latency. |
+| Other `TE_SYNC` configurations with 1 C | 1 backend | The backend alternates between composing and sending the single C. |
+| `TE_SYNC`: 1/2 D + 2 C (otherwise) | backend + pixel, 2 total | Pixel composes the next C while backend sends the previous C |
 | `DOUBLE_PARTIAL` / `TRIPLE_PARTIAL`: 1 D + 2/3 F | 1 backend | Copy/rotate into F, then advance switching; synchronous single-D copies are described below |
 | `DOUBLE_PARTIAL` / `TRIPLE_PARTIAL`: 2 D + 2/3 F | 1 backend | Application renders D1, backend processes D0, and the display scans a submitted F |
 | FULL/DIRECT: 2/3 F, plus a logical canvas when rotated | 1 backend | Application draws a complete surface; conversion follows the selected path and backend advances switching; DIRECT uses only 2 F |
@@ -85,6 +101,29 @@ in the caller when the selected executor is CPU and rotation is 0°/180°.
 Other pixel requests run in the background. FULL also has an inline CPU path
 for 180° full-frame conversion. A backend task does not imply every pixel
 operation is asynchronous; having no background task does not make DMA synchronous.
+
+For partial RGB565 framebuffers with internal draw buffers, set
+`CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES=49152` to try 30 rows
+at 800 pixels or 24 at 1024. The default is off. Set `drawbuf.lines=0`
+and keep the preferred target above the default tile budget. The planner
+checks for a contiguous tile and 64 KiB of remaining internal DMA memory
+per buffer. This is an estimate at creation, not a reservation. On out of
+memory it retries the original height before reducing an automatic count.
+Panel IO, full-frame modes and explicit rows keep their existing policy.
+
+If an ESP32-S31 RGB panel reports underruns, check the pixel clock and
+PSRAM traffic. In the ESP-GSP 800×480 RGB888 example, verify that
+`CONFIG_SPIRAM_XIP_FROM_PSRAM=y` and the LCD DMA burst is 128 bytes.
+With `esp_async_color_convert`, you can test
+`CONFIG_ESP_DISPLAY_PRESENT_DMA2D_BURST_32=y` under the same load. This
+changes DMA2D copies from 128 to 32 bytes for all presenters in the build.
+LCD scanout and PPA settings stay unchanged. Copies may slow down and
+underruns can still occur.
+
+In partition modes, query `esp_display_presenter_get_drawbuf()` before the first
+frame or on the bound render task to inspect `lines`, `count` and `bytes`.
+A control task can read `tile_count` with `esp_display_presenter_get_effective_config()`
+without borrowing buffer addresses.
 
 **Configuration**: `drawbuf.buffers` selects D count,
 `drawbuf.te_compose_buffers` selects C count, and `DOUBLE_*`/`TRIPLE_*` selects
@@ -96,7 +135,9 @@ and PSRAM staging do not add a pixel task.
 
 - ESP-IDF 6.0 or later, with pixel format matching the initialized panel.
 - The current Panel IO adapter supports the SPI/QSPI completion callback protocol; other interfaces require separate adaptation.
-- RGB/MIPI require at least two driver framebuffers. On ESP32-S3 RGB panels without IDF framebuffer-info query, enable bounce buffers in the panel driver and set `.hw.rgb_bounce_buffer = true` (or `CONFIG_ESP_DISPLAY_PRESENT_RGB_BOUNCE_CONFIRMED=y`). On ESP-IDF 6.0 MIPI-DSI (`on_refresh_done` only), `CONFIG_ESP_REV_MIN_FULL >= 300` waits one extra refresh period per multi-buffer switch to guarantee DMA retirement; ESP-IDF 6.1+ uses `on_frame_buf_complete` directly.
+- RGB/MIPI require at least two driver framebuffers with 64-byte-aligned base addresses.
+- On ESP32-S3 RGB, select **Data cache line size → 64 Bytes** (`CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y`) and enable bounce buffers in the panel driver. If the driver lacks the framebuffer-info query, also set `.hw.rgb_bounce_buffer = true` (or `CONFIG_ESP_DISPLAY_PRESENT_RGB_BOUNCE_CONFIRMED=y`).
+- On ESP-IDF 6.0 MIPI-DSI (`on_refresh_done` only), `CONFIG_ESP_REV_MIN_FULL >= 300` waits one extra refresh period per multi-buffer switch to guarantee DMA retirement; ESP-IDF 6.1+ uses `on_frame_buf_complete` directly.
 
 Add this component to a project:
 
@@ -113,8 +154,9 @@ dependencies:
     override_path: /path/to/esp-iot-solution/components/display/tools/esp_display_present
 ```
 
-A source version does not imply Registry publication. LVGL users must also select
-the matching local `esp_lv_present` as described in its [binding guide](../esp_lv_present/README.md).
+The source version may differ from the latest Registry release. For LVGL 9.5 or later
+in the 9.x series, use `espressif/esp_lv_present` `^0.2.0`. To test a local binding,
+follow the [binding guide](https://github.com/espressif/esp-iot-solution/blob/master/components/display/tools/esp_lv_present/README.md).
 
 ## Create a presenter
 
@@ -142,7 +184,7 @@ and TE settings. Use `open_ex()` to configure draw-buffer size, count, and memor
 preference. See the [public API](include/esp_display_present.h) and
 [configuration header](include/esp_display_present_config.h) for all fields.
 
-**LVGL 9**: bind through [esp_lv_present](../esp_lv_present/README.md); the application runs the UI task.
+**LVGL 9**: bind through [esp_lv_present](https://github.com/espressif/esp-iot-solution/blob/master/components/display/tools/esp_lv_present/README.md); the application runs the UI task.
 **GSP / custom renderers**: acquire storage, draw, and submit images through the public API.
 
 ```text
@@ -153,7 +195,7 @@ Acquire drawing storage → Render → Submit image
 
 ## Examples and further reading
 
-- [LVGL benchmark](../../../../examples/display/gui/lvgl_present_benchmark/README.md): panel initialization, LVGL integration, and performance testing.
-- [GSP/LVGL handoff](../../../../examples/display/gui/gsp_lvgl_present_handoff/README.md): share display output between renderers.
+- [LVGL benchmark](https://github.com/espressif/esp-iot-solution/blob/master/examples/display/gui/lvgl_present_benchmark/README.md): panel initialization, LVGL integration, and performance testing.
+- [GSP/LVGL handoff](https://github.com/espressif/esp-iot-solution/blob/master/examples/display/gui/gsp_lvgl_present_handoff/README.md): share display output between renderers.
 - [Modes and buffers](docs/MODE_ARCHITECTURE.md), [TE configuration and timing](docs/TE_TIMING.md), and [compatibility and migration](COMPATIBILITY.md).
-- [Host tests](tests/host/README.md) and [internal state machine](STATE_MACHINE.md): validation and maintenance references.
+- [Host tests](https://github.com/espressif/esp-iot-solution/blob/master/components/display/tools/esp_display_present/tests/host/README.md) and [internal state machine](STATE_MACHINE.md): validation and maintenance references.

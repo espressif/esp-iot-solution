@@ -1,6 +1,13 @@
 # Changelog
 
-## 2.0.0 — Unreleased
+## 2.1.0
+
+- Fix early Panel IO completion and report allocation failures separately from queue pressure.
+- Reduce TE wakeups and framebuffer repairs. Speed up single-tile updates on ESP32-S3.
+- Add optional DMA-aware RGB565 tile sizing and 32-byte DMA2D bursts on ESP32-S31 (128 bytes by default).
+- Allow single-backend builds and inline Panel IO submission. Report the resolved display configuration.
+
+## 2.0.0
 
 - Consolidate the presenter facade, resource planner, and single internal
   engine under `esp_display_present`, removing the superseded V2 component and

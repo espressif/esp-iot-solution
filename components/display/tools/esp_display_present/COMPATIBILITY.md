@@ -11,14 +11,23 @@
 
 当前行为以 [模式与缓冲合同](docs/MODE_ARCHITECTURE.md)、
 [TE 时序](docs/TE_TIMING.md) 和 [生命周期规则](STATE_MACHINE.md) 为准。
-构建与测试入口见 [Host 回归说明](tests/host/README.md)。
+构建与测试入口见 [Host 回归说明](https://github.com/espressif/esp-iot-solution/blob/master/components/display/tools/esp_display_present/tests/host/README.md)。
 
 源码迁移不代表 Registry 发布或全部外部应用兼容性已经验收。
 
-## 2.0.0 候选的迁移边界
+## 从 2.0 升级到 2.1
 
-本次不是 1.x 兼容更新：公开 geometry 头/helper/type 移入内部，RGB/MIPI NONE
-与单 FB 准入被删除，故声明为 2.0.0 候选；尚未发布 Registry 包。LVGL binding
+默认保留全部后端与原提交策略。固定屏幕可按需链接单一后端，选择未编入的模式会返回
+`ESP_ERR_NOT_SUPPORTED`。启用 `CONFIG_ESP_DISPLAY_PRESENT_REGION_INLINE` 可让
+Panel IO NONE 在双缓冲时也由调用任务提交。
+
+若允许超过 32 个脏区，分块绘制时可能返回合并后的区域。应用必须完整绘制返回区域，
+包括原始脏区之间的空隙，并遵守全屏重绘请求。
+
+## 从 1.x 升级到 2.0
+
+2.0 将公开 geometry 头/helper/type 移入内部，移除 RGB/MIPI NONE
+与单 FB 支持。LVGL binding
 对应 0.2.0，并依赖 present ^2.0.0。仓库内直接依赖的示例同步约束。
 
 应用应只包含公开 `esp_display_present.h` / config / types；按当前公开区域和
@@ -28,7 +37,7 @@ GRAM NONE 与 TE 的边界保留。新增 TRANSFER_FAILED 不能继续按 TIMEOU
 需要原始错误时使用 `esp_display_presenter_get_fault_error()`。
 
 Panel IO NONE 根据最终分配的输入缓冲数量决定提交上下文：一块由调用任务处理，
-两块由单个 backend 任务处理；自动两块降为一块时同步收回 worker 预算。
+两块默认由单个 backend 任务处理；自动两块降为一块时同步收回 worker 预算。
 下游应验证缓冲等待、任务交接和实际传输耗时，不能仅凭接口同名认定调度等价。
 
 本表说明不承诺 ABI 兼容；旧外部应用应重新编译并验证，不能仅替换组件二进制。
@@ -37,7 +46,7 @@ Panel IO NONE 根据最终分配的输入缓冲数量决定提交上下文：一
 
 `esp_lv_present` 只编译依赖 Present 的私有 renderer 接口，最低要求 LVGL 9.5：
 符合像素格式与布局条件时直接借用缓冲；不兼容的布局（如非紧排布 stride 或地址对齐不匹配）
-通过独立绘制缓冲完成 flush。Host 回归测试说明见 [回归说明](tests/host/README.md)。
+通过独立绘制缓冲完成 flush。Host 回归测试说明见 [回归说明](https://github.com/espressif/esp-iot-solution/blob/master/components/display/tools/esp_display_present/tests/host/README.md)。
 
 共享 Presenter 时，GSP 暂停后，LVGL 可以用 `esp_lv_present_start()` 接手；
 LVGL quiesce 并 `esp_lv_present_stop()` 结束会话后会自动释放生产者所有权，

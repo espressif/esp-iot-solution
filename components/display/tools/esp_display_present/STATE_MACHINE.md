@@ -1,6 +1,6 @@
 # State machines
 
-The component uses one presentation engine. See [mode contracts](docs/MODE_ARCHITECTURE.md), [compatibility](COMPATIBILITY.md) and [regression instructions](tests/host/README.md).
+The component uses one presentation engine. See [mode contracts](docs/MODE_ARCHITECTURE.md), [compatibility](COMPATIBILITY.md) and [regression instructions](https://github.com/espressif/esp-iot-solution/blob/master/components/display/tools/esp_display_present/tests/host/README.md).
 
 
 ## GRAM cancellation, deadlines and retirement
@@ -109,7 +109,8 @@ and, as above, mutate backend state under the backend's own lock.
 REGION has no pixel-copy queue or pixel worker. It retains D until logical
 TRANSFER_DONE and emits direct pixels or bounded physical-row bands through
 `lcd_io.emit`. The public factory derives submission context from the final
-input count: one D uses CALLER, two D use the backend worker (BACKGROUND).
+input count. One D uses CALLER. Two D use the backend worker (BACKGROUND)
+unless `CONFIG_ESP_DISPLAY_PRESENT_REGION_INLINE=y` selects CALLER.
 Automatic 2->1 fallback recomputes this policy before creating the final engine.
 REGION acquire/query never advance sending. Only a worker
 rejection with ESP_ERR_NOT_FINISHED retains READY for retry after a real
@@ -117,8 +118,10 @@ completion makes room. Allocation failure (ESP_ERR_NO_MEM) and other preflight
 failures terminate accepted work with a sticky fault, safely releasing D because
 explicit rejection proves no DMA borrow. Rejected REGION emits do not self-wake
 service; the outstanding transfer completion/deadline or a new submission wakes it.
-CALLER keeps its original lease on rejection and sees ESP_ERR_NO_MEM for either
-backpressure or allocation failure, so an application can explicitly retry.
+CALLER keeps its lease on rejection. Only a private ESP_ERR_NOT_FINISHED
+signals capacity that pending work can release. The engine waits within the
+original timeout for that case. Allocation and synchronous copy failures return
+directly, even on the first submit with no outstanding work.
 The FB/TE pixel-copy queue is a separate domain per instance, using the
 lightweight slot-indexed `present_copy_queue` in FIFO order, one copy at a time. Advanced asynchronous configurations use a
 dedicated pixel worker. The facade's FB paths and TE

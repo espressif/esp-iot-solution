@@ -60,7 +60,7 @@ FB 路径中 tile 可以在复制完成后归还，但 framebuffer 仍必须留�
 
 region 与 FB、TE 的职责保持分离；输出适配器分为 `lcd_io` 和 `lcd_fb_scanout`。
 
-Panel-IO `NONE` 的像素处理与提交任务由最终分配的输入缓冲数量决定：一块由调用任务执行，两块由 backend 任务执行，不通过 Kconfig 配置。LCD 适配器的内部命名统一为 `lcd_io` 和 `lcd_fb_scanout`，不改变对外硬件支持范围。
+Panel-IO `NONE` 的任务分配见下文“Panel IO NONE 输出收敛”。LCD 适配器的内部命名统一为 `lcd_io` 和 `lcd_fb_scanout`，不改变对外硬件支持范围。
 
 ## 平台模块分组与 TE 边界
 
@@ -101,8 +101,9 @@ PARTIAL 的小块回退 tile 保留用于帧中途准入失败；LVGL 的 FLUSH_
 
 ## Panel IO NONE 输出收敛
 
-按最终实际 D 数量派生执行上下文：D1 为 CALLER（零后台任务），D2 为 BACKGROUND/WORKER（一个 backend）。
-自动 D2 分配失败降至 D1 时重算任务与预算；没有独立的公开提交策略开关。
+D1 为 CALLER（零后台任务），D2 默认为 BACKGROUND/WORKER（一个 backend）。
+启用 `CONFIG_ESP_DISPLAY_PRESENT_REGION_INLINE` 后，D2 也由调用任务提交，DMA 完成仍可异步返回。
+自动 D2 分配失败降至 D1 时重算任务与预算。
 D 的内部／PSRAM 位置仍可独立选择；swap、旋转不创建 pixel 任务。
 
 0°、行连续且实际地址／长度满足 DMA 条件时，直接发送 D，需要时原地 swap16。
