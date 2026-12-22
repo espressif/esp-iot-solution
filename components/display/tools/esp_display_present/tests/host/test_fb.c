@@ -377,7 +377,7 @@ typedef struct {
     pthread_cond_t changed;
     bool entered, release;
     size_t completed;
-    bool fail;
+    esp_err_t error;
 } copy_gate_t;
 static esp_err_t gated_copy(void *arg, const esp_display_present_copy_request_t *r)
 {
@@ -389,8 +389,8 @@ static esp_err_t gated_copy(void *arg, const esp_display_present_copy_request_t 
         pthread_cond_wait(&g->changed, &g->mutex);
     }
     pthread_mutex_unlock(&g->mutex);
-    if (g->fail) {
-        return ESP_FAIL;
+    if (g->error != ESP_OK) {
+        return g->error;
     }
     for (uint32_t y = 0; y < r->src_area.height; ++y) {
         memcpy((uint8_t *)r->dst.pixels + (r->dst_y + y) * r->dst.layout.stride_bytes + r->dst_x * 2,
@@ -411,9 +411,10 @@ static bool copied(void *arg, bool isr)
     return false;
 }
 
-static void asynchronous_partition(unsigned mode)
+static void asynchronous_partition(unsigned mode, esp_err_t copy_error)
 {
-    copy_gate_t g = {.mutex = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER, .fail = mode == 3};
+    copy_gate_t g = {.mutex = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+    g.error = copy_error;
     scan_panel_t panel = {0};
     esp_display_present_backend_config_t cfg = config(&panel, 2, ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_PARTITION);
     cfg.tile_rows = 4;
@@ -481,7 +482,7 @@ static void asynchronous_partition(unsigned mode)
         esp_display_present_frame_status_t status;
         OK(ops->query(b, receipt, &status));
         assert(status.terminal);
-        assert(status.result == (mode == 0 ? ESP_OK : mode == 3 ? ESP_FAIL : ESP_ERR_INVALID_STATE));
+        assert(status.result == (mode == 2 || mode == 4 ? ESP_ERR_INVALID_STATE : g.error));
         OK(ops->release_receipt(b, receipt));
     }
     OK(ops->stop(b, UINT32_MAX));
@@ -784,9 +785,9 @@ static esp_err_t repair_copy(void *user, const esp_display_present_copy_request_
     return esp_display_present_pixel_execute_cpu(request);
 }
 
-static void synchronous_repair_retry(void)
+static void synchronous_repair_recovery(bool cancel)
 {
-    for (unsigned fail_at = 1; fail_at <= 2; ++fail_at) {
+    for (unsigned fail_at = 1; fail_at <= 4; ++fail_at) {
         for (unsigned timeout = 0; timeout < 2; ++timeout) {
             scan_panel_t panel = {0};
             repair_failure_t failure = {.error = timeout ? ESP_ERR_TIMEOUT : ESP_FAIL};
@@ -800,10 +801,21 @@ static void synchronous_repair_retry(void)
             write_rect(backend, frame, (esp_display_present_rect_t) {
                 1, 1, 2, 2
             }, 0xabcd);
+            uint16_t baseline[16];
+            memcpy(baseline, panel.current.pixels, sizeof(baseline));
             failure.remaining = fail_at;
             esp_display_present_receipt_t receipt;
             assert(ops->end(backend, frame, &receipt) == failure.error);
             assert(!panel.cookie); /* Rejected seal must not publish a damaged frame. */
+            assert(memcmp(baseline, panel.current.pixels, sizeof(baseline)) == 0);
+            if (cancel) {
+                OK(ops->cancel_frame(backend, frame, 0));
+                assert(panel.submissions == 1);
+                frame = begin(backend);
+                write_rect(backend, frame, (esp_display_present_rect_t) {
+                    0, 0, 1, 1
+                }, 0x4444);
+            }
             OK(ops->end(backend, frame, &receipt));
             OK(present_fb_backend.service(backend));
             finish(backend, &panel, receipt);
@@ -811,7 +823,8 @@ static void synchronous_repair_retry(void)
                 for (unsigned x = 0; x < 4; ++x) {
                     uint16_t value;
                     memcpy(&value, (uint8_t *)panel.current.pixels + (y * 4 + x) * 2, 2);
-                    assert(value == (x >= 1 && x < 3 && y >= 1 && y < 3 ? 0xabcd : 0x1234));
+                    bool changed = cancel ? (x == 0 && y == 0) : (x >= 1 && x < 3 && y >= 1 && y < 3);
+                    assert(value == (changed ? (cancel ? 0x4444 : 0xabcd) : 0x1234));
                 }
             }
             OK(ops->stop(backend, UINT32_MAX));
@@ -1224,7 +1237,8 @@ int main(void)
     single_tile_cpu_inline();
     synchronous_copy_validation_rejects_bad_request();
     synchronous_full_rotation_90();
-    synchronous_repair_retry();
+    synchronous_repair_recovery(false);
+    synchronous_repair_recovery(true);
     direct_full_redraw_skips_prefill();
     independent_tiles();
     for (size_t buffers = 2; buffers <= 3; ++buffers) {
@@ -1233,8 +1247,9 @@ int main(void)
         async_pipeline_handoff(buffers, ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_DIRECT);
     }
     for (unsigned mode = 0; mode < 6; ++mode) {
-        asynchronous_partition(mode);
+        asynchronous_partition(mode, mode == 3 ? ESP_FAIL : ESP_OK);
     }
+    asynchronous_partition(3, ESP_ERR_TIMEOUT);
     grid();
     pipeline();
     errors_and_external();

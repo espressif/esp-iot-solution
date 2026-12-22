@@ -141,7 +141,7 @@ esp_err_t __wrap_present_presenter_control_query_frame(esp_display_present_engin
 }
 
 static bool immediate;
-static uint16_t image[32];
+static uint16_t image[64];
 esp_err_t esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x, int y, int ex, int ey, const void *source)
 {
     if (!panel->io) {
@@ -1117,6 +1117,90 @@ static void frame_plan_contracts(void)
     delete_eventually(presenter);
     free_panel(&panel);
 }
+static void aligned_row_bands(void)
+{
+    struct fake_lcd panel;
+    init_panel(&panel);
+    esp_display_presenter_config_t cfg = io_config(&panel);
+    cfg.max_damage_areas = 64;
+    esp_display_presenter_t *presenter;
+    OK(esp_display_presenter_create(&cfg, &presenter));
+    immediate = true;
+    start_frame(presenter, false, true);
+    (void)draw(presenter, 0x7777);
+    OK(esp_display_presenter_commit_frame(presenter, NULL));
+
+    /* Unsorted widgets, duplicate bands, a gap and a bridging update.
+     * Check the exact union even when the damage list needs compaction. */
+    esp_display_present_area_t damage[64], output[64];
+    for (size_t i = 0; i < 64; ++i) {
+        int x = i % 8, y = i % 3 ? 0 : 3;
+        damage[i] = (esp_display_present_area_t) {x, y, x, y};
+    }
+    esp_display_present_surface_request_t request = {
+        .dirty_areas = damage, .render_alignment = {.x_pixels = 8, .width_pixels = 8},
+    };
+    const struct {
+        size_t size;
+        unsigned y_step, height_step;
+        bool bridge;
+        size_t expected;
+    } cases[] = {
+        {3, 0, 0, false, 2},
+        {64, 0, 0, false, 2},
+        {4, 0, 0, true, 1},
+        {4, 2, 2, false, 1},
+        {4, 3, 3, false, 1}, /* Last band clipped at the bottom of the 4-row panel. */
+        {4, 1, 2, false, 4}, /* Merging could violate the nonuniform height contract. */
+    };
+    esp_display_present_area_t original = damage[3];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        request.dirty_area_count = cases[i].size;
+        request.render_alignment.y_pixels = cases[i].y_step;
+        request.render_alignment.height_pixels = cases[i].height_step;
+        damage[3] = cases[i].bridge ? (esp_display_present_area_t) {2, 1, 2, 2} : original;
+        size_t count;
+        bool full;
+        OK(begin_frame_eventually(presenter, &request, output, 64, &count, &full));
+        assert(!full && count == cases[i].expected);
+        if (count == 2) {
+            assert(output[0].x1 == 0 && output[0].x2 == 7 && output[0].y1 == 0);
+            assert(output[0].y2 == 0 && output[1].y1 == 3 && output[1].y2 == 3);
+            assert(output[1].x1 == 0 && output[1].x2 == 7);
+        } else if (count == 1) {
+            assert(output[0].x1 == 0 && output[0].x2 == 7);
+            assert(output[0].y1 == 0 && output[0].y2 == 3);
+        }
+        (void)draw(presenter, 0x7777);
+        OK(esp_display_presenter_commit_frame(presenter, NULL));
+    }
+
+    /* More than 32 distinct rectangles fit on the first row. Adding one
+     * pixel on the last row must not dirty the two rows in between. */
+    size_t n = 0;
+    for (int length = 1; length <= 8; ++length) {
+        for (int x = 0; x + length <= 8; ++x) {
+            damage[n++] = (esp_display_present_area_t) {x, 0, x + length - 1, 0};
+        }
+    }
+    damage[n++] = (esp_display_present_area_t) {0, 3, 0, 3};
+    request.dirty_area_count = n;
+    request.render_alignment.y_pixels = request.render_alignment.height_pixels = 1;
+    size_t count;
+    bool full;
+    damage[n - 1].y2 = 4;
+    assert(begin_frame_eventually(presenter, &request, output, 64, &count, &full) == ESP_ERR_INVALID_ARG);
+    assert(!full && count == 0);
+    damage[n - 1].y2 = 3;
+    OK(begin_frame_eventually(presenter, &request, output, 64, &count, &full));
+    assert(!full && count == 2);
+    assert(output[0].y1 == 0 && output[0].y2 == 0 && output[1].y1 == 3 && output[1].y2 == 3);
+    (void)draw(presenter, 0x7777);
+    OK(esp_display_presenter_commit_frame(presenter, NULL));
+    delete_eventually(presenter);
+    free_panel(&panel);
+}
+
 static void resolve_alignment_contract(void)
 {
     struct fake_lcd panel;
@@ -2047,6 +2131,7 @@ static void large_damage_capacity(void)
     struct fake_lcd panel;
     init_panel(&panel);
     esp_display_presenter_config_t cfg = io_config(&panel);
+    cfg.width = panel.physical_width = 16;
     cfg.max_damage_areas = 128; /* GSP 1.5.1's actual default. */
     esp_display_presenter_t *presenter;
     OK(esp_display_presenter_create(&cfg, &presenter));
@@ -2062,13 +2147,20 @@ static void large_damage_capacity(void)
     esp_display_present_surface_request_t request = {.dirty_areas = damage, .dirty_area_count = 128};
     size_t count;
     bool full;
-    damage[127].x2 = 8;
+    damage[127].x2 = 16;
     assert(esp_display_presenter_begin_next_frame(presenter, &request, output, 128, &count, &full) == ESP_ERR_INVALID_ARG);
     damage[127].x2 = 1;
     OK(esp_display_presenter_begin_next_frame(presenter, &request, output, 128, &count, &full));
     assert(full && count == 0);
     immediate = true;
-    (void)draw(presenter, 0x1234);
+    esp_display_presenter_buffer_t buffer;
+    OK(esp_display_presenter_acquire_buffer(presenter, &buffer));
+    size_t rows;
+    OK(buffer.resolve_rows(buffer.resolve_rows_ctx, buffer.lease_id, 32, 4, &rows));
+    assert(rows == 4);
+    memset(buffer.surface.pixels, 0x12, sizeof(image));
+    esp_display_present_area_t screen = {0, 0, 15, 3};
+    OK(esp_display_presenter_submit_buffer(presenter, &buffer, &screen, 32));
     esp_display_presenter_submit_t submit = {.coverage = ESP_DISPLAY_PRESENT_COVERAGE_AREAS,
                                              .areas = damage, .area_count = 128
                                             };
@@ -2076,11 +2168,52 @@ static void large_damage_capacity(void)
     assert(esp_display_presenter_commit_frame(presenter, &submit) == ESP_ERR_INVALID_ARG);
     damage[127].y2 = 1;
     OK(esp_display_presenter_commit_frame(presenter, &submit));
-    for (size_t i = 0; i < 32; ++i) {
-        assert(image[i] == 0x1234);
+    for (size_t i = 0; i < 64; ++i) {
+        assert(image[i] == 0x1212);
     }
     OK(esp_display_presenter_begin_next_frame(presenter, &request, output, 128, &count, &full));
-    assert(full && count == 0); /* Still bounded after the first frame. */
+    assert(!full && count == 1);
+    assert(output[0].x1 == 0 && output[0].y1 == 0 && output[0].x2 == 1 && output[0].y2 == 1);
+    OK(esp_display_presenter_acquire_buffer(presenter, &buffer));
+    OK(buffer.resolve_rows(buffer.resolve_rows_ctx, buffer.lease_id, 4, 2, &rows));
+    assert(rows == 2);
+    memset(buffer.surface.pixels, 0, 8);
+    OK(esp_display_presenter_submit_buffer(presenter, &buffer, output, 4));
+    submit.areas = output;
+    submit.area_count = count;
+    OK(esp_display_presenter_commit_frame(presenter, &submit));
+    assert(image[0] == 0 && image[17] == 0 && image[18] == 0x1212);
+
+    /* The 33rd point must survive compaction, including the gap we now ask
+     * the producer to paint. No particular merge order is required. */
+    for (int i = 0; i < 32; ++i) {
+        damage[i] = (esp_display_present_area_t) {i % 16, i / 16, i % 16, i / 16};
+    }
+    damage[32] = (esp_display_present_area_t) {15, 3, 15, 3};
+    request.dirty_area_count = 33;
+    OK(esp_display_presenter_begin_next_frame(presenter, &request, output, 128, &count, &full));
+    assert(!full && count <= 32);
+    uint64_t mask = 0;
+    for (size_t i = 0; i < count; ++i) {
+        for (int y = output[i].y1; y <= output[i].y2; ++y) {
+            for (int x = output[i].x1; x <= output[i].x2; ++x) {
+                mask |= UINT64_C(1) << (16 * y + x);
+            }
+        }
+    }
+    assert((mask & UINT32_MAX) == UINT32_MAX && (mask >> 63));
+    OK(esp_display_presenter_acquire_buffer(presenter, &buffer));
+    OK(buffer.resolve_rows(buffer.resolve_rows_ctx, buffer.lease_id, 32, 4, &rows));
+    assert(rows == 4);
+    memset(buffer.surface.pixels, 0, sizeof(image));
+    OK(esp_display_presenter_submit_buffer(presenter, &buffer, &screen, 32));
+    OK(esp_display_presenter_commit_frame(presenter, NULL));
+
+    /* Alignment alone can make the compacted raster as costly as a full frame. */
+    request.render_alignment.width_pixels = 16;
+    request.render_alignment.height_pixels = 4;
+    OK(esp_display_presenter_begin_next_frame(presenter, &request, output, 128, &count, &full));
+    assert(full && count == 0);
     esp_display_presenter_cancel_frame(presenter);
     delete_eventually(presenter);
     free_panel(&panel);
@@ -2824,6 +2957,7 @@ int main(void)
     mode_matrix();
     simple_open_matrix();
     frame_plan_contracts();
+    aligned_row_bands();
     rotation_observes_tracking();
     quiesce_waits_for_tracked_vsyncs();
     quiesce_has_bounded_gate_waits();

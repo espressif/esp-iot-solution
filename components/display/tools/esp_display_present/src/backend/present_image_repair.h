@@ -60,6 +60,8 @@ typedef struct {
     size_t rect;                 /**< Current repair rectangle index. */
     size_t offset;               /**< Pixel offset cursor within current repair rectangle. */
     bool repair_ready;           /**< True once repair spans have been prepared. */
+    bool repair_by_band;         /**< Advance all gaps in a fixed coverage band together. */
+    bool repair_by_column;       /**< Exact and repair rectangles use transposed coordinates. */
     bool full_covered;           /**< True when candidate is fully covered. */
     size_t repaired_pixels;      /**< Count of pixels repaired for telemetry/testing. */
 } present_image_builder_t;

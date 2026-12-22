@@ -143,6 +143,8 @@ esp_err_t present_image_begin(present_image_builder_t *builder, size_t candidate
     }
     builder->rect = builder->offset = builder->repaired_pixels = 0;
     builder->repair_ready = false;
+    builder->repair_by_band = false;
+    builder->repair_by_column = false;
     return ESP_OK;
 }
 static void bitmap_cover(present_image_builder_t *builder, esp_display_present_rect_t area)
@@ -284,11 +286,54 @@ bool present_image_full(const present_image_builder_t *builder)
     if (builder->coverage) {
         return present_coverage_full(builder->coverage, (size_t)builder->width * builder->height);
     }
-    for (uint32_t y = 0; y < builder->height; ++y)
-        if (exact_run_end(builder, 0, y) != builder->width) {
+    uint32_t width = builder->repair_by_column ? builder->height : builder->width;
+    uint32_t height = builder->repair_by_column ? builder->width : builder->height;
+    for (uint32_t y = 0; y < height; ++y)
+        if (exact_run_end(builder, 0, y) != width) {
             return false;
         }
     return true;
+}
+
+/* A horizontal band has at most one gap per active rectangle plus one.
+ * Disjoint rows need at most 2N+1 bands and N active rectangles in total.
+ * Avoid quadratic splitting of staggered tall rectangles beyond that budget. */
+static bool bounded_bands(const present_damage_set_t *exact, uint32_t height)
+{
+    size_t spans = 0;
+    for (uint32_t y = 0; y < height;) {
+        uint32_t next = height;
+        ++spans;
+        for (size_t i = 0; i < exact->count; ++i) {
+            esp_display_present_rect_t a = exact->areas[i];
+            uint32_t end = a.y + a.height;
+            if (end <= y) {
+                continue;
+            }
+            spans += a.y <= y;
+            uint32_t edge = a.y > y ? a.y : end;
+            if (edge < next) {
+                next = edge;
+            }
+        }
+        if (spans > 3 * exact->count + 1) {
+            return false;
+        }
+        y = next;
+    }
+    return true;
+}
+
+static esp_display_present_rect_t transpose(esp_display_present_rect_t r)
+{
+    return (esp_display_present_rect_t) {r.y, r.x, r.height, r.width};
+}
+
+static void transpose_exact(present_damage_set_t *exact)
+{
+    for (size_t i = 0; i < exact->count; ++i) {
+        exact->areas[i] = transpose(exact->areas[i]);
+    }
 }
 
 void present_image_prepare_repair(present_image_builder_t *builder, bool direct)
@@ -311,10 +356,28 @@ void present_image_prepare_repair(present_image_builder_t *builder, bool direct)
         }
     }
     if (builder->workspace->repair.full) {
-        builder->workspace->repair.count = 1;
-        builder->workspace->repair.areas[0] = (esp_display_present_rect_t) {
-            0, 0, builder->width, builder->height
-        };
+        /* A single full repair has no overlapping history to revisit. Keep
+         * write rectangles immutable and track accepted gaps by cursor alone
+         * so repairs cannot force a coverage bitmap. */
+        present_image_workspace_t *ws = builder->workspace;
+        ws->repair.count = 1;
+        ws->repair.areas[0] = (esp_display_present_rect_t) {0, 0, builder->width, builder->height};
+        if (!builder->coverage && !ws->seeded.count && !ws->seeded.full) {
+            builder->repair_by_band = bounded_bands(&ws->exact, builder->height);
+            /* Staggered columns can split a horizontal sweep quadratically.
+             * Reuse the same bounded sweep on the other axis. Only private
+             * repair state changes axes, never the write history or pixels. */
+            if (!builder->repair_by_band) {
+                transpose_exact(&ws->exact);
+                if (bounded_bands(&ws->exact, builder->width)) {
+                    ws->repair.areas[0] = transpose(ws->repair.areas[0]);
+                    builder->repair_by_column = true;
+                    builder->repair_by_band = true;
+                } else {
+                    transpose_exact(&ws->exact);
+                }
+            }
+        }
     }
 }
 static bool covered(const present_image_builder_t *builder, size_t i)
@@ -476,20 +539,26 @@ bool present_image_next_repair(present_image_builder_t *builder, esp_display_pre
             }
             uint32_t span_w = end - x;
             uint32_t rows = builder->coverage ? 1 : coverage_band_end(builder, y, a.y + a.height) - y;
-            while (ry + rows < a.height &&
+            while (!builder->repair_by_band && ry + rows < a.height &&
                     row_uncovered(builder, y + rows, x, span_w)) {
                 rows = builder->coverage ? rows + 1 : coverage_band_end(builder, y + rows, a.y + a.height) - y;
             }
             /* Peek only: an executor rejection must leave this span retryable.
-             * mark_repaired commits coverage and advances after acceptance. */
+             * mark_repaired advances the cursor only after acceptance. */
             *out = (esp_display_present_rect_t) {
                 x, y, span_w, rows
             };
+            if (builder->repair_by_column) {
+                *out = transpose(*out);
+            }
             return true;
         }
         builder->offset = count;
         builder->rect++;
         builder->offset = 0;
+    }
+    if (builder->repair_by_band) {
+        builder->full_covered = true;
     }
     return false;
 }
@@ -498,15 +567,16 @@ esp_err_t present_image_mark_repaired(present_image_builder_t *builder, const es
     if (!builder->workspace) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t error = cover_exact(builder, *area);
+    esp_err_t error = builder->repair_by_band ? ESP_OK : cover_exact(builder, *area);
     if (error == ESP_OK) {
         builder->repaired_pixels += (size_t)area->width * area->height;
         esp_display_present_rect_t repair = builder->workspace->repair.areas[builder->rect];
-        uint32_t rx = area->x - repair.x, ry = area->y - repair.y;
-        uint32_t next_rx = rx + area->width, next_ry = ry;
+        esp_display_present_rect_t span = builder->repair_by_column ? transpose(*area) : *area;
+        uint32_t rx = span.x - repair.x, ry = span.y - repair.y;
+        uint32_t next_rx = rx + span.width, next_ry = ry;
         if (next_rx >= repair.width) {
             next_rx = 0;
-            next_ry = rx == 0 ? ry + area->height : ry + 1;
+            next_ry = (builder->repair_by_band || rx == 0) ? ry + span.height : ry + 1;
         }
         builder->offset = (size_t)next_ry * repair.width + next_rx;
     }

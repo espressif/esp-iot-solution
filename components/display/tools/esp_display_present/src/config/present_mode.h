@@ -5,9 +5,30 @@
 #pragma once
 #include "esp_display_present_config.h"
 #include "config/present_engine_config.h"
+#ifndef PRESENT_HOST
+#include "sdkconfig.h"
+#include "soc/soc_caps.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+/* Resolve linkage at compile time, including at -O0. Engine validation
+ * rejects a normalized kind that is missing from the selected backends. */
+#if defined(CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_FB)
+#define PRESENT_LINKED_KIND(requested) ESP_DISPLAY_PRESENT_ENGINE_FB
+#elif defined(CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_REGION)
+#define PRESENT_LINKED_KIND(requested) ESP_DISPLAY_PRESENT_ENGINE_REGION
+#elif defined(CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_TE)
+#define PRESENT_LINKED_KIND(requested) ESP_DISPLAY_PRESENT_ENGINE_TE
+#elif defined(PRESENT_HOST_IO_ONLY) || (!defined(PRESENT_HOST) && !SOC_LCD_RGB_SUPPORTED && !SOC_MIPI_DSI_SUPPORTED)
+/* No driver can provide RGB/DSI scanout. Keep both Panel IO modes. */
+#define PRESENT_SOC_IO_ONLY 1
+#define PRESENT_LINKED_KIND(requested) ((requested) == ESP_DISPLAY_PRESENT_ENGINE_TE ? \
+                                        ESP_DISPLAY_PRESENT_ENGINE_TE : ESP_DISPLAY_PRESENT_ENGINE_REGION)
+#else
+#define PRESENT_LINKED_KIND(requested) (requested)
 #endif
 
 /** @brief Select default pool/mode policy, not a ceiling on supported capabilities. */

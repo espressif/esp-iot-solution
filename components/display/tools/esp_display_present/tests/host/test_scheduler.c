@@ -665,7 +665,9 @@ static void shared_fb_multi_repair_drain_and_stop(void)
             .copy_execute = probe_repair_copy, .copy_user = &probe,
             .panel = {&probe.panel, attach, submit, quiesce},
         },
-        .timeout_ms = 5, .background_service = true,
+        /* The single tile is reused after the worker completes each copy.
+         * Only the deliberately stalled drain and stop below use 5 ms. */
+        .timeout_ms = 1000, .background_service = true,
     };
     esp_display_present_engine_t *p = NULL;
     OK(esp_display_present_engine_create(&config, &p));

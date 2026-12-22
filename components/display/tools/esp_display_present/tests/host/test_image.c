@@ -83,11 +83,17 @@ static void rectangle_reference(void)
         bool written[N] = {0};
         bool repaired[N] = {0};
         assert(present_image_begin(&image, 1, 0) == ESP_OK);
-        unsigned n = 1 + random_u(80);
+        unsigned n = trial == 0 ? 5 : 1 + random_u(80);
         for (unsigned i = 0; i < n; ++i) {
             unsigned x = random_u(W), y = random_u(H);
             unsigned w = 1 + random_u(W - x), h = 1 + random_u(H - y);
-            if (trial & 1) {
+            if (trial == 0) {
+                /* Both sweeps exceed budget. Restore the original axes. */
+                x = i + 1;
+                y = i;
+                w = 9;
+                h = 5;
+            } else if (trial & 1) {
                 w = h = 1;
             }
             assert(present_image_cover(&image, (esp_display_present_rect_t) {
@@ -104,6 +110,9 @@ static void rectangle_reference(void)
         }
         assert(present_image_full(&image) == full);
         present_image_prepare_repair(&image, true);
+        if (trial == 0) {
+            assert(!image.repair_by_band && !image.repair_by_column);
+        }
         esp_display_present_rect_t area;
         while (present_image_next_repair(&image, &area)) {
             for (unsigned y = area.y; y < area.y + area.height; ++y)
@@ -116,6 +125,36 @@ static void rectangle_reference(void)
         for (unsigned i = 0; i < N; ++i) {
             assert(written[i] != repaired[i]);
         }
+        present_image_cancel(&image);
+    }
+    present_image_deinit(&image);
+}
+/* Aligned bars sweep by row, staggered bars by column. */
+static void repair_fragmentation(void)
+{
+    present_image_builder_t image;
+    assert(present_image_init(&image, 65, 96, 2) == ESP_OK);
+    assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
+    assert(present_image_cover(&image, (esp_display_present_rect_t) {0, 0, 65, 96}) == ESP_OK);
+    assert(present_image_commit(&image) == ESP_OK);
+    for (unsigned stagger = 0; stagger < 2; ++stagger) {
+        assert(present_image_begin(&image, 1, 0) == ESP_OK);
+        for (unsigned i = 0; i < 32; ++i) {
+            esp_display_present_rect_t bar = {2 * i + 1, 1 + stagger * i, 1, 48};
+            assert(present_image_cover(&image, bar) == ESP_OK);
+        }
+        present_image_prepare_repair(&image, false);
+        assert(image.repair_by_band && image.repair_by_column == stagger);
+        esp_display_present_rect_t area, retry;
+        unsigned copies = 0;
+        while (present_image_next_repair(&image, &area)) {
+            assert(present_image_next_repair(&image, &retry));
+            assert(memcmp(&area, &retry, sizeof(area)) == 0);
+            assert(present_image_mark_repaired(&image, &area) == ESP_OK);
+            ++copies;
+        }
+        assert(present_image_full(&image) && image.repaired_pixels == 65 * 96 - 32 * 48);
+        assert(!image.coverage && copies == (stagger ? 97 : 35));
         present_image_cancel(&image);
     }
     present_image_deinit(&image);
@@ -443,6 +482,7 @@ int main(void)
     stale_slot_reference();
     lazy_coverage();
     rectangle_reference();
+    repair_fragmentation();
     band_reference();
     mid_repair_bitmap_fallback();
     seeded_baseline();

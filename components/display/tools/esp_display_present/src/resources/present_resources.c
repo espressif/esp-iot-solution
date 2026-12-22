@@ -21,6 +21,14 @@
 #include <inttypes.h>
 #endif
 
+/* Guard the entire adapter lifetime so single-backend images can discard
+ * unrelated panel drivers, including probe and teardown entry points. */
+enum {
+    FB_LINKED = PRESENT_LINKED_KIND(ESP_DISPLAY_PRESENT_ENGINE_FB) == ESP_DISPLAY_PRESENT_ENGINE_FB,
+    TE_LINKED = PRESENT_LINKED_KIND(ESP_DISPLAY_PRESENT_ENGINE_TE) == ESP_DISPLAY_PRESENT_ENGINE_TE,
+    IO_LINKED = TE_LINKED || PRESENT_LINKED_KIND(ESP_DISPLAY_PRESENT_ENGINE_REGION) == ESP_DISPLAY_PRESENT_ENGINE_REGION,
+};
+
 struct present_resources {
     esp_display_present_engine_t *presenter;
     esp_display_present_lcd_fb_scanout_t *scanout;
@@ -193,7 +201,7 @@ static esp_err_t plan_resources(const esp_display_presenter_config_t *input, boo
         return ESP_ERR_INVALID_ARG;
     }
     esp_display_present_target_config_t target = input->target;
-    if (target.fb.mode == ESP_DISPLAY_PRESENT_MODE_AUTO && !target.fb.frame_buffer_count && hw->panel &&
+    if (FB_LINKED && target.fb.mode == ESP_DISPLAY_PRESENT_MODE_AUTO && !target.fb.frame_buffer_count && hw->panel &&
             (panel_type == ESP_DISPLAY_PRESENT_PANEL_RGB || panel_type == ESP_DISPLAY_PRESENT_PANEL_MIPI_DSI)) {
         size_t count;
         esp_err_t error = present_lcd_fb_scanout_probe_buffers(hw->panel,
@@ -211,6 +219,9 @@ static esp_err_t plan_resources(const esp_display_presenter_config_t *input, boo
     }
     bool te = mode.kind == ESP_DISPLAY_PRESENT_ENGINE_TE;
     bool framebuffer = mode.kind == ESP_DISPLAY_PRESENT_ENGINE_FB;
+    if (framebuffer && !FB_LINKED) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
 #if !defined(PRESENT_HOST) && !CONFIG_FREERTOS_UNICORE && !CONFIG_ESP_IPC_ENABLE
     if (framebuffer) {
         return ESP_ERR_NOT_SUPPORTED; /* Cannot join borrowed-panel ISRs safely. */
@@ -240,13 +251,13 @@ static esp_err_t plan_resources(const esp_display_presenter_config_t *input, boo
     size_t tile_bytes = (size_t)input->width * rows * bytes_per_pixel;
     esp_display_present_plan_memory_t tile_memory = input->target.drawbuf.in_psram ? preferred_external_memory(tile_bytes, input->target.drawbuf.buffers ? input->target.drawbuf.buffers : 1) : ESP_DISPLAY_PRESENT_MEMORY_INTERNAL_DMA;
     esp_display_present_plan_memory_t image_memory = te ? preferred_external_memory((size_t)input->width * input->height * bytes_per_pixel, images) : ESP_DISPLAY_PRESENT_MEMORY_EXTERNAL;
-    bool staged_te = te && image_memory == ESP_DISPLAY_PRESENT_MEMORY_EXTERNAL && !io_direct_psram(hw);
+    bool staged_te = TE_LINKED && te && image_memory == ESP_DISPLAY_PRESENT_MEMORY_EXTERNAL && !io_direct_psram(hw);
     bool region = mode.kind == ESP_DISPLAY_PRESENT_ENGINE_REGION;
     size_t staging = (staged_te || region) ? io_band_bytes(input) : 0;
     if ((staged_te || region) && !staging) {
         return ESP_ERR_INVALID_SIZE; /* One physical row cannot fit the bounded staging slot. */
     }
-    size_t io_bytes = framebuffer ? 0 : esp_display_present_lcd_io_memory(staging);
+    size_t io_bytes = IO_LINKED && !framebuffer ? esp_display_present_lcd_io_memory(staging) : 0;
     if (io_bytes == SIZE_MAX) {
         return ESP_ERR_INVALID_SIZE;
     }
@@ -277,7 +288,7 @@ static esp_err_t plan_resources(const esp_display_presenter_config_t *input, boo
                  * transpose the producer layout in the backend. */
                 .fixed_rotation = false,
                 .active_writes = mode.active_writes,
-                .te_gate = te ? (esp_display_present_te_gate_t)
+                .te_gate = TE_LINKED && te ? (esp_display_present_te_gate_t)
                 {
                     te_admit, te_start, te_done, te_has_phase_timer, NULL
 } : (esp_display_present_te_gate_t)
@@ -287,7 +298,7 @@ static esp_err_t plan_resources(const esp_display_presenter_config_t *input, boo
                 .panel_order = hw->swap_bytes ? ESP_DISPLAY_PRESENT_ORDER_SWAPPED : ESP_DISPLAY_PRESENT_ORDER_NATIVE,
             },
         },
-        .extra_bytes = sizeof(present_resources_t) + io_bytes + (te ? esp_display_present_te_sync_memory() : 0),
+        .extra_bytes = sizeof(present_resources_t) + io_bytes + (TE_LINKED && te ? esp_display_present_te_sync_memory() : 0),
         .resources = {
             .image_count = images,
             .tile_memory = tile_memory,
@@ -416,14 +427,14 @@ esp_err_t present_resources_select_executor(present_resources_t *resources, esp_
 
 static esp_err_t free_resources(present_resources_t *resources)
 {
-    if (resources->scanout) {
+    if (FB_LINKED && resources->scanout) {
         esp_err_t error = esp_display_present_lcd_fb_scanout_destroy(resources->scanout);
         if (error != ESP_OK) {
             return error;
         }
         resources->scanout = NULL;
     }
-    if (resources->spi) {
+    if (IO_LINKED && resources->spi) {
         esp_err_t error = esp_display_present_lcd_io_destroy(resources->spi);
         if (error != ESP_OK) {
             return error;
@@ -606,7 +617,7 @@ esp_err_t present_resources_create(const esp_display_presenter_config_t *input, 
     resources->dispatch.primary = resources->cpu;
     resources->te_required = config.presenter.backend_kind == ESP_DISPLAY_PRESENT_ENGINE_TE;
     resources->te_config = input->target.hw.te_sync;
-    if (config.presenter.backend_kind == ESP_DISPLAY_PRESENT_ENGINE_FB) {
+    if (PRESENT_LINKED_KIND(config.presenter.backend_kind) == ESP_DISPLAY_PRESENT_ENGINE_FB) {
         error = create_scanout_adapter(resources, input, bounce, on_vsync, vsync_user, &config);
     } else {
         error = create_lcd_io_adapter(resources, input, &config);
@@ -656,7 +667,7 @@ esp_err_t present_resources_prepare(present_resources_t *resources, uint32_t tim
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t error = ESP_OK;
-    if (resources->te_required && !resources->te_armed) {
+    if (TE_LINKED && resources->te_required && !resources->te_armed) {
         if (resources->te) {
             error = esp_display_present_te_sync_destroy_checked(resources->te);
             if (error != ESP_OK) {
@@ -670,7 +681,7 @@ esp_err_t present_resources_prepare(present_resources_t *resources, uint32_t tim
             resources->te_armed = true;
         }
     }
-    if (error == ESP_OK && resources->scanout) {
+    if (FB_LINKED && error == ESP_OK && resources->scanout) {
         error = present_lcd_fb_scanout_initialize(resources->scanout, timeout);
     }
     if (error == ESP_OK) {
@@ -704,7 +715,7 @@ esp_err_t present_resources_stop(present_resources_t *resources, uint32_t timeou
     resources->status.closing = true;
     uint64_t start = present_now_ms();
     esp_err_t error = resources->presenter ? present_presenter_control_stop(resources->presenter, timeout) : ESP_OK;
-    if (error == ESP_OK && resources->te) {
+    if (TE_LINKED && error == ESP_OK && resources->te) {
         error = esp_display_present_te_sync_destroy_budget(resources->te, present_remaining_ms(start, timeout));
         if (error == ESP_OK) {
             resources->te = NULL;

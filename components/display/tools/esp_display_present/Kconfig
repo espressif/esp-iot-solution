@@ -1,4 +1,26 @@
 menu "Display presenter"
+
+choice ESP_DISPLAY_PRESENT_BACKENDS
+    prompt "Linked display backends"
+    default ESP_DISPLAY_PRESENT_BACKENDS_ALL
+    help
+        Select one backend to reduce flash usage in a fixed-panel application.
+        AUTO still resolves from the panel configuration. A mode requiring an
+        excluded backend returns ESP_ERR_NOT_SUPPORTED.
+
+    config ESP_DISPLAY_PRESENT_BACKENDS_ALL
+        bool "All backends supported by this chip"
+
+    config ESP_DISPLAY_PRESENT_BACKENDS_FB
+        bool "Framebuffer only (RGB or MIPI DSI)"
+
+    config ESP_DISPLAY_PRESENT_BACKENDS_REGION
+        bool "Panel IO only (without TE synchronization)"
+
+    config ESP_DISPLAY_PRESENT_BACKENDS_TE
+        bool "Panel IO only (TE synchronization)"
+endchoice
+
 config ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY
     int "Backend task priority (0 inherits producer at binding)"
     range 0 24

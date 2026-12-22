@@ -17,6 +17,42 @@ if(PRESENT_SANITIZE)
     target_link_options(present_engine PUBLIC -fsanitize=address,undefined -no-pie)
 endif()
 enable_testing()
+foreach(kind FB REGION TE IO)
+    add_executable(test_linked_${kind} test_linked_backend.c ../../src/config/present_mode.c
+        ../../src/config/present_plan.c ../../src/core/present_engine.c ${PRESENT_RESOURCE_SOURCES})
+    # No wrappers are provided. Any reachable reference to an excluded
+    # driver, including AUTO probing and cleanup, must fail the link.
+    target_compile_options(test_linked_${kind} PRIVATE -ffunction-sections -Wno-unused-function)
+    target_link_options(test_linked_${kind} PRIVATE -Wl,--gc-sections
+        -Wl,-u,present_resources_create -Wl,-u,present_resources_prepare -Wl,-u,present_resources_destroy)
+    # The unfiltered engine archive is still available for shared helpers.
+    # Catch any accidental references to excluded ops tables or budget queries.
+    foreach(other FB REGION TE)
+        if(NOT other STREQUAL kind AND (NOT kind STREQUAL "IO" OR other STREQUAL "FB"))
+            string(TOLOWER "${other}" backend)
+            target_link_options(test_linked_${kind} PRIVATE
+                -Wl,--wrap=present_${backend}_backend -Wl,--wrap=present_${backend}_memory)
+        endif()
+    endforeach()
+    if(kind STREQUAL "FB")
+        target_link_options(test_linked_${kind} PRIVATE
+            -Wl,--wrap=esp_display_present_lcd_io_create -Wl,--wrap=esp_display_present_lcd_io_destroy)
+    else()
+        target_link_options(test_linked_${kind} PRIVATE
+            -Wl,--wrap=present_lcd_fb_scanout_probe_buffers -Wl,--wrap=esp_display_present_lcd_fb_scanout_create
+            -Wl,--wrap=present_lcd_fb_scanout_initialize -Wl,--wrap=esp_display_present_lcd_fb_scanout_destroy)
+    endif()
+    target_link_libraries(test_linked_${kind} PRIVATE present_engine)
+    target_compile_definitions(test_linked_${kind} PRIVATE PRESENT_HOST=1)
+    if(kind STREQUAL "IO")
+        target_compile_definitions(test_linked_IO PRIVATE PRESENT_HOST_IO_ONLY=1)
+    else()
+        target_compile_definitions(test_linked_${kind} PRIVATE
+            CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_${kind}=1 EXPECTED_BACKEND=ESP_DISPLAY_PRESENT_ENGINE_${kind})
+    endif()
+    target_compile_options(test_linked_${kind} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME linked_${kind} COMMAND test_linked_${kind})
+endforeach()
 foreach(name lease_identity mode transfer_tracker completion_tracker te_timing image frame_core plan records coverage repair scanout rotation pixel region lcd_io io_callback_race presenter te_composer te presenter_te fb direct_resolved event scheduler buffer_ownership dependency)
     add_executable(test_${name} test_${name}.c)
     target_link_libraries(test_${name} PRIVATE present_engine)

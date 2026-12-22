@@ -458,6 +458,10 @@ esp_err_t esp_display_presenter_map_point(
 /**
  * @brief Begin a frame on the presenter timeline and return logical areas needing rasterization.
  *
+ * The presenter may merge or expand dirty areas. Rasterize the entire returned
+ * regions, including gaps between input areas, or the full screen when requested.
+ * Reserve at least one output entry per input area even when merging is possible.
+ *
  * @param[in]  presenter              Presenter handle.
  * @param[in]  request                Dirty-surface request from the producer.
  * @param[out] out_render_areas       Output array of logical areas needing rasterization.

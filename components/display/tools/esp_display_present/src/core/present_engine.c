@@ -594,8 +594,8 @@ esp_err_t esp_display_present_engine_create(const esp_display_present_engine_con
                                         exec_mode == ESP_DISPLAY_PRESENT_EXEC_FB_SHARED;
     presenter->output = config->output_caps;
     presenter->rotation = config->backend.rotation;
-    presenter->ops = presenter->kind == ESP_DISPLAY_PRESENT_ENGINE_TE ? &present_te_backend :
-                     presenter->kind == ESP_DISPLAY_PRESENT_ENGINE_FB ? &present_fb_backend : &present_region_backend;
+    presenter->ops = PRESENT_LINKED_KIND(presenter->kind) == ESP_DISPLAY_PRESENT_ENGINE_TE ? &present_te_backend :
+                     PRESENT_LINKED_KIND(presenter->kind) == ESP_DISPLAY_PRESENT_ENGINE_FB ? &present_fb_backend : &present_region_backend;
     presenter->event_isr = presenter->ops->on_event_isr;
     presenter->owner = present_current_task();
     presenter->backend_worker.inherit_priority = config->worker_priority == 0;
