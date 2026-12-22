@@ -2,10 +2,10 @@
 
 ## 2.1.0
 
-- Fix early Panel IO completion and report allocation failures separately from queue pressure.
-- Reduce TE wakeups and framebuffer repairs. Speed up single-tile updates on ESP32-S3.
-- Add optional DMA-aware RGB565 tile sizing and 32-byte DMA2D bursts on ESP32-S31 (128 bytes by default).
-- Allow single-backend builds and inline Panel IO submission. Report the resolved display configuration.
+- Fix premature Panel IO completion and distinguish allocation failures from queue pressure.
+- Reduce TE wakeups and framebuffer repairs. Accelerate single-tile updates on ESP32-S3.
+- Add DMA-aware RGB565 tile sizing and optional 32-byte DMA2D bursts on ESP32-S31 (default: 128).
+- Support single-backend builds, inline non-TE Panel IO submission and configuration reporting.
 
 ## 2.0.0
 
