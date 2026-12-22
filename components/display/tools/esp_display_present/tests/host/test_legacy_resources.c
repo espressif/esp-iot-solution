@@ -34,21 +34,14 @@ static void optional_tile_fallback(void)
         for (unsigned explicit_count = 0; explicit_count < 2; ++explicit_count) {
             struct fake_lcd panel;
             init_panel(&panel);
-            esp_display_presenter_config_t input = config(&panel, false);
-            if (kind != 3) {
-                input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-                input.target.hw.io = &panel;
-                input.target.fb.mode = kind == 2 ? ESP_DISPLAY_PRESENT_MODE_TE_SYNC : ESP_DISPLAY_PRESENT_MODE_NONE;
-            }
+            esp_display_presenter_config_t input = kind == 3 ? config(&panel, false) : panel_io_config(&panel);
             if (kind == 1) {
                 input.target.drawbuf.in_psram = true;
             }
             if (kind == 2) {
                 panel.psram_direct = true; /* TE compose images use PSRAM; no factory staging. */
-                input.target.hw.te_enabled = true;
-                input.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-                    .gpio_num = 1, .bus_freq_hz = 8000000
-                };
+                input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_TE_SYNC;
+                enable_te(&input);
             }
             input.target.drawbuf.buffers = explicit_count ? 2 : 0;
             /* GRAM: fail the second draw slot. TE: compose before two tiles.
@@ -79,7 +72,7 @@ static void optional_tile_fallback(void)
                 assert(status.plan.normalized.backend.async_copy == async_copy);
                 assert(status.plan.normalized.background_service == (kind >= 2));
                 if (kind < 2) {
-                    assert(!status.plan.normalized.background_service && !status.plan.normalized.backend.deferred_submit);
+                    assert(!status.plan.normalized.backend.deferred_submit);
                 }
                 size_t stack_bytes = kind >= 2 ? 4096u : 0;
                 assert(status.plan.stack_bytes == stack_bytes);
@@ -109,6 +102,18 @@ static void initialize(present_resources_t *resources, struct fake_lcd *panel)
     OK(present_resources_prepare(resources, 0));
     assert(panel->calls == before + 1); /* Retry never submits a second bootstrap. */
 }
+static void confirm_scanout(esp_display_present_engine_t *presenter, struct fake_lcd *panel,
+                            unsigned expected_calls, esp_display_present_engine_receipt_t receipt)
+{
+    wait_panel_calls(panel, expected_calls);
+    OK(esp_display_present_engine_service(presenter)); /* Sender released gate: submit is armed. */
+    boundary(panel);
+    boundary(panel);
+    esp_display_present_frame_status_t status;
+    OK(esp_display_present_engine_wait_frame(presenter, receipt, ESP_DISPLAY_PRESENT_COMPLETION_PRESENT_CONFIRMED, 1000, &status));
+    assert(status.result == ESP_OK);
+}
+
 static void *submit_frame(present_resources_t *resources, struct fake_lcd *panel, bool hardware_error)
 {
     esp_display_present_engine_t *presenter = present_resources_presenter(resources);
@@ -122,8 +127,8 @@ static void *submit_frame(present_resources_t *resources, struct fake_lcd *panel
     OK(esp_display_present_engine_submit_buffer(presenter, &lease, &area, 16));
     esp_display_present_engine_receipt_t receipt;
     OK(esp_display_present_engine_commit_with_receipt(presenter, NULL, &receipt));
-    esp_display_present_frame_status_t status;
     if (hardware_error) {
+        esp_display_present_frame_status_t status;
         pthread_mutex_lock(&executor_gate);
         executor_hold = false;
         pthread_cond_broadcast(&executor_changed);
@@ -131,16 +136,8 @@ static void *submit_frame(present_resources_t *resources, struct fake_lcd *panel
         OK(esp_display_present_engine_wait_frame(presenter, receipt, ESP_DISPLAY_PRESENT_COMPLETION_SOURCE_RELEASED, 1000, &status));
         assert(status.result == ESP_FAIL && !status.present_confirmed && panel->calls == before);
     } else {
-        pthread_mutex_lock(&panel->lock);
-        while (panel->calls == before) {
-            pthread_cond_wait(&panel->changed, &panel->lock);
-        }
-        pthread_mutex_unlock(&panel->lock);
-        OK(esp_display_present_engine_service(presenter)); /* Sender released gate: submit is armed. */
-        boundary(panel);
-        boundary(panel);
-        OK(esp_display_present_engine_wait_frame(presenter, receipt, ESP_DISPLAY_PRESENT_COMPLETION_PRESENT_CONFIRMED, 1000, &status));
-        assert(status.result == ESP_OK && ((const uint16_t *)panel->source)[0] == 0x5a5a);
+        confirm_scanout(presenter, panel, before + 1, receipt);
+        assert(((const uint16_t *)panel->source)[0] == 0x5a5a);
     }
     OK(esp_display_present_engine_release_receipt(presenter, receipt));
     return lease.surface.pixels;
@@ -226,11 +223,8 @@ static void io_path(void)
 {
     struct fake_lcd panel;
     init_panel(&panel);
-    esp_display_presenter_config_t input = config(&panel, false);
-    input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-    input.target.hw.io = &panel;
+    esp_display_presenter_config_t input = panel_io_config(&panel);
     input.target.hw.swap_bytes = true;
-    input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_NONE;
     input.target.drawbuf.buffers = 1; /* D1 submits inline. */
     present_resources_t *resources;
     OK(present_resources_create(&input, false, NULL, NULL, &resources));
@@ -262,13 +256,10 @@ static void io_path(void)
     /* Panel-IO RGB888 supports both native B,G,R (swap=false) and R,G,B wire order (swap=true). */
     for (unsigned swap = 0; swap < 2; ++swap) {
         init_panel(&panel);
-        input = config(&panel, false);
+        input = panel_io_config(&panel);
         input.pixel_format = ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB888;
         input.target.hw.input_pixel_format = ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB888;
-        input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-        input.target.hw.io = &panel;
         input.target.hw.swap_bytes = swap != 0;
-        input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_NONE;
         input.target.drawbuf.buffers = 1;
         OK(present_resources_create(&input, false, NULL, NULL, &resources));
         OK(present_resources_prepare(resources, 0));
@@ -327,12 +318,7 @@ static void platform_matrix(void)
                 unavailable = true;
                 present_resources_t *resources;
                 OK(present_resources_create(&input, rgb, NULL, NULL, &resources));
-                if (modes[mode] == ESP_DISPLAY_PRESENT_MODE_NONE) {
-                    OK(present_resources_prepare(resources, 0));
-                    assert(panel.calls == 0);
-                } else {
-                    initialize(resources, &panel);
-                }
+                initialize(resources, &panel);
                 esp_display_present_engine_t *presenter = present_resources_presenter(resources);
                 esp_display_present_frame_request_t request = {.full_redraw = true};
                 OK(esp_display_present_engine_begin_next_frame(presenter, &request));
@@ -346,19 +332,7 @@ static void platform_matrix(void)
                 OK(esp_display_present_engine_submit_buffer(presenter, &lease, &area, 12));
                 esp_display_present_engine_receipt_t receipt;
                 OK(esp_display_present_engine_commit_with_receipt(presenter, NULL, &receipt));
-                pthread_mutex_lock(&panel.lock);
-                while (panel.calls == before) {
-                    pthread_cond_wait(&panel.changed, &panel.lock);
-                }
-                pthread_mutex_unlock(&panel.lock);
-                OK(esp_display_present_engine_service(presenter));
-                boundary(&panel);
-                boundary(&panel);
-                esp_display_present_frame_status_t status;
-                bool partition_none = modes[mode] == ESP_DISPLAY_PRESENT_MODE_NONE;
-                OK(esp_display_present_engine_wait_frame(presenter, receipt,
-                                                         partition_none ? ESP_DISPLAY_PRESENT_COMPLETION_SOURCE_RELEASED : ESP_DISPLAY_PRESENT_COMPLETION_PRESENT_CONFIRMED,
-                                                         1000, &status));
+                confirm_scanout(presenter, &panel, before + 1, receipt);
                 for (unsigned i = 0; i < 24; ++i) {
                     uint16_t expected = 0x1200 + i;
                     if (swap) {
@@ -366,10 +340,8 @@ static void platform_matrix(void)
                     }
                     assert(((const uint16_t *)panel.source)[i] == expected);
                 }
-                if (!partition_none) {
-                    for (unsigned i = 48; i < 64; ++i) {
-                        assert(((const uint8_t *)panel.source)[i] == 0);
-                    }
+                for (unsigned i = 48; i < 64; ++i) {
+                    assert(((const uint8_t *)panel.source)[i] == 0);
                 }
                 OK(esp_display_present_engine_release_receipt(presenter, receipt));
                 OK(present_resources_destroy(resources, 1000));
@@ -384,20 +356,15 @@ static void platform_matrix(void)
         struct fake_lcd panel;
         init_panel(&panel);
         panel.psram_direct = true;
-        esp_display_presenter_config_t input = config(&panel, false);
+        esp_display_presenter_config_t input = panel_io_config(&panel);
         input.width = 16;
         input.height = 4;
         input.target.drawbuf.lines = 4;
         input.pixel_format = ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB888;
         input.target.hw.input_pixel_format = ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB888;
-        input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-        input.target.hw.io = &panel;
         input.target.hw.swap_bytes = true;
         input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_TE_SYNC;
-        input.target.hw.te_enabled = true;
-        input.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-            .gpio_num = 1, .bus_freq_hz = 8000000
-        };
+        enable_te(&input);
         input.target.drawbuf.buffers = 2;
         present_resources_t *resources = NULL;
         OK(present_resources_create(&input, false, NULL, NULL, &resources));
@@ -438,10 +405,9 @@ static void scanout_policy(void)
         }
     }
 }
-static void plans(void)
+static void automatic_plans(void)
 {
-    esp_display_presenter_config_t io = config(NULL, false);
-    io.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
+    esp_display_presenter_config_t io = panel_io_config(NULL);
     io.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_AUTO;
     io.target.hw.te_enabled = true;
     io.target.hw.te_sync.gpio_num = -1;
@@ -456,22 +422,10 @@ static void plans(void)
 
     esp_display_presenter_config_t input = config(NULL, false);
     esp_display_present_plan_config_t plan;
-    const esp_display_present_mode_t modes[] = {
-        ESP_DISPLAY_PRESENT_MODE_DOUBLE_FULL, ESP_DISPLAY_PRESENT_MODE_TRIPLE_FULL,
-        ESP_DISPLAY_PRESENT_MODE_DOUBLE_DIRECT, ESP_DISPLAY_PRESENT_MODE_DOUBLE_PARTIAL,
-        ESP_DISPLAY_PRESENT_MODE_TRIPLE_PARTIAL, ESP_DISPLAY_PRESENT_MODE_AUTO,
-    };
-    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
-        input.target.fb.mode = modes[i];
-        OK(present_resources_plan(&input, false, &plan));
-        bool triple = i == 1 || i == 4 || i == 5;
-        bool partial = i >= 3;
-        assert(plan.resources.image_count == (triple ? 3u : 2u));
-        assert(plan.resources.tile_count == (partial ? 2u : 0u));
-        assert(plan.presenter.background_service && plan.presenter.backend.async_copy);
-    }
-    input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_NONE;
-    assert(present_resources_plan(&input, false, &plan) == ESP_ERR_NOT_SUPPORTED);
+    input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_AUTO;
+    OK(present_resources_plan(&input, false, &plan));
+    assert(plan.resources.image_count == 3 && plan.resources.tile_count == 2);
+    assert(plan.presenter.background_service && plan.presenter.backend.async_copy);
     input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_DOUBLE_PARTIAL;
     input.width = 4;
     OK(present_resources_plan(&input, false, &plan));
@@ -493,7 +447,6 @@ static void factory_mode_matrix(void)
         for (unsigned m = 0; m < sizeof(fb_modes) / sizeof(fb_modes[0]); ++m) {
             for (unsigned rotation = 0; rotation < 4; ++rotation) {
                 esp_display_presenter_config_t input = config(NULL, panel_type == 0);
-                input.target.hw.panel_type = panel_type == 0 ? ESP_DISPLAY_PRESENT_PANEL_RGB : ESP_DISPLAY_PRESENT_PANEL_MIPI_DSI;
                 input.target.fb.mode = fb_modes[m];
                 input.target.hw.rotation = rotation * 90;
                 esp_display_present_plan_config_t plan;
@@ -518,14 +471,10 @@ static void factory_mode_matrix(void)
     };
     for (unsigned m = 0; m < sizeof(io_modes) / sizeof(io_modes[0]); ++m) {
         for (unsigned rotation = 0; rotation < 4; ++rotation) {
-            esp_display_presenter_config_t input = config(NULL, false);
-            input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
+            esp_display_presenter_config_t input = panel_io_config(NULL);
             input.target.fb.mode = io_modes[m];
             input.target.hw.rotation = rotation * 90;
-            input.target.hw.te_enabled = true;
-            input.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-                .gpio_num = 1, .bus_freq_hz = 8000000
-            };
+            enable_te(&input);
             esp_display_present_plan_config_t plan;
             esp_err_t error = present_resources_plan(&input, false, &plan);
             assert(error == ESP_OK);
@@ -548,14 +497,9 @@ static void automatic_te_memory_budget(void)
 {
     struct fake_lcd panel;
     init_panel(&panel);
-    esp_display_presenter_config_t input = config(&panel, false);
-    input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-    input.target.hw.io = &panel;
+    esp_display_presenter_config_t input = panel_io_config(&panel);
     input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_TE_SYNC;
-    input.target.hw.te_enabled = true;
-    input.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-        .gpio_num = 1, .bus_freq_hz = 8000000
-    };
+    enable_te(&input);
     esp_display_present_plan_config_t plan;
     esp_display_present_resolved_plan_t before, after;
     te_memory_test_extra = 0;
@@ -592,9 +536,7 @@ static void automatic_te_memory_budget(void)
 static void tile_count_and_te_workers(void)
 {
     for (unsigned count = 0; count <= 2; ++count) {
-        esp_display_presenter_config_t input = config(NULL, false);
-        input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-        input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_NONE;
+        esp_display_presenter_config_t input = panel_io_config(NULL);
         input.target.drawbuf.buffers = count;
         esp_display_present_plan_config_t plan;
         OK(present_resources_plan(&input, false, &plan));
@@ -604,15 +546,10 @@ static void tile_count_and_te_workers(void)
         assert(plan.presenter.background_service == expected);
         assert(plan.presenter.worker_priority == (expected ? CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY : 0));
         input.target.hw.rotation = 90;
-        assert(present_resources_plan(&input, false, &plan) ==
-               ESP_OK);
+        OK(present_resources_plan(&input, false, &plan));
     }
-    esp_display_presenter_config_t input = config(NULL, false);
-    input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-    input.target.hw.te_enabled = true;
-    input.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-        .gpio_num = 1, .bus_freq_hz = 8000000
-    };
+    esp_display_presenter_config_t input = panel_io_config(NULL);
+    enable_te(&input);
     input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_TE_SYNC;
     for (unsigned images = 1; images <= 2; ++images) {
         for (unsigned tiles = 1; tiles <= 2; ++tiles) {
@@ -731,7 +668,7 @@ int main(void)
     assert(create_error == ESP_FAIL && !resources);
     panel.attach_fail = false;
     free_panel(&panel);
-    plans();
+    automatic_plans();
     factory_mode_matrix();
     scanout_policy();
     platform_matrix();

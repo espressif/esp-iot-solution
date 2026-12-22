@@ -8,10 +8,8 @@ static void check_size(unsigned side)
             struct fake_lcd panel;
             init_panel(&panel);
             panel.psram_direct = driver;
-            esp_display_presenter_config_t input = config(&panel, false);
+            esp_display_presenter_config_t input = panel_io_config(&panel);
             input.width = input.height = side;
-            input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-            input.target.hw.io = &panel;
             input.target.hw.spi_psram_dma_direct = declared;
             input.target.hw.te_enabled = true;
             input.target.hw.te_sync = (esp_display_present_te_sync_config_t) {

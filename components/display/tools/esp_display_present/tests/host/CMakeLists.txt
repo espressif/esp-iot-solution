@@ -18,12 +18,16 @@ if(PRESENT_SANITIZE)
 endif()
 enable_testing()
 
-function(add_engine_test name)
+function(add_present_test name library)
     add_executable(test_${name} ${ARGN})
-    target_link_libraries(test_${name} PRIVATE present_engine)
+    target_link_libraries(test_${name} PRIVATE ${library})
     target_compile_definitions(test_${name} PRIVATE PRESENT_HOST=1)
     target_compile_options(test_${name} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
     add_test(NAME ${name} COMMAND test_${name})
+endfunction()
+
+function(add_engine_test name)
+    add_present_test(${name} present_engine ${ARGN})
 endfunction()
 
 foreach(kind FB REGION TE IO)
@@ -188,32 +192,27 @@ foreach(variant cpu ppa dma2d both ppa_mb16 both_color both_color_burst32 both_l
     set_tests_properties(executor_${variant} PROPERTIES TIMEOUT 15)
 endforeach()
 
-# Public-facade/resource regressions linked against the same engine.
-foreach(variant IN ITEMS legacy_resources legacy_resources_s3 fb_tile_growth)
-    add_executable(test_${variant} test_legacy_resources.c)
-    target_compile_definitions(test_${variant} PRIVATE PRESENT_HOST=1)
-    target_compile_options(test_${variant} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-    target_include_directories(test_${variant} PRIVATE ../../include)
-    target_link_libraries(test_${variant} PRIVATE present_legacy_resources)
-    target_link_options(test_${variant} PRIVATE
-        -Wl,--wrap=present_alloc_pixels_in -Wl,--wrap=present_internal_dma_pool_available)
-    add_test(NAME ${variant} COMMAND test_${variant})
-    set_tests_properties(${variant} PROPERTIES TIMEOUT 15)
+# Compile each shared resource configuration once. Keep target-specific
+# overrides out of the common engine and propagate them to the matching tests.
+foreach(lib IN ITEMS present_legacy_resources present_legacy_resources_s3)
+    add_library(${lib} STATIC ${PRESENT_RESOURCE_SOURCES})
+    target_compile_definitions(${lib} PRIVATE PRESENT_HOST=1)
+    target_compile_options(${lib} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${lib} PUBLIC present_engine)
 endforeach()
-target_sources(test_legacy_resources_s3 PRIVATE ../../src/resources/present_resources.c)
-target_compile_definitions(test_legacy_resources_s3 PRIVATE CONFIG_IDF_TARGET_ESP32S3=1)
+target_compile_definitions(present_legacy_resources_s3 PUBLIC CONFIG_IDF_TARGET_ESP32S3=1)
 
-target_sources(test_fb_tile_growth PRIVATE ${PRESENT_RESOURCE_SOURCES})
+add_present_test(legacy_resources present_legacy_resources test_legacy_resources.c)
+add_present_test(legacy_resources_s3 present_legacy_resources_s3 test_legacy_resources.c)
+add_engine_test(fb_tile_growth test_legacy_resources.c ${PRESENT_RESOURCE_SOURCES})
 target_compile_definitions(test_fb_tile_growth PRIVATE
     CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES=64 CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES=128)
+foreach(variant IN ITEMS legacy_resources legacy_resources_s3 fb_tile_growth)
+    target_link_options(test_${variant} PRIVATE
+        -Wl,--wrap=present_alloc_pixels_in -Wl,--wrap=present_internal_dma_pool_available)
+    set_tests_properties(${variant} PROPERTIES TIMEOUT 15)
+endforeach()
 
-# Keep facade/resource test link units separate from the internal engine.
-add_library(present_legacy_resources STATIC ${PRESENT_RESOURCE_SOURCES})
-target_include_directories(present_legacy_resources PUBLIC ../../include
-    PRIVATE ../../src)
-target_compile_definitions(present_legacy_resources PRIVATE PRESENT_HOST=1)
-target_compile_options(present_legacy_resources PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(present_legacy_resources PUBLIC present_engine)
 add_library(present_legacy STATIC ${PRESENT_FACADE_SOURCES})
 target_include_directories(present_legacy PUBLIC ../../include
     PRIVATE ../../src)
@@ -232,11 +231,7 @@ if(PRESENT_LVGL_DIR)
     endif()
 endif()
 
-add_executable(test_legacy_facade test_legacy_facade.c)
-target_include_directories(test_legacy_facade PRIVATE ../../src)
-target_compile_definitions(test_legacy_facade PRIVATE PRESENT_HOST=1)
-target_compile_options(test_legacy_facade PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-target_link_libraries(test_legacy_facade PRIVATE present_legacy)
+add_present_test(legacy_facade present_legacy test_legacy_facade.c)
 target_link_options(test_legacy_facade PRIVATE -Wl,--wrap=present_psram_can_fit -Wl,--wrap=present_mutex_create -Wl,--wrap=present_event_create -Wl,--wrap=present_worker_create -Wl,--wrap=present_alloc -Wl,--wrap=present_alloc_pixels_in -Wl,--wrap=present_presenter_control_release -Wl,--wrap=present_presenter_control_query_frame -Wl,--wrap=present_presenter_control_get_status_snapshot -Wl,--wrap=present_event_wait -Wl,--wrap=present_mutex_take)
 if(PRESENT_LVGL_DIR)
     target_compile_definitions(test_legacy_facade PRIVATE LEGACY_WITH_LVGL=1)
@@ -250,47 +245,33 @@ if(PRESENT_LVGL_DIR)
     add_test(NAME lvgl_rotation_public COMMAND test_lvgl_rotation_public)
     set_tests_properties(lvgl_rotation_public PROPERTIES TIMEOUT 30)
 endif()
-add_test(NAME legacy_facade COMMAND test_legacy_facade)
 set_tests_properties(legacy_facade PROPERTIES TIMEOUT 20)
 
 add_engine_test(transfer_timeout test_transfer_timeout.c)
 target_link_options(test_transfer_timeout PRIVATE -Wl,--wrap=present_now_us -Wl,--wrap=present_alloc)
 set_tests_properties(transfer_timeout PROPERTIES TIMEOUT 10)
 
-# Geometry is exported by the compatibility component itself.
-
 # Actual platform TE gate with deterministic GPIO/timer shims.
-add_engine_test(legacy_te_gate test_legacy_te_gate.c)
-target_include_directories(test_legacy_te_gate BEFORE PRIVATE support/te_platform
-    ../../include ../../src)
-set_tests_properties(legacy_te_gate PROPERTIES TIMEOUT 5)
-add_engine_test(legacy_te_gate_old test_legacy_te_gate_old.c)
-target_include_directories(test_legacy_te_gate_old BEFORE PRIVATE support/te_platform
-    ../../include ../../src)
+foreach(name IN ITEMS legacy_te_gate legacy_te_gate_old)
+    add_engine_test(${name} test_${name}.c)
+    target_include_directories(test_${name} BEFORE PRIVATE support/te_platform ../../include ../../src)
+    set_tests_properties(${name} PROPERTIES TIMEOUT 5)
+endforeach()
 target_compile_definitions(test_legacy_te_gate_old PRIVATE ESP_IDF_VERSION=60100)
-set_tests_properties(legacy_te_gate_old PROPERTIES TIMEOUT 5)
 
 # Exercise both clean IDF without memory query and query-authoritative drivers.
-foreach(variant IN ITEMS query no_query)
-    add_engine_test(spi_facts_${variant} test_spi_facts.c ${PRESENT_RESOURCE_SOURCES})
-    target_compile_options(test_spi_facts_${variant} PRIVATE -Wno-unused-function)
-    if(variant STREQUAL "no_query")
-        target_compile_definitions(test_spi_facts_${variant} PRIVATE PRESENT_HOST_SPI_NO_MEMORY_INFO=1)
-    endif()
-endforeach()
-
-add_engine_test(resource_policy test_resource_policy.c ${PRESENT_RESOURCE_SOURCES})
-target_compile_options(test_resource_policy PRIVATE -Wno-unused-function)
-target_link_options(test_resource_policy PRIVATE -Wl,--wrap=present_psram_can_fit)
+add_present_test(spi_facts_query present_legacy_resources test_spi_facts.c)
+add_engine_test(spi_facts_no_query test_spi_facts.c ${PRESENT_RESOURCE_SOURCES})
+target_compile_definitions(test_spi_facts_no_query PRIVATE PRESENT_HOST_SPI_NO_MEMORY_INFO=1)
 
 # Exercise priority overrides and the S3 single-tile path independently.
-foreach(variant IN ITEMS resource_priority_override resource_s3)
-    add_engine_test(${variant} test_resource_policy.c ../../src/resources/present_resources.c)
-    target_compile_options(test_${variant} PRIVATE -Wno-unused-function)
+add_present_test(resource_policy present_legacy_resources test_resource_policy.c)
+add_engine_test(resource_priority_override test_resource_policy.c ${PRESENT_RESOURCE_SOURCES})
+target_compile_definitions(test_resource_priority_override PRIVATE CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY=9)
+add_present_test(resource_s3 present_legacy_resources_s3 test_resource_policy.c)
+foreach(variant IN ITEMS resource_policy resource_priority_override resource_s3)
     target_link_options(test_${variant} PRIVATE -Wl,--wrap=present_psram_can_fit)
 endforeach()
-target_compile_definitions(test_resource_priority_override PRIVATE CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY=9)
-target_compile_definitions(test_resource_s3 PRIVATE CONFIG_IDF_TARGET_ESP32S3=1)
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
@@ -318,16 +299,15 @@ if(TARGET test_lvgl_zero)
         -Wl,--wrap=lv_draw_buf_destroy -Wl,--wrap=esp_display_present_engine_acquire_buffer)
 endif()
 
-foreach(budget_variant IN ITEMS standard small io_small)
-    add_engine_test(defaults_${budget_variant} test_defaults.c ../../src/resources/present_resources.c ../../src/config/present_plan.c)
-    if(budget_variant STREQUAL "small")
-        target_compile_definitions(test_defaults_${budget_variant} PRIVATE TEST_SMALL_BUDGETS=1 CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES=8192 CONFIG_ESP_DISPLAY_PRESENT_TE_STAGING_SLOT_BYTES=4096)
-    endif()
-    if(budget_variant STREQUAL "io_small")
-        target_compile_definitions(test_defaults_${budget_variant} PRIVATE TEST_SMALL_BUDGETS=1 CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES=8192 CONFIG_ESP_DISPLAY_PRESENT_IO_STAGING_SLOT_BYTES=4096)
-    endif()
-    set_tests_properties(defaults_${budget_variant} PROPERTIES TIMEOUT 5)
+add_present_test(defaults_standard present_legacy_resources test_defaults.c)
+foreach(budget_variant IN ITEMS small io_small)
+    add_engine_test(defaults_${budget_variant} test_defaults.c ${PRESENT_RESOURCE_SOURCES} ../../src/config/present_plan.c)
+    target_compile_definitions(test_defaults_${budget_variant} PRIVATE
+        TEST_SMALL_BUDGETS=1 CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES=8192)
 endforeach()
+target_compile_definitions(test_defaults_small PRIVATE CONFIG_ESP_DISPLAY_PRESENT_TE_STAGING_SLOT_BYTES=4096)
+target_compile_definitions(test_defaults_io_small PRIVATE CONFIG_ESP_DISPLAY_PRESENT_IO_STAGING_SLOT_BYTES=4096)
+set_tests_properties(defaults_standard defaults_small defaults_io_small PROPERTIES TIMEOUT 5)
 
 add_engine_test(panel_io_emit test_panel_io_emit.c)
 target_link_options(test_panel_io_emit PRIVATE -Wl,--wrap=present_alloc_pixels -Wl,--wrap=present_free)

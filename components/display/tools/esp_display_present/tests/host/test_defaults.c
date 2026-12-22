@@ -17,18 +17,12 @@ int main(void)
     assert(present_default_tile_rows(2 * 1024 * 1024, 2) == 1);
     assert(present_default_io_stage_bytes(960, 480) == stage);
     assert(present_default_io_stage_bytes(2 * 1024 * 1024, 2) == 0);
-    (void)boundary; /* Planning only; no fake scanout events. */
     struct fake_lcd panel;
     init_panel(&panel);
-    esp_display_presenter_config_t input = config(&panel, false);
-    input.target.hw.io = &panel;
+    esp_display_presenter_config_t input = panel_io_config(&panel);
     input.width = input.height = 480;
     input.target.drawbuf.lines = 0;
-    input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-    input.target.hw.te_enabled = true;
-    input.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-        .gpio_num = 1, .bus_freq_hz = 8000000
-    };
+    enable_te(&input);
     input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_TE_SYNC;
     esp_display_present_plan_config_t plan;
     OK(present_resources_plan(&input, false, &plan));

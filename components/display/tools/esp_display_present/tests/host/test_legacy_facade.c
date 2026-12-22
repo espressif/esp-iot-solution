@@ -123,11 +123,7 @@ esp_err_t __wrap_present_presenter_control_query_frame(esp_display_present_engin
     if (early_tracking_panel) {
         struct fake_lcd *panel = early_tracking_panel;
         early_tracking_panel = NULL;
-        pthread_mutex_lock(&panel->lock);
-        while (panel->calls < early_tracking_calls) {
-            pthread_cond_wait(&panel->changed, &panel->lock);
-        }
-        pthread_mutex_unlock(&panel->lock);
+        wait_panel_calls(panel, early_tracking_calls);
         /* Sender holds the core gate through submit; passing it ensures armed. */
         esp_display_present_engine_status_t status;
         OK(present_presenter_control_get_status(presenter, &status));
@@ -166,21 +162,9 @@ esp_err_t esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t panel, int x, int y, 
     }
     return ESP_OK;
 }
-static void wait_panel_calls(struct fake_lcd *panel, unsigned count)
-{
-    pthread_mutex_lock(&panel->lock);
-    while (panel->calls < count) {
-        pthread_cond_wait(&panel->changed, &panel->lock);
-    }
-    assert(panel->calls == count);
-    pthread_mutex_unlock(&panel->lock);
-}
 static esp_display_presenter_config_t io_config(struct fake_lcd *panel)
 {
-    esp_display_presenter_config_t cfg = config(panel, false);
-    cfg.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-    cfg.target.hw.io = panel;
-    cfg.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_NONE;
+    esp_display_presenter_config_t cfg = panel_io_config(panel);
     /* Protocol/caller tests use D1; count-derived D2 is exercised separately. */
     cfg.target.drawbuf.buffers = 1;
     cfg.transfer_timeout_ms = 20;
@@ -626,11 +610,7 @@ static void raw_vsync(struct fake_lcd *panel)
 }
 static void finish_scanout(struct fake_lcd *panel, esp_display_presenter_t *p, unsigned expected)
 {
-    pthread_mutex_lock(&panel->lock);
-    while (panel->calls < expected) {
-        pthread_cond_wait(&panel->changed, &panel->lock);
-    }
-    pthread_mutex_unlock(&panel->lock);
+    wait_panel_calls(panel, expected);
     /* Status passes the core gate: panel.submit has returned and is armed. */
     esp_display_presenter_frame_status_t status;
     OK(esp_display_presenter_get_frame_status(p, &status));
@@ -1533,10 +1513,7 @@ static void effective_config_low_memory(void)
         if (fb) {
             panel.available_fbs = 2;
         } else if (te) {
-            cfg.target.hw.te_enabled = true;
-            cfg.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-                .gpio_num = 1, .bus_freq_hz = 8000000
-            };
+            enable_te(&cfg);
         }
 
         allocation_kind = 1;
@@ -1648,7 +1625,6 @@ static void region_rotation_without_conversion_pool(void)
     struct fake_lcd panel;
     init_panel(&panel);
     esp_display_presenter_config_t cfg = io_config(&panel);
-    cfg.target.drawbuf.buffers = 2;
     cfg.target.drawbuf.buffers = 2;
     esp_display_presenter_t *presenter;
     OK(esp_display_presenter_create(&cfg, &presenter));
@@ -2218,11 +2194,8 @@ static void stop_unsealed(void)
             cfg.pipeline_acquire_timeout_ms = 100;
             if (kind == 1) {
                 panel.psram_direct = true; /* No factory TE staging. */
-                cfg.target.hw.te_enabled = true;
+                enable_te(&cfg);
                 cfg.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_TE_SYNC;
-                cfg.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-                    .gpio_num = 1, .bus_freq_hz = 8000000
-                };
             }
             esp_display_presenter_t *presenter;
             OK(esp_display_presenter_create(&cfg, &presenter));
@@ -2268,10 +2241,7 @@ static esp_display_presenter_config_t lifecycle_config(struct fake_lcd *panel, u
         }
         if (profile == 5) {
             panel->psram_direct = true; /* No factory TE staging. */
-            cfg.target.hw.te_enabled = true;
-            cfg.target.hw.te_sync = (esp_display_present_te_sync_config_t) {
-                .gpio_num = 1, .bus_freq_hz = 8000000
-            };
+            enable_te(&cfg);
             cfg.target.drawbuf.te_compose_buffers = 2;
         }
         break;

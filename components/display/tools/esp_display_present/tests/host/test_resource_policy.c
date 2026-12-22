@@ -28,13 +28,11 @@ static void region_policy(void)
             for (unsigned count = 0; count <= 2; ++count) {
                 /* Direct capability changes routing, never task or D/X counts. */
                 for (unsigned direct = 0; direct < 2; ++direct) {
-                    esp_display_presenter_config_t input = config(NULL, false);
+                    esp_display_presenter_config_t input = panel_io_config(NULL);
                     input.width = input.height = 480;
-                    input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
                     input.target.hw.rotation = rotation * 90;
                     input.target.hw.swap_bytes = pixel_cases[c].swap;
                     input.target.hw.spi_psram_dma_direct = direct;
-                    input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_NONE;
                     input.target.drawbuf.lines = 16;
                     input.target.drawbuf.buffers = count;
                     input.target.drawbuf.in_psram = pixel_cases[c].prefer_psram;
@@ -72,10 +70,8 @@ static void region_policy(void)
 
 static void full_screen_partition_budget(void)
 {
-    esp_display_presenter_config_t input = config(NULL, false);
+    esp_display_presenter_config_t input = panel_io_config(NULL);
     input.width = input.height = 480;
-    input.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
-    input.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_NONE;
     input.target.drawbuf = (esp_display_present_drawbuf_config_t) {
         .lines = 480, .buffers = 2, .in_psram = true
     };
