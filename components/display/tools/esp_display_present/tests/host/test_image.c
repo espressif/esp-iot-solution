@@ -10,6 +10,13 @@
 #include <string.h>
 #include <stdlib.h>
 
+static esp_display_present_rect_t rect(uint16_t x, uint16_t y, uint16_t width, uint16_t height)
+{
+    return (esp_display_present_rect_t) {
+        x, y, width, height
+    };
+}
+
 static bool fail_coverage_alloc;
 void *__real_present_alloc(size_t);
 void *__wrap_present_alloc(size_t bytes)
@@ -27,23 +34,16 @@ static void lazy_coverage(void)
     assert(present_image_init(&image, 1024, 600, 3) == ESP_OK);
     assert(!image.coverage && image.coverage_bytes == 76800);
     assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 0, 1024, 300
-    }) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 300, 1024, 300
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, 1024, 300)) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 300, 1024, 300)) == ESP_OK);
     assert(present_image_full(&image) && !image.coverage);
     assert(present_image_commit(&image) == ESP_OK);
     assert(present_image_begin(&image, 1, 0) == ESP_OK);
-    for (unsigned i = 0; i < PRESENT_MAX_DAMAGE_AREAS; ++i)
-        assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        i * 2, 0, 1, 1
-    }) == ESP_OK);
+    for (unsigned i = 0; i < PRESENT_MAX_DAMAGE_AREAS; ++i) {
+        assert(present_image_cover(&image, rect(i * 2, 0, 1, 1)) == ESP_OK);
+    }
     fail_coverage_alloc = true;
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        100, 0, 1, 1
-    }) == ESP_ERR_NO_MEM);
+    assert(present_image_cover(&image, rect(100, 0, 1, 1)) == ESP_ERR_NO_MEM);
     fail_coverage_alloc = false;
     assert(!image.coverage && !present_image_full(&image));
     present_image_prepare_repair(&image, false);
@@ -52,10 +52,9 @@ static void lazy_coverage(void)
     assert(present_image_commit(&image) == ESP_ERR_NO_MEM);
     present_image_cancel(&image);
     assert(present_image_begin(&image, 1, 0) == ESP_OK);
-    for (unsigned i = 0; i < 40; ++i)
-        assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        i * 2, 0, 1, 1
-    }) == ESP_OK);
+    for (unsigned i = 0; i < 40; ++i) {
+        assert(present_image_cover(&image, rect(i * 2, 0, 1, 1)) == ESP_OK);
+    }
     assert(image.coverage && !present_image_full(&image));
     present_image_cancel(&image);
     assert(present_image_begin(&image, 1, 0) == ESP_OK);
@@ -116,9 +115,7 @@ static void rectangle_reference(void)
     present_image_builder_t image;
     assert(present_image_init(&image, W, H, 3) == ESP_OK);
     assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 0, W, H
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, W, H)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
     for (unsigned trial = 0; trial < 256; ++trial) {
         bool written[N] = {0};
@@ -137,9 +134,7 @@ static void rectangle_reference(void)
             } else if (trial & 1) {
                 w = h = 1;
             }
-            assert(present_image_cover(&image, (esp_display_present_rect_t) {
-                x, y, w, h
-            }) == ESP_OK);
+            assert(present_image_cover(&image, rect(x, y, w, h)) == ESP_OK);
             for (unsigned yy = y; yy < y + h; ++yy)
                 for (unsigned xx = x; xx < x + w; ++xx) {
                     written[yy * W + xx] = true;
@@ -176,9 +171,7 @@ static void repair_fragmentation(void)
     present_image_builder_t image;
     assert(present_image_init(&image, 65, 96, 2) == ESP_OK);
     assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 0, 65, 96
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, 65, 96)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
     for (unsigned stagger = 0; stagger < 2; ++stagger) {
         assert(present_image_begin(&image, 1, 0) == ESP_OK);
@@ -210,9 +203,7 @@ static void band_reference(void)
     present_image_builder_t image;
     assert(present_image_init(&image, W, H, 3) == ESP_OK);
     assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 0, W, H
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, W, H)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
     for (unsigned trial = 0; trial < 128; ++trial) {
         bool initialized[N] = {0}, repaired[N] = {0};
@@ -260,9 +251,7 @@ static void mid_repair_bitmap_fallback(void)
     present_image_builder_t image;
     assert(present_image_init(&image, W, H, 3) == ESP_OK);
     assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 0, W, H
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, W, H)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
 
     bool initialized[N] = {0}, repaired[N] = {0};
@@ -315,18 +304,12 @@ static void seeded_baseline(void)
     present_image_builder_t image;
     assert(present_image_init(&image, W, H, 3) == ESP_OK);
     assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 0, W, H
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, W, H)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
 
     assert(present_image_begin(&image, 1, 0) == ESP_OK);
-    assert(present_image_seed(&image, (esp_display_present_rect_t) {
-        0, 0, W, H
-    }) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        1, 1, 1, 1
-    }) == ESP_OK);
+    assert(present_image_seed(&image, rect(0, 0, W, H)) == ESP_OK);
+    assert(present_image_cover(&image, rect(1, 1, 1, 1)) == ESP_OK);
     assert(!present_image_full(&image));
     assert(image.workspace->writes.count == 1 && !image.workspace->writes.full);
     present_image_prepare_repair(&image, true);
@@ -339,17 +322,11 @@ static void seeded_baseline(void)
     /* Replace that one-pixel publication with a wide historical write, then
      * seed only the opposite corner. Repair keeps the historical pixels. */
     assert(present_image_begin(&image, 0, 1) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        2, 0, 6, 4
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(2, 0, 6, 4)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
     assert(present_image_begin(&image, 1, 0) == ESP_OK);
-    assert(present_image_seed(&image, (esp_display_present_rect_t) {
-        0, 0, 2, 2
-    }) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 0, 1, 1
-    }) == ESP_OK);
+    assert(present_image_seed(&image, rect(0, 0, 2, 2)) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, 1, 1)) == ESP_OK);
     present_image_prepare_repair(&image, false);
     unsigned repaired = 0;
     while (present_image_next_repair(&image, &area)) {
@@ -364,14 +341,10 @@ static void seeded_baseline(void)
     /* The seed bbox overlaps the historical damage. The overlap is not copied
      * again; the historical pixels outside the bbox still are. */
     assert(present_image_begin(&image, 0, 1) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        6, 0, 2, 2
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(6, 0, 2, 2)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
     assert(present_image_begin(&image, 1, 0) == ESP_OK);
-    assert(present_image_seed(&image, (esp_display_present_rect_t) {
-        5, 0, 2, 2
-    }) == ESP_OK);
+    assert(present_image_seed(&image, rect(5, 0, 2, 2)) == ESP_OK);
     present_image_prepare_repair(&image, false);
     repaired = 0;
     while (present_image_next_repair(&image, &area)) {
@@ -389,20 +362,14 @@ static void seeded_bitmap_band(void)
     present_image_builder_t b;
     assert(present_image_init(&b, W, H, 2) == ESP_OK);
     assert(present_image_begin(&b, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&b, (esp_display_present_rect_t) {
-        0, 0, W, H
-    }) == ESP_OK);
+    assert(present_image_cover(&b, rect(0, 0, W, H)) == ESP_OK);
     assert(present_image_commit(&b) == ESP_OK);
     assert(present_image_begin(&b, 1, 0) == ESP_OK);
     for (unsigned x = 0; x <= PRESENT_MAX_DAMAGE_AREAS; ++x) {
-        assert(present_image_cover(&b, (esp_display_present_rect_t) {
-            x * 2, 0, 1, 1
-        }) == ESP_OK);
+        assert(present_image_cover(&b, rect(x * 2, 0, 1, 1)) == ESP_OK);
     }
     assert(b.coverage);
-    assert(present_image_seed(&b, (esp_display_present_rect_t) {
-        0, 4, W, 1
-    }) == ESP_OK);
+    assert(present_image_seed(&b, rect(0, 4, W, 1)) == ESP_OK);
     present_image_prepare_repair(&b, false);
     esp_display_present_rect_t area;
     while (present_image_next_repair(&b, &area)) {
@@ -435,9 +402,7 @@ static void stale_slot_reference(void)
             for (unsigned j = 0; j < writes; ++j) {
                 unsigned i = frame ? random_u(N) : j;
                 pixels[candidate][i] = next[i] = frame + 1;
-                assert(present_image_cover(&b, (esp_display_present_rect_t) {
-                    i % W, i / W, 1, 1
-                }) == ESP_OK);
+                assert(present_image_cover(&b, rect(i % W, i / W, 1, 1)) == ESP_OK);
             }
             if (frame && frame % 7 == 0) {
                 present_image_cancel(&b);
@@ -482,31 +447,23 @@ static void whole_frame_without_workspace(void)
     assert(present_image_init_in(&b, 8, 4, 0, NULL) == ESP_OK);
     assert(!b.workspace && !b.stale);
     assert(present_image_begin(&b, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&b, (esp_display_present_rect_t) {
-        0, 0, 4, 4
-    }) == ESP_ERR_INVALID_ARG);
+    assert(present_image_cover(&b, rect(0, 0, 4, 4)) == ESP_ERR_INVALID_ARG);
     assert(!present_image_full(&b));
     present_image_cancel(&b);
     assert(present_image_begin(&b, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&b, (esp_display_present_rect_t) {
-        0, 0, 8, 4
-    }) == ESP_OK);
+    assert(present_image_cover(&b, rect(0, 0, 8, 4)) == ESP_OK);
     assert(present_image_full(&b));
     assert(present_image_commit(&b) == ESP_OK);
     assert(b.versions[0] && b.published_baseline == 0);
     assert(present_image_begin(&b, 1, 0) == ESP_OK);
     assert(!present_image_full(&b));
-    assert(present_image_cover(&b, (esp_display_present_rect_t) {
-        0, 0, 8, 4
-    }) == ESP_OK);
+    assert(present_image_cover(&b, rect(0, 0, 8, 4)) == ESP_OK);
     present_image_cancel(&b);
     assert(!b.versions[1] && b.published_baseline == 0);
     present_image_reset(&b, 4, 8);
     assert(b.published_baseline == SIZE_MAX);
     assert(present_image_begin(&b, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&b, (esp_display_present_rect_t) {
-        0, 0, 4, 8
-    }) == ESP_OK);
+    assert(present_image_cover(&b, rect(0, 0, 4, 8)) == ESP_OK);
     assert(present_image_full(&b));
     present_image_cancel(&b);
     present_image_deinit(&b);
@@ -527,16 +484,12 @@ static void disjoint_repair_coverage(void)
     esp_display_present_rect_t r;
     assert(present_image_init(&image, 2 * N, 16, 2) == ESP_OK);
     assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
-    assert(present_image_cover(&image, (esp_display_present_rect_t) {
-        0, 0, 2 * N, 16
-    }) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, 2 * N, 16)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
     for (size_t i = 0; i < 2; ++i) {
         assert(present_image_begin(&image, 1 - i, i) == ESP_OK);
         for (unsigned x = i; x < 2 * N; x += 2) {
-            assert(present_image_cover(&image, (esp_display_present_rect_t) {
-                x, 0, 1, 16
-            }) == ESP_OK);
+            assert(present_image_cover(&image, rect(x, 0, 1, 16)) == ESP_OK);
         }
         present_image_prepare_repair(&image, false);
         fail_coverage_alloc = true;
@@ -646,16 +599,12 @@ int main(void)
             for (unsigned i = 0; i < N; i++) {
                 buffers[candidate][i] = reference[i] = i + 1;
             }
-            present_image_cover(&b, (esp_display_present_rect_t) {
-                0, 0, W, H
-            });
+            present_image_cover(&b, rect(0, 0, W, H));
             assert(present_image_full(&b));
         } else {
             unsigned x = frame % W, y = (frame / 3) % H;
             reference[y * W + x] = buffers[candidate][y * W + x] = 1000 + frame;
-            present_image_cover(&b, (esp_display_present_rect_t) {
-                x, y, 1, 1
-            });
+            present_image_cover(&b, rect(x, y, 1, 1));
             assert(!present_image_full(&b));
         }
         present_image_prepare_repair(&b, false);
@@ -678,16 +627,13 @@ int main(void)
      * turn a conservative dirty union into invented exact coverage. */
     size_t candidate = (baseline + 1) % 3;
     present_image_begin(&b, candidate, baseline);
-    present_image_cover(&b, (esp_display_present_rect_t) {
-        0, 0, 1, 1
-    });
+    present_image_cover(&b, rect(0, 0, 1, 1));
     present_image_cancel(&b);
     assert(!b.versions[candidate]);
     present_image_begin(&b, candidate, baseline);
-    for (unsigned i = 0; i < 40; i++)
-        present_image_cover(&b, (esp_display_present_rect_t) {
-        (i * 2) % W, (i * 2) / W, 1, 1
-    });
+    for (unsigned i = 0; i < 40; i++) {
+        present_image_cover(&b, rect((i * 2) % W, (i * 2) / W, 1, 1));
+    }
     assert(b.workspace->writes.full && !present_image_full(&b));
     present_image_prepare_repair(&b, false);
     esp_display_present_rect_t a;
@@ -699,18 +645,14 @@ int main(void)
     present_image_cancel(&b);
     present_image_begin(&b, candidate, baseline);
     for (unsigned y = 0; y < 8; y++) {
-        present_image_cover(&b, (esp_display_present_rect_t) {
-            2, y, 5, 1
-        });
+        present_image_cover(&b, rect(2, y, 5, 1));
     }
     assert(!b.workspace->writes.full && b.workspace->writes.count == 1 && b.workspace->writes.areas[0].height == 8);
     /* Missing history safely requires a full repair, minus successful writes. */
     present_image_cancel(&b);
     b.versions[candidate] = 1;
     present_image_begin(&b, candidate, baseline);
-    present_image_cover(&b, (esp_display_present_rect_t) {
-        3, 2, 2, 1
-    });
+    present_image_cover(&b, rect(3, 2, 2, 1));
     present_image_prepare_repair(&b, false);
     while (present_image_next_repair(&b, &a)) {
         present_image_mark_repaired(&b, &a);
@@ -720,9 +662,7 @@ int main(void)
     present_image_cancel(&b);
     b.versions[candidate] = b.versions[baseline];
     present_image_begin(&b, candidate, baseline);
-    present_image_cover(&b, (esp_display_present_rect_t) {
-        3, 2, 2, 1
-    });
+    present_image_cover(&b, rect(3, 2, 2, 1));
     present_image_prepare_repair(&b, true);
     while (present_image_next_repair(&b, &a)) {
         present_image_mark_repaired(&b, &a);

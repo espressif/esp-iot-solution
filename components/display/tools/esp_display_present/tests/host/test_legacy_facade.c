@@ -708,21 +708,27 @@ static void framebuffer_tracking(void)
     delete_eventually(p);
     free_panel(&panel);
 }
-/* The scanout may confirm between commit and the facade's first receipt query. */
-static void tracking_early_terminal(void)
+static esp_display_presenter_t *start_tracked_frame(struct fake_lcd *panel)
 {
-    struct fake_lcd panel;
-    init_panel(&panel);
-    esp_display_presenter_config_t cfg = config(&panel, false);
+    init_panel(panel);
+    esp_display_presenter_config_t cfg = config(panel, false);
     cfg.pipeline_acquire_timeout_ms = 1;
     esp_display_presenter_t *presenter;
     OK(esp_display_presenter_create(&cfg, &presenter));
     size_t count;
     bool full;
     assert(esp_display_presenter_begin_next_frame(presenter, NULL, NULL, 0, &count, &full) == ESP_ERR_TIMEOUT);
-    boundary(&panel);
-    boundary(&panel);
+    boundary(panel);
+    boundary(panel);
     start_frame(presenter, false, true);
+    return presenter;
+}
+
+/* The scanout may confirm between commit and the facade's first receipt query. */
+static void tracking_early_terminal(void)
+{
+    struct fake_lcd panel;
+    esp_display_presenter_t *presenter = start_tracked_frame(&panel);
     (void)draw(presenter, 0x1234);
     early_tracking_panel = &panel;
     early_tracking_calls = 2;
@@ -744,17 +750,7 @@ static void tracking_early_terminal(void)
 static void faulted_tracking_snapshot(void)
 {
     struct fake_lcd panel;
-    init_panel(&panel);
-    esp_display_presenter_config_t cfg = config(&panel, false);
-    cfg.pipeline_acquire_timeout_ms = 1;
-    esp_display_presenter_t *presenter;
-    OK(esp_display_presenter_create(&cfg, &presenter));
-    size_t count;
-    bool full;
-    assert(esp_display_presenter_begin_next_frame(presenter, NULL, NULL, 0, &count, &full) == ESP_ERR_TIMEOUT);
-    boundary(&panel);
-    boundary(&panel);
-    start_frame(presenter, false, true);
+    esp_display_presenter_t *presenter = start_tracked_frame(&panel);
     (void)draw(presenter, 0x5678);
     unsigned released_before = successful_receipt_releases;
     injected_snapshot_failures = 1;
@@ -838,17 +834,7 @@ static void fault_classification_matrix(void)
 static void fault_after_tracking_fence(void)
 {
     struct fake_lcd panel;
-    init_panel(&panel);
-    esp_display_presenter_config_t cfg = config(&panel, false);
-    cfg.pipeline_acquire_timeout_ms = 1;
-    esp_display_presenter_t *presenter;
-    OK(esp_display_presenter_create(&cfg, &presenter));
-    size_t count;
-    bool full;
-    assert(esp_display_presenter_begin_next_frame(presenter, NULL, NULL, 0, &count, &full) == ESP_ERR_TIMEOUT);
-    boundary(&panel);
-    boundary(&panel);
-    start_frame(presenter, false, true);
+    esp_display_presenter_t *presenter = start_tracked_frame(&panel);
     (void)draw(presenter, 0x9876);
     esp_display_presenter_frame_receipt_t receipt;
     OK(esp_display_presenter_commit_frame_with_receipt(presenter, NULL, true, &receipt));
@@ -1494,17 +1480,7 @@ static void rotation_observes_tracking(void)
 static void quiesce_waits_for_tracked_vsyncs(void)
 {
     struct fake_lcd panel;
-    init_panel(&panel);
-    esp_display_presenter_config_t cfg = config(&panel, false);
-    cfg.pipeline_acquire_timeout_ms = 1;
-    esp_display_presenter_t *presenter;
-    OK(esp_display_presenter_create(&cfg, &presenter));
-    size_t count;
-    bool full;
-    assert(esp_display_presenter_begin_next_frame(presenter, NULL, NULL, 0, &count, &full) == ESP_ERR_TIMEOUT);
-    boundary(&panel);
-    boundary(&panel);
-    start_frame(presenter, false, true);
+    esp_display_presenter_t *presenter = start_tracked_frame(&panel);
     (void)draw(presenter, 0x1234);
     esp_display_presenter_frame_receipt_t receipt;
     OK(esp_display_presenter_commit_frame_with_receipt(presenter, NULL, true, &receipt));

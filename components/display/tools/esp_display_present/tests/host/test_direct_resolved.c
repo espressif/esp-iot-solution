@@ -51,21 +51,22 @@ static void write_area(present_backend_t *b, esp_display_present_frame_t f,
     esp_display_present_region_submit_t submit = {.logical_area = area, .stride_bytes = W * bpp};
     OK(ops->submit_region_ex(b, f, lease.id, &submit));
 }
-static void check(scan_panel_t *panel, unsigned rotation, size_t bpp, bool swap, const uint8_t *oracle)
+static void check(scan_panel_t *panel, unsigned rotation, size_t bpp, bool swap,
+                  const uint8_t *oracle, unsigned width, unsigned height)
 {
-    unsigned pw = rotation & 1 ? H : W;
+    unsigned pw = rotation & 1 ? height : width;
     assert(panel->current.layout.width == pw);
-    assert(panel->current.layout.height == (rotation & 1 ? W : H));
-    for (unsigned y = 0; y < H; ++y)
-        for (unsigned x = 0; x < W; ++x) {
+    assert(panel->current.layout.height == (rotation & 1 ? width : height));
+    for (unsigned y = 0; y < height; ++y)
+        for (unsigned x = 0; x < width; ++x) {
             unsigned px = x, py = y;
             switch (rotation) {
-            case 1: px = H - 1 - y; py = x; break;
-            case 2: px = W - 1 - x; py = H - 1 - y; break;
-            case 3: px = y; py = W - 1 - x; break;
+            case 1: px = height - 1 - y; py = x; break;
+            case 2: px = width - 1 - x; py = height - 1 - y; break;
+            case 3: px = y; py = width - 1 - x; break;
             }
             const uint8_t *actual = (uint8_t *)panel->current.pixels + (py * pw + px) * bpp;
-            const uint8_t *expected = oracle + (y * W + x) * bpp;
+            const uint8_t *expected = oracle + (y * width + x) * bpp;
             for (unsigned i = 0; i < bpp; ++i) {
                 assert(actual[i] == expected[swap ? bpp - 1 - i : i]);
             }
@@ -141,7 +142,7 @@ static void exercise(unsigned rotation, bool asynchronous, size_t buffers, size_
         OK(ops->wait(b, receipt, ESP_DISPLAY_PRESENT_COMPLETION_PRESENT_CONFIRMED, 0, &status));
         assert(status.terminal && status.result == ESP_OK);
         OK(ops->release_receipt(b, receipt));
-        check(&panel, rotation, bpp, swap, oracle);
+        check(&panel, rotation, bpp, swap, oracle, W, H);
         /* Once pools/history are warm, small damage must not trigger a whole
          * canvas reconstruction or full-frame rotation. Allow contract/cancel
          * recovery to repair conservatively before asserting steady state. */
@@ -197,21 +198,46 @@ static void failed_transform(bool asynchronous)
     OK(ops->destroy(b));
 }
 
+static present_backend_t *create_canvas(scan_panel_t *panel, unsigned cw, unsigned ch)
+{
+    esp_display_present_backend_config_t cfg = {
+        .width = cw, .height = ch, .tile_rows = 2, .buffer_count = 2, .max_frames = 4,
+        .format = ESP_DISPLAY_PRESENT_FORMAT_RGB888, .rotation = ESP_DISPLAY_PRESENT_ENGINE_ROTATE_90,
+        .render_contract = ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_DIRECT,
+        .async_copy = true, .copy_execute = counted_copy, .panel = scan_interface(panel),
+        .panel_order = ESP_DISPLAY_PRESENT_ORDER_SWAPPED
+    };
+    present_backend_t *b;
+    OK(ops->create(&cfg, &b));
+    return b;
+}
+
+static void submit_and_wait(present_backend_t *b, esp_display_present_frame_t frame,
+                            const esp_display_present_lease_t *lease, const esp_display_present_canvas_submit_t *submit)
+{
+    OK(ops->submit_canvas(b, frame, lease->id, submit));
+    esp_display_present_receipt_t receipt;
+    OK(ops->end(b, frame, &receipt));
+    while (true) {
+        OK(present_fb_backend.service(b));
+        esp_display_present_frame_status_t st;
+        OK(ops->query(b, receipt, &st));
+        if (st.terminal) {
+            assert(st.result == ESP_OK);
+            break;
+        }
+        present_pause();
+    }
+    OK(ops->release_receipt(b, receipt));
+}
+
 static void persistent_canvas_contract(void)
 {
     /* 1. source_valid=true coalesces overlapping rects and degrades >32 overflow safely. */
     for (unsigned overflow = 0; overflow < 2; ++overflow) {
         scan_panel_t panel = {.immediate = true};
         const unsigned cw = overflow ? 64 : W, ch = overflow ? 8 : H;
-        esp_display_present_backend_config_t cfg = {
-            .width = cw, .height = ch, .tile_rows = 2, .buffer_count = 2, .max_frames = 4,
-            .format = ESP_DISPLAY_PRESENT_FORMAT_RGB888, .rotation = ESP_DISPLAY_PRESENT_ENGINE_ROTATE_90,
-            .render_contract = ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_DIRECT,
-            .async_copy = true, .copy_execute = counted_copy, .panel = scan_interface(&panel),
-            .panel_order = ESP_DISPLAY_PRESENT_ORDER_SWAPPED
-        };
-        present_backend_t *b;
-        OK(ops->create(&cfg, &b));
+        present_backend_t *b = create_canvas(&panel, cw, ch);
         uint8_t oracle[64 * 8 * 3] = {0};
         /* Frame 1: full screen establishes valid persistent canvas and baseline. */
         esp_display_present_frame_request_t req = {.resolved_pixels = true};
@@ -228,20 +254,7 @@ static void persistent_canvas_contract(void)
         esp_display_present_rect_t full = {0, 0, cw, ch};
         OK(ops->report_dirty(b, frame, lease.id, &full));
         esp_display_present_canvas_submit_t submit = {.source_valid = false};
-        OK(ops->submit_canvas(b, frame, lease.id, &submit));
-        esp_display_present_receipt_t receipt;
-        OK(ops->end(b, frame, &receipt));
-        while (true) {
-            OK(present_fb_backend.service(b));
-            esp_display_present_frame_status_t st;
-            OK(ops->query(b, receipt, &st));
-            if (st.terminal) {
-                assert(st.result == ESP_OK);
-                break;
-            }
-            present_pause();
-        }
-        OK(ops->release_receipt(b, receipt));
+        submit_and_wait(b, frame, &lease, &submit);
 
         /* Frame 2: overlapping or >32 rects with source_valid=true. */
         OK(ops->begin(b, &req, &frame));
@@ -271,31 +284,12 @@ static void persistent_canvas_contract(void)
             }
         }
         submit.source_valid = true;
-        OK(ops->submit_canvas(b, frame, lease.id, &submit));
-        OK(ops->end(b, frame, &receipt));
-        while (true) {
-            OK(present_fb_backend.service(b));
-            esp_display_present_frame_status_t st;
-            OK(ops->query(b, receipt, &st));
-            if (st.terminal) {
-                assert(st.result == ESP_OK);
-                break;
-            }
-            present_pause();
-        }
-        OK(ops->release_receipt(b, receipt));
+        submit_and_wait(b, frame, &lease, &submit);
         if (!overflow) {
             /* Coalesced to 5x4 = 20px + repair 15px = 35px; bounding box valid because source_valid=true. */
             assert(atomic_load(&copied_pixels) - before == cw * ch);
         }
-        for (unsigned y = 0; y < ch; ++y) {
-            for (unsigned x = 0; x < cw; ++x) {
-                unsigned px = ch - 1 - y, py = x;
-                const uint8_t *actual = (uint8_t *)panel.current.pixels + (py * ch + px) * 3;
-                const uint8_t *exp = oracle + (y * cw + x) * 3;
-                assert(actual[0] == exp[2] && actual[1] == exp[1] && actual[2] == exp[0]);
-            }
-        }
+        check(&panel, 1, 3, true, oracle, cw, ch);
         OK(ops->stop(b, 1000));
         OK(ops->destroy(b));
     }
@@ -304,15 +298,7 @@ static void persistent_canvas_contract(void)
     {
         scan_panel_t panel = {.immediate = true};
         const unsigned cw = 64, ch = 8;
-        esp_display_present_backend_config_t cfg = {
-            .width = cw, .height = ch, .tile_rows = 2, .buffer_count = 2, .max_frames = 4,
-            .format = ESP_DISPLAY_PRESENT_FORMAT_RGB888, .rotation = ESP_DISPLAY_PRESENT_ENGINE_ROTATE_90,
-            .render_contract = ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_DIRECT,
-            .async_copy = true, .copy_execute = counted_copy, .panel = scan_interface(&panel),
-            .panel_order = ESP_DISPLAY_PRESENT_ORDER_SWAPPED
-        };
-        present_backend_t *b;
-        OK(ops->create(&cfg, &b));
+        present_backend_t *b = create_canvas(&panel, cw, ch);
         uint8_t oracle[64 * 8 * 3] = {0};
         esp_display_present_frame_request_t req = {.resolved_pixels = true};
         esp_display_present_frame_t frame;
@@ -328,20 +314,7 @@ static void persistent_canvas_contract(void)
         esp_display_present_rect_t full = {0, 0, cw, ch};
         OK(ops->report_dirty(b, frame, lease.id, &full));
         esp_display_present_canvas_submit_t submit = {.source_valid = false};
-        OK(ops->submit_canvas(b, frame, lease.id, &submit));
-        esp_display_present_receipt_t receipt;
-        OK(ops->end(b, frame, &receipt));
-        while (true) {
-            OK(present_fb_backend.service(b));
-            esp_display_present_frame_status_t st;
-            OK(ops->query(b, receipt, &st));
-            if (st.terminal) {
-                assert(st.result == ESP_OK);
-                break;
-            }
-            present_pause();
-        }
-        OK(ops->release_receipt(b, receipt));
+        submit_and_wait(b, frame, &lease, &submit);
 
         /* Frame 2a: overlapping rects with poison outside reported areas + source_valid=false. */
         OK(ops->begin(b, &req, &frame));
@@ -360,27 +333,8 @@ static void persistent_canvas_contract(void)
         }
         OK(ops->report_dirty(b, frame, lease.id, &r1));
         OK(ops->report_dirty(b, frame, lease.id, &r2));
-        OK(ops->submit_canvas(b, frame, lease.id, &submit));
-        OK(ops->end(b, frame, &receipt));
-        while (true) {
-            OK(present_fb_backend.service(b));
-            esp_display_present_frame_status_t st;
-            OK(ops->query(b, receipt, &st));
-            if (st.terminal) {
-                assert(st.result == ESP_OK);
-                break;
-            }
-            present_pause();
-        }
-        OK(ops->release_receipt(b, receipt));
-        for (unsigned y = 0; y < ch; ++y) {
-            for (unsigned x = 0; x < cw; ++x) {
-                unsigned px = ch - 1 - y, py = x;
-                const uint8_t *actual = (uint8_t *)panel.current.pixels + (py * ch + px) * 3;
-                const uint8_t *exp = oracle + (y * cw + x) * 3;
-                assert(actual[0] == exp[2] && actual[1] == exp[1] && actual[2] == exp[0]);
-            }
-        }
+        submit_and_wait(b, frame, &lease, &submit);
+        check(&panel, 1, 3, true, oracle, cw, ch);
 
         /* Frame 2b: >32 non-mergeable rects with source_valid=false must reject. */
         OK(ops->begin(b, &req, &frame));
@@ -416,27 +370,8 @@ static void persistent_canvas_contract(void)
             }
         }
         submit.source_valid = true;
-        OK(ops->submit_canvas(b, frame, lease.id, &submit));
-        OK(ops->end(b, frame, &receipt));
-        while (true) {
-            OK(present_fb_backend.service(b));
-            esp_display_present_frame_status_t st;
-            OK(ops->query(b, receipt, &st));
-            if (st.terminal) {
-                assert(st.result == ESP_OK);
-                break;
-            }
-            present_pause();
-        }
-        OK(ops->release_receipt(b, receipt));
-        for (unsigned y = 0; y < ch; ++y) {
-            for (unsigned x = 0; x < cw; ++x) {
-                unsigned px = ch - 1 - y, py = x;
-                const uint8_t *actual = (uint8_t *)panel.current.pixels + (py * ch + px) * 3;
-                const uint8_t *exp = oracle + (y * cw + x) * 3;
-                assert(actual[0] == exp[2] && actual[1] == exp[1] && actual[2] == exp[0]);
-            }
-        }
+        submit_and_wait(b, frame, &lease, &submit);
+        check(&panel, 1, 3, true, oracle, cw, ch);
         OK(ops->stop(b, 1000));
         OK(ops->destroy(b));
     }
@@ -446,15 +381,7 @@ static void coalesce_transitive_overlap(void)
 {
     scan_panel_t panel = {.immediate = true};
     const unsigned cw = 8, ch = 6;
-    esp_display_present_backend_config_t cfg = {
-        .width = cw, .height = ch, .tile_rows = 2, .buffer_count = 2, .max_frames = 4,
-        .format = ESP_DISPLAY_PRESENT_FORMAT_RGB888, .rotation = ESP_DISPLAY_PRESENT_ENGINE_ROTATE_90,
-        .render_contract = ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_DIRECT,
-        .async_copy = true, .copy_execute = counted_copy, .panel = scan_interface(&panel),
-        .panel_order = ESP_DISPLAY_PRESENT_ORDER_SWAPPED
-    };
-    present_backend_t *b;
-    OK(ops->create(&cfg, &b));
+    present_backend_t *b = create_canvas(&panel, cw, ch);
 
     esp_display_present_frame_request_t req = {.resolved_pixels = true};
     esp_display_present_frame_t frame;
@@ -464,20 +391,7 @@ static void coalesce_transitive_overlap(void)
     esp_display_present_rect_t full = {0, 0, cw, ch};
     OK(ops->report_dirty(b, frame, lease.id, &full));
     esp_display_present_canvas_submit_t submit = {.source_valid = false};
-    OK(ops->submit_canvas(b, frame, lease.id, &submit));
-    esp_display_present_receipt_t receipt;
-    OK(ops->end(b, frame, &receipt));
-    while (true) {
-        OK(present_fb_backend.service(b));
-        esp_display_present_frame_status_t st;
-        OK(ops->query(b, receipt, &st));
-        if (st.terminal) {
-            assert(st.result == ESP_OK);
-            break;
-        }
-        present_pause();
-    }
-    OK(ops->release_receipt(b, receipt));
+    submit_and_wait(b, frame, &lease, &submit);
 
     /* Frame 2: [1] and [3] expand into [2], which then encloses disjoint [0]. */
     OK(ops->begin(b, &req, &frame));
@@ -493,19 +407,7 @@ static void coalesce_transitive_overlap(void)
         OK(ops->report_dirty(b, frame, lease.id, &rects[i]));
     }
     submit.source_valid = true;
-    OK(ops->submit_canvas(b, frame, lease.id, &submit));
-    OK(ops->end(b, frame, &receipt));
-    while (true) {
-        OK(present_fb_backend.service(b));
-        esp_display_present_frame_status_t st;
-        OK(ops->query(b, receipt, &st));
-        if (st.terminal) {
-            assert(st.result == ESP_OK);
-            break;
-        }
-        present_pause();
-    }
-    OK(ops->release_receipt(b, receipt));
+    submit_and_wait(b, frame, &lease, &submit);
     /* Single merged bounding box (7x5) + repair of remaining pixels must equal cw * ch, never double-copy [0]. */
     assert(atomic_load(&copied_pixels) - before == cw * ch);
     OK(ops->stop(b, 1000));

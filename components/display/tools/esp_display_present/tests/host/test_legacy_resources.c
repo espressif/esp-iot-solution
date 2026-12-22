@@ -8,6 +8,8 @@
 /* Fail a real pixel-pool allocation, not the planning function. */
 static unsigned fail_pixel_at, pixel_calls;
 static bool fail_combined_fb_tiles, count_pixel_calls;
+static size_t allocation_limit = SIZE_MAX;
+static unsigned rejected;
 static size_t largest_internal_dma_block = SIZE_MAX;
 bool __wrap_present_internal_dma_pool_available(size_t bytes)
 {
@@ -17,7 +19,8 @@ bool __wrap_present_internal_dma_pool_available(size_t bytes)
 void *__real_present_alloc_pixels_in(size_t bytes, bool external);
 void *__wrap_present_alloc_pixels_in(size_t bytes, bool external)
 {
-    if (fail_combined_fb_tiles && !external && bytes == 2 * 64) {
+    if (!external && (bytes > allocation_limit || (fail_combined_fb_tiles && bytes == 2 * 64))) {
+        ++rejected;
         return NULL;
     }
     if ((count_pixel_calls || fail_pixel_at) && ++pixel_calls == fail_pixel_at) {
@@ -641,8 +644,73 @@ static void tile_count_and_te_workers(void)
     }
 }
 
+#if CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES > CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES
+static void check_tile_rows(esp_display_presenter_config_t input, size_t expected_rows, size_t count)
+{
+    present_resources_t *resources = NULL;
+    rejected = 0;
+    esp_err_t error = present_resources_create(&input, false, NULL, NULL, &resources);
+    if (!expected_rows) {
+        assert(error == ESP_ERR_NO_MEM && !resources);
+        return;
+    }
+    assert(error == ESP_OK);
+    present_resource_status_t status;
+    OK(present_resources_status(resources, &status));
+    assert(status.plan.normalized.backend.tile_rows == expected_rows);
+    assert(status.plan.tiles.count == count);
+    assert(!(status.degradation_flags & ESP_DISPLAY_PRESENT_DEGRADE_TILE_ALLOCATION));
+    void *buffers[2];
+    size_t actual, bytes;
+    OK(esp_display_present_engine_get_draw_buffers(present_resources_presenter(resources), buffers, 2, &actual, &bytes));
+    assert(actual == count && bytes == input.width * 2 * expected_rows);
+    OK(present_resources_destroy(resources, 1000));
+}
+
+static void fb_tile_growth(void)
+{
+    struct fake_lcd panel;
+    init_panel(&panel);
+    panel.physical_width = 16;
+    for (unsigned i = 0; i < 3; ++i) {
+        free(panel.buffers[i]);
+        panel.buffers[i] = aligned_alloc(64, 128);
+        assert(panel.buffers[i]);
+    }
+    esp_display_presenter_config_t input = config(&panel, false);
+    input.width = panel.physical_width;
+    input.target.drawbuf.lines = 0;
+    for (unsigned requested = 0; requested <= 2; ++requested) {
+        input.target.drawbuf.buffers = requested;
+        size_t count = requested ? requested : 2;
+        largest_internal_dma_block = allocation_limit = SIZE_MAX;
+        check_tile_rows(input, 4, count);
+        largest_internal_dma_block = 64;
+        check_tile_rows(input, 2, count);
+        assert(!rejected);
+        /* Simulate a race after the heap probe. Restore rows before count. */
+        largest_internal_dma_block = SIZE_MAX;
+        allocation_limit = 64;
+        check_tile_rows(input, 2, count);
+        assert(rejected);
+    }
+    input.target.drawbuf.lines = 3;
+    check_tile_rows(input, 0, 0);
+    allocation_limit = SIZE_MAX;
+    check_tile_rows(input, 3, 2);
+    input.target.drawbuf.lines = 0;
+    input.target.drawbuf.in_psram = true;
+    check_tile_rows(input, 2, 2);
+    free_panel(&panel);
+    largest_internal_dma_block = SIZE_MAX;
+}
+#endif
+
 int main(void)
 {
+#if CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES > CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES
+    fb_tile_growth();
+#endif
     tile_count_and_te_workers();
     automatic_te_memory_budget();
     optional_tile_fallback();
