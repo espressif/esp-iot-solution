@@ -886,7 +886,7 @@ esp_err_t present_engine_submit_buffer_impl(esp_display_present_engine_t *presen
             return ret != ESP_OK ? ret : presenter->completion.first_error;
         }
         ret = presenter->ops->submit_region_ex(presenter->backend, presenter->frame, presenter->held.id, &submit);
-        if (ret != ESP_ERR_NO_MEM && ret != ESP_ERR_TIMEOUT) {
+        if (ret != ESP_ERR_NOT_FINISHED) {
             break;
         }
         ret = present_engine_wait_change(presenter, start, presenter->timeout, gate_held);

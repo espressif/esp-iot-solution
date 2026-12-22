@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "../../src/backend/present_image_repair.h"
+#include "core/present_engine.h"
+#include "test_panel.h"
 #include <assert.h>
 #include <string.h>
 #include <stdlib.h>
@@ -60,6 +62,45 @@ static void lazy_coverage(void)
     assert(!image.coverage && image.coverage_error == ESP_OK);
     present_image_cancel(&image);
     present_image_deinit(&image);
+}
+/* Single-tile TE copies synchronously even with a worker for panel output. */
+static void te_sync_coverage_oom(void)
+{
+    enum { W = 2 * PRESENT_MAX_DAMAGE_AREAS + 1 };
+    test_panel_t panel = {.width = W, .height = 1, .bpp = 2};
+    esp_display_present_engine_config_t cfg = {
+        .backend_kind = ESP_DISPLAY_PRESENT_ENGINE_TE, .background_service = true, .timeout_ms = 50,
+        .backend = {
+            .width = W, .height = 1, .tile_rows = 1, .buffer_count = 1, .compose_count = 1, .max_frames = 2,
+            .format = ESP_DISPLAY_PRESENT_FORMAT_RGB565, .panel = test_panel_interface(&panel),
+            .te_window_us = 1000000, .te_budget_us = 1000, .async_copy = false
+        }
+    };
+    esp_display_present_engine_t *engine;
+    assert(esp_display_present_engine_create(&cfg, &engine) == ESP_OK);
+    esp_display_present_frame_request_t request = {.full_redraw = true};
+    assert(esp_display_present_engine_begin_next_frame(engine, &request) == ESP_OK);
+    for (int x = 0; x < W; x += 2) {
+        esp_display_present_lease_t lease;
+        assert(esp_display_present_engine_acquire_buffer(engine, &lease) == ESP_OK);
+        memset(lease.surface.pixels, 0x21, 2);
+        esp_display_present_engine_area_t area = {x, 0, x, 0};
+        if (x != W - 1) {
+            assert(esp_display_present_engine_submit_buffer(engine, &lease, &area, 2) == ESP_OK);
+            continue;
+        }
+        fail_coverage_alloc = true;
+        assert(esp_display_present_engine_submit_buffer(engine, &lease, &area, 2) == ESP_ERR_NO_MEM);
+        fail_coverage_alloc = false;
+        /* The lease remains valid, but coverage stays invalid until cancel. */
+        assert(esp_display_present_engine_submit_buffer(engine, &lease, &area, 2) == ESP_ERR_NO_MEM);
+    }
+    assert(esp_display_present_engine_cancel_frame(engine) == ESP_OK);
+    assert(esp_display_present_engine_begin_next_frame(engine, &request) == ESP_OK);
+    assert(esp_display_present_engine_cancel_frame(engine) == ESP_OK);
+    assert(esp_display_present_engine_stop(engine, 1000) == ESP_OK);
+    assert(esp_display_present_engine_destroy(engine) == ESP_OK);
+    assert(!panel.submitted);
 }
 static uint32_t rng = 0x42abcdef;
 static unsigned random_u(unsigned limit)
@@ -585,6 +626,7 @@ int main(void)
     alternating_damage_overflow(true);
     disjoint_repair_coverage();
     lazy_coverage();
+    te_sync_coverage_oom();
     rectangle_reference();
     repair_fragmentation();
     band_reference();

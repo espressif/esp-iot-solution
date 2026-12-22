@@ -519,6 +519,67 @@ static void worker_full_screen(unsigned rotation)
     pthread_mutex_destroy(&panel.lock); pthread_cond_destroy(&panel.changed);
 }
 
+/* A padded first submit needs staging, but has no earlier DMA to wake it. */
+static void inline_staging_oom(void)
+{
+    allocations = max_allocation = live_allocations = allocation_attempts = 0;
+    internal_memory = true;
+    uint8_t expected[12], seen[6] = {0};
+    memset(expected, 0x21, sizeof(expected));
+    transform_t transform = {.expected = expected, .seen = seen, .out_w = 3, .bpp = 2};
+    struct fake_lcd panel = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
+               .early = true, .transform = &transform, .area = {0, 0, 3, 2}
+    };
+    esp_display_present_lcd_io_config_t io = {.panel = &panel, .io = &panel, .max_inflight = 2,
+                                              .staging_bytes = 64, .region_mode = true, .format = ESP_DISPLAY_PRESENT_FORMAT_RGB565
+                                             };
+    esp_display_present_lcd_io_t *adapter;
+    assert(esp_display_present_lcd_io_create(&io, &adapter) == ESP_OK);
+    esp_display_present_engine_config_t cfg = {.backend = {.width = 4, .height = 2, .tile_rows = 2,
+                                                           .buffer_count = 2, .max_frames = 2, .format = ESP_DISPLAY_PRESENT_FORMAT_RGB565
+                                                          }, .timeout_ms = 20
+                                              };
+    assert(esp_display_present_lcd_io_get_interface(adapter, &cfg.backend.panel) == ESP_OK);
+    esp_display_present_engine_t *engine;
+    assert(esp_display_present_engine_create(&cfg, &engine) == ESP_OK);
+    esp_display_present_frame_request_t request = {.full_redraw = true};
+    assert(esp_display_present_engine_begin_next_frame(engine, &request) == ESP_OK);
+    esp_display_present_lease_t lease;
+    assert(esp_display_present_engine_acquire_buffer(engine, &lease) == ESP_OK);
+    memset(lease.surface.pixels, 0x21, lease.surface.capacity_bytes);
+    esp_display_present_engine_area_t area = {0, 0, 2, 1};
+    fail_allocation = 2;
+    assert(esp_display_present_engine_submit_buffer(engine, &lease, &area, 8) == ESP_ERR_NO_MEM);
+    assert(allocation_attempts == 2 && !live_allocations && !panel.draws);
+    fail_allocation = 0;
+    assert(esp_display_present_engine_submit_buffer(engine, &lease, &area, 8) == ESP_OK);
+    assert(panel.draws == 1 && panel.callbacks == 1);
+
+    /* A real packed DMA blocks staging until completion. Budget expiry must
+     * leave the second lease available for the same submit. */
+    panel.early = false;
+    assert(esp_display_present_engine_acquire_buffer(engine, &lease) == ESP_OK);
+    memset(lease.surface.pixels, 0x21, lease.surface.capacity_bytes);
+    assert(esp_display_present_engine_submit_buffer(engine, &lease, &area, 6) == ESP_OK);
+    assert(panel.pending);
+    assert(esp_display_present_engine_acquire_buffer(engine, &lease) == ESP_OK);
+    memset(lease.surface.pixels, 0x21, lease.surface.capacity_bytes);
+    assert(esp_display_present_engine_submit_buffer(engine, &lease, &area, 8) == ESP_ERR_TIMEOUT);
+    assert(panel.draws == 2 && panel.pending);
+    panel.pending = false;
+    (void)panel.callback(&panel, NULL, panel.user);
+    panel.early = true;
+    memset(seen, 0, sizeof(seen));
+    assert(esp_display_present_engine_submit_buffer(engine, &lease, &area, 8) == ESP_OK);
+    assert(esp_display_present_engine_commit_frame(engine, NULL) == ESP_OK);
+    assert(esp_display_present_engine_drain(engine, 1000) == ESP_OK);
+    assert(esp_display_present_engine_stop(engine, 1000) == ESP_OK);
+    assert(esp_display_present_engine_destroy(engine) == ESP_OK);
+    assert(esp_display_present_lcd_io_destroy(adapter) == ESP_OK && !live_allocations);
+    pthread_mutex_destroy(&panel.lock); pthread_cond_destroy(&panel.changed);
+    internal_memory = false;
+}
+
 /* Persistent failure must terminate accepted work without another allocation
  * attempt, including when the transfer deadline is disabled. Gate allocation
  * until the frame is sealed so failure/commit ordering is deterministic. */
@@ -681,6 +742,7 @@ int main(void)
                              0, (format & 1) != 0, padding, early);
                     ++cases;
                 }
+    inline_staging_oom();
     for (unsigned first = 0; first < 2; ++first) {
         worker_staging_oom(first, 0);
         worker_staging_oom(first, 10);

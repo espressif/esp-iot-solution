@@ -233,7 +233,9 @@ static esp_display_present_tx_result_t reject_once(void *context, const esp_disp
     sync_panel_t *panel = context;
     if (panel->panel.reject) {
         panel->panel.reject = false;
-        return (esp_display_present_tx_result_t) {ESP_DISPLAY_PRESENT_TX_REJECTED, ESP_FAIL};
+        return (esp_display_present_tx_result_t) {
+            ESP_DISPLAY_PRESENT_TX_REJECTED, ESP_FAIL
+        };
     }
     return sync_submit(context, surface, area, cookie);
 }

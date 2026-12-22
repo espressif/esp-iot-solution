@@ -67,9 +67,14 @@ static void optional_tile_fallback(void)
                 assert(status.plan.tiles.count == 1);
                 /* Retry must update policy as well as buffer counts. In
                  * particular FB's automatic pair now shares its copy worker. */
-                assert(status.plan.normalized.backend.copy_on_backend_worker == (kind >= 2));
+                bool async_copy = kind >= 2;
+#if CONFIG_IDF_TARGET_ESP32S3
+                async_copy = kind == 3; /* The single remaining TE tile is copied inline. */
+#endif
+                assert(status.plan.normalized.backend.copy_on_backend_worker == async_copy);
                 assert(!status.plan.normalized.backend.tx_staging);
-                assert(status.plan.normalized.backend.async_copy == (kind >= 2));
+                assert(status.plan.normalized.backend.async_copy == async_copy);
+                assert(status.plan.normalized.background_service == (kind >= 2));
                 if (kind < 2) {
                     assert(!status.plan.normalized.background_service && !status.plan.normalized.backend.deferred_submit);
                 }
@@ -614,11 +619,11 @@ static void tile_count_and_te_workers(void)
             OK(present_resources_plan(&input, false, &plan));
             bool inline_copy = false;
 #if CONFIG_IDF_TARGET_ESP32S3
-            inline_copy = tiles == 1 && images == 2;
+            inline_copy = tiles == 1;
 #endif
             assert(plan.presenter.backend.async_copy == !inline_copy);
             assert(plan.presenter.background_service);
-            assert(plan.presenter.backend.copy_on_backend_worker == (images == 1));
+            assert(plan.presenter.backend.copy_on_backend_worker == (images == 1 && !inline_copy));
             assert(plan.presenter.worker_priority == CONFIG_ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY);
             plan.output = (esp_display_present_output_caps_t) {
                 .internal_dma = true, .ext_mem = true, .tight_stride = true
@@ -626,7 +631,7 @@ static void tile_count_and_te_workers(void)
             esp_display_present_resolved_plan_t resolved;
             OK(esp_display_present_plan_resolve(&plan, &resolved));
             assert(resolved.stack_bytes == (images == 1 || inline_copy ? 4096 : 8192));
-            if (images == 1) {
+            if (images == 1 && !inline_copy) {
                 size_t shared_bytes = resolved.required_bytes;
                 plan.presenter.backend.copy_on_backend_worker = false;
                 OK(esp_display_present_plan_resolve(&plan, &resolved));

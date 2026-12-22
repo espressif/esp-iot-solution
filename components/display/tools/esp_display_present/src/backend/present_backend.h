@@ -28,6 +28,8 @@ typedef struct {
     esp_err_t (*begin)(present_backend_t *backend, const esp_display_present_frame_request_t *request, esp_display_present_frame_t *frame); /**< Begin a frame. */
     esp_err_t (*acquire)(present_backend_t *backend, esp_display_present_frame_t frame, const esp_display_present_rect_t *area, uint32_t timeout_ms, esp_display_present_lease_t *lease); /**< Acquire a surface lease. */
     esp_err_t (*get_draw_buffers)(present_backend_t *backend, void **out_buffers, size_t max_buffers, size_t *out_count, size_t *out_buffer_bytes); /**< Inspect pool addresses. */
+    /* Both region submits consume the lease only on ESP_OK. Only ESP_ERR_NOT_FINISHED
+     * means wait for capacity and retry; NO_MEM and TIMEOUT are operation errors. */
     esp_err_t (*submit_region)(present_backend_t *backend, esp_display_present_frame_t frame, esp_display_present_lease_id_t lease_id); /**< Submit leased region as acquired. */
     esp_err_t (*submit_region_ex)(present_backend_t *backend, esp_display_present_frame_t frame, esp_display_present_lease_id_t lease_id, const esp_display_present_region_submit_t *submit); /**< Submit leased region with override area/stride. */
     esp_err_t (*report_dirty)(present_backend_t *backend, esp_display_present_frame_t frame, esp_display_present_lease_id_t lease_id, const esp_display_present_rect_t *area); /**< Record an updated region on a retained canvas without releasing the lease. */

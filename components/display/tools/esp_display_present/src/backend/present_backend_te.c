@@ -853,6 +853,9 @@ static esp_err_t te_submit_region_ex(present_backend_t *backend, esp_display_pre
     }
     if (error == ESP_OK) {
         tile->lease.id.value = 0;
+    } else if (backend->config.async_copy && error == ESP_ERR_NO_MEM) {
+        /* queue_write only reserves fixed slots; write also finishes coverage. */
+        return ESP_ERR_NOT_FINISHED;
     }
     return error;
 }

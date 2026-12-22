@@ -1354,7 +1354,7 @@ static esp_err_t fb_submit_region_ex(present_backend_t *backend, esp_display_pre
             present_copy_handle_t handle;
             esp_err_t error = present_copy_queue_submit(backend->copy_queue, &copy, &handle);
             if (error != ESP_OK) {
-                return error;
+                return error == ESP_ERR_NO_MEM ? ESP_ERR_NOT_FINISHED : error;
             }
             tile->copy = handle;
             tile->area = physical;
@@ -1378,7 +1378,8 @@ static esp_err_t fb_submit_region_ex(present_backend_t *backend, esp_display_pre
             }
             esp_err_t error = present_fb_submit_resolved_region(backend, area);
             if (error != ESP_OK) {
-                return error;
+                /* Only async enqueue uses NO_MEM for a full descriptor pool. */
+                return backend->config.async_copy && error == ESP_ERR_NO_MEM ? ESP_ERR_NOT_FINISHED : error;
             }
             draw->id.value = 0;
             return ESP_OK;

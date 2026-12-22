@@ -1024,15 +1024,21 @@ static void shared_worker_repairs(bool enable, bool allow)
     OK(ops->create(&cfg, &backend));
 
     esp_display_present_frame_t frame = begin(backend);
-    write_rect(backend, frame, (esp_display_present_rect_t) {0, 0, 64, 2}, 0x1111);
+    write_rect(backend, frame, (esp_display_present_rect_t) {
+        0, 0, 64, 2
+    }, 0x1111);
     esp_display_present_receipt_t receipt;
     OK(ops->end(backend, frame, &receipt));
     OK(ops->service(backend));
     finish(backend, &panel, receipt);
     /* Two separate updates become stale when the first buffer is reused. */
     frame = begin(backend);
-    write_rect(backend, frame, (esp_display_present_rect_t) {0, 0, 1, 1}, 0x2222);
-    write_rect(backend, frame, (esp_display_present_rect_t) {63, 0, 1, 1}, 0x3333);
+    write_rect(backend, frame, (esp_display_present_rect_t) {
+        0, 0, 1, 1
+    }, 0x2222);
+    write_rect(backend, frame, (esp_display_present_rect_t) {
+        63, 0, 1, 1
+    }, 0x3333);
     unsigned before = probe.calls;
     OK(ops->end(backend, frame, &receipt));
     /* The single CPU tile returns immediately. Repairs still run on the worker. */
@@ -1053,7 +1059,9 @@ static void shared_worker_repairs(bool enable, bool allow)
     frame = begin(backend);
     /* 31 writes plus two stale pixels exceed the 32-entry tracking list. */
     for (unsigned x = 0; x < 62; x += 2) {
-        write_rect(backend, frame, (esp_display_present_rect_t) {x, 1, 1, 1}, 0x4444);
+        write_rect(backend, frame, (esp_display_present_rect_t) {
+            x, 1, 1, 1
+        }, 0x4444);
     }
     OK(ops->end(backend, frame, &receipt));
     before = probe.calls;

@@ -129,11 +129,11 @@ static void framebuffer_and_te_workers(void)
                                        modes[m] == ESP_DISPLAY_PRESENT_MODE_TRIPLE_PARTIAL;
                         size_t tiles = partial ? count ? count : 2 : 0;
                         assert(plan.resources.tile_count == tiles);
-                        assert(plan.presenter.backend.copy_on_backend_worker == (te ? images == 1 : true));
                         bool inline_copy = false;
 #if CONFIG_IDF_TARGET_ESP32S3
-                        inline_copy = te && tiles == 1 && images == 2;
+                        inline_copy = te && tiles == 1;
 #endif
+                        assert(plan.presenter.backend.copy_on_backend_worker == (!te || (images == 1 && !inline_copy)));
                         assert(plan.presenter.backend.async_copy == !inline_copy);
                         assert(plan.presenter.background_service);
                         assert(!plan.presenter.backend.tx_staging && !plan.presenter.backend.in_place);

@@ -61,7 +61,8 @@ foreach(name lease_identity mode transfer_tracker completion_tracker te_timing i
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES TIMEOUT 15)
 endforeach()
-target_link_options(test_io_callback_race PRIVATE -Wl,--wrap=present_lock_enter)
+target_link_options(test_io_callback_race PRIVATE -Wl,--wrap=present_lock_enter
+    -Wl,--wrap=present_event_wait -Wl,--wrap=present_event_signal)
 target_link_options(test_lcd_io PRIVATE -Wl,--wrap=present_yield_from_isr)
 target_link_options(test_transfer_tracker PRIVATE -Wl,--wrap=present_now_us)
 target_link_options(test_scheduler PRIVATE -Wl,--wrap=present_event_wait)
@@ -210,15 +211,19 @@ foreach(variant cpu ppa dma2d both ppa_mb16 both_color both_color_burst32 both_l
 endforeach()
 
 # Public-facade/resource regressions linked against the same engine.
-add_executable(test_legacy_resources test_legacy_resources.c)
-target_compile_definitions(test_legacy_resources PRIVATE PRESENT_HOST=1)
-target_compile_options(test_legacy_resources PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-target_include_directories(test_legacy_resources PRIVATE ../../include)
-target_link_libraries(test_legacy_resources PRIVATE present_legacy_resources)
-target_link_options(test_legacy_resources PRIVATE
-    -Wl,--wrap=present_alloc_pixels_in -Wl,--wrap=present_internal_dma_pool_available)
-add_test(NAME legacy_resources COMMAND test_legacy_resources)
-set_tests_properties(legacy_resources PROPERTIES TIMEOUT 15)
+foreach(variant IN ITEMS legacy_resources legacy_resources_s3)
+    add_executable(test_${variant} test_legacy_resources.c)
+    target_compile_definitions(test_${variant} PRIVATE PRESENT_HOST=1)
+    target_compile_options(test_${variant} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_include_directories(test_${variant} PRIVATE ../../include)
+    target_link_libraries(test_${variant} PRIVATE present_legacy_resources)
+    target_link_options(test_${variant} PRIVATE
+        -Wl,--wrap=present_alloc_pixels_in -Wl,--wrap=present_internal_dma_pool_available)
+    add_test(NAME ${variant} COMMAND test_${variant})
+    set_tests_properties(${variant} PROPERTIES TIMEOUT 15)
+endforeach()
+target_sources(test_legacy_resources_s3 PRIVATE ../../src/resources/present_resources.c)
+target_compile_definitions(test_legacy_resources_s3 PRIVATE CONFIG_IDF_TARGET_ESP32S3=1)
 
 add_executable(test_fb_tile_growth test_fb_tile_growth.c ${PRESENT_RESOURCE_SOURCES})
 target_include_directories(test_fb_tile_growth PRIVATE ../../include ../../src)

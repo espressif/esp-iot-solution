@@ -170,11 +170,12 @@ static void resolve_worker_policy(esp_display_present_plan_config_t *plan)
 #endif
     plan->presenter.background_service = backend->async_copy || backend->deferred_submit;
 #if CONFIG_IDF_TARGET_ESP32S3
-    /* A single tile cannot overlap rendering with its CPU copy. Keep the
-     * background service for TE output while the caller fills the other image. */
+    /* One draw tile cannot be rendered again until its CPU copy finishes.
+     * Compose it in submit and keep the existing worker for TE and output. */
     if (plan->presenter.backend_kind == ESP_DISPLAY_PRESENT_ENGINE_TE &&
-            plan->resources.tile_count == 1 && plan->resources.image_count == 2) {
+            plan->resources.tile_count == 1) {
         backend->async_copy = false;
+        backend->copy_on_backend_worker = false;
     }
 #endif
 
