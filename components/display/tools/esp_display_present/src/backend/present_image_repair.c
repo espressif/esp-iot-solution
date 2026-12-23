@@ -197,6 +197,25 @@ static esp_err_t cover_exact(present_image_builder_t *builder, esp_display_prese
     }
     return ESP_OK;
 }
+static void transpose_exact(present_damage_set_t *exact);
+
+/* A rejected seal can reopen the frame. Keep accepted writes and seeds in
+ * physical coordinates, but rebuild the repair plan after any new input. */
+static void invalidate_repair(present_image_builder_t *builder)
+{
+    if (!builder->repair_ready) {
+        return;
+    }
+    if (builder->repair_mode == PRESENT_REPAIR_COLUMNS) {
+        transpose_exact(&builder->workspace->exact);
+    }
+    builder->repair_ready = false;
+    builder->repair_mode = PRESENT_REPAIR_TRACK;
+    builder->rect = builder->offset = 0;
+    builder->workspace->repair.count = 0;
+    builder->workspace->repair.full = false;
+}
+
 esp_err_t present_image_cover(present_image_builder_t *builder, esp_display_present_rect_t area)
 {
     assert(present_valid_rect(builder->width, builder->height, &area));
@@ -207,6 +226,7 @@ esp_err_t present_image_cover(present_image_builder_t *builder, esp_display_pres
         builder->full_covered = true;
         return ESP_OK;
     }
+    invalidate_repair(builder);
     esp_err_t error = cover_exact(builder, area);
     if (error != ESP_OK) {
         return error;
@@ -224,6 +244,7 @@ esp_err_t present_image_seed(present_image_builder_t *builder, esp_display_prese
     if (!builder->workspace) {
         return ESP_ERR_INVALID_STATE;
     }
+    invalidate_repair(builder);
     damage_add(&builder->workspace->seeded, area);
     return ESP_OK;
 }

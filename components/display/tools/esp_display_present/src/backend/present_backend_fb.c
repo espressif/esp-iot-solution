@@ -706,7 +706,7 @@ static bool fb_can_defer_service(present_backend_t *backend)
 static esp_err_t execute_fb_copy(void *user, const esp_display_present_copy_request_t *request)
 {
     present_backend_t *backend = user;
-    esp_err_t result = backend->config.copy_execute(backend->config.copy_user, request);
+    esp_err_t result = run_sync_copy(backend, request);
     while (result == ESP_OK && backend->repair_end &&
             backend->repair_end < backend->image.workspace->repair.count &&
             backend->config.continue_repair(backend->config.work_user) &&

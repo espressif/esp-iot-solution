@@ -195,6 +195,71 @@ static void repair_fragmentation(void)
     }
     present_image_deinit(&image);
 }
+static void reopen_rectangle_repair(void)
+{
+    present_image_builder_t image;
+    assert(present_image_init(&image, 64, 2, 2) == ESP_OK);
+    assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, 64, 2)) == ESP_OK);
+    assert(present_image_commit(&image) == ESP_OK);
+    assert(present_image_begin(&image, 1, 0) == ESP_OK);
+    assert(present_image_seed(&image, rect(0, 0, 64, 2)) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, 1, 1)) == ESP_OK);
+    assert(present_image_cover(&image, rect(63, 0, 1, 1)) == ESP_OK);
+    assert(present_image_commit(&image) == ESP_OK);
+    assert(present_image_begin(&image, 0, 1) == ESP_OK);
+    for (unsigned x = 0; x < 62; x += 2) {
+        assert(present_image_cover(&image, rect(x, 1, 1, 1)) == ESP_OK);
+    }
+    present_image_prepare_repair(&image, false);
+    assert(image.repair_mode == PRESENT_REPAIR_RECTS);
+    esp_display_present_rect_t area;
+    assert(present_image_next_repair(&image, &area));
+    /* Redraw the rejected rectangle before retrying the seal. */
+    assert(present_image_cover(&image, area) == ESP_OK);
+    present_image_prepare_repair(&image, false);
+    esp_display_present_rect_t retry;
+    assert(present_image_next_repair(&image, &retry) && retry.x != area.x);
+    assert(present_image_mark_repaired(&image, &retry) == ESP_OK);
+    assert(!present_image_next_repair(&image, &retry));
+    present_image_cancel(&image);
+    present_image_deinit(&image);
+}
+
+static void reopen_column_repair(void)
+{
+    enum { W = 96, H = 65 };
+    present_image_builder_t image;
+    assert(present_image_init(&image, W, H, 2) == ESP_OK);
+    assert(present_image_begin(&image, 0, SIZE_MAX) == ESP_OK);
+    assert(present_image_cover(&image, rect(0, 0, W, H)) == ESP_OK);
+    assert(present_image_commit(&image) == ESP_OK);
+    for (unsigned seed = 0; seed < 2; ++seed) {
+        assert(present_image_begin(&image, 1, 0) == ESP_OK);
+        for (unsigned i = 0; i < 32; ++i) {
+            assert(present_image_cover(&image, rect(3 * i, i, 1, 32)) == ESP_OK);
+        }
+        present_image_prepare_repair(&image, false);
+        assert(image.repair_mode == PRESENT_REPAIR_COLUMNS);
+        esp_display_present_rect_t area;
+        assert(present_image_next_repair(&image, &area));
+        assert(present_image_mark_repaired(&image, &area) == ESP_OK);
+        /* A new write promotes the 32 original physical bars to a bitmap. */
+        esp_display_present_rect_t extra = rect(W - 1, H - 1, 1, 1);
+        assert((seed ? present_image_seed(&image, extra) : present_image_cover(&image, extra)) == ESP_OK);
+        assert(!image.repair_ready && image.repair_mode == PRESENT_REPAIR_TRACK);
+        assert(seed || image.coverage);
+        present_image_prepare_repair(&image, false);
+        while (present_image_next_repair(&image, &area)) {
+            assert(area.x + area.width <= W && area.y + area.height <= H);
+            assert(area.x + area.width < W || area.y + area.height < H);
+            assert(present_image_mark_repaired(&image, &area) == ESP_OK);
+        }
+        present_image_cancel(&image);
+    }
+    present_image_deinit(&image);
+}
+
 /* Compare tall coverage bands against independent per-pixel membership. Include
  * a hole, unions of writes/seeds, offset resumes, and rejected repair retries. */
 static void band_reference(void)
@@ -582,6 +647,8 @@ int main(void)
     te_sync_coverage_oom();
     rectangle_reference();
     repair_fragmentation();
+    reopen_rectangle_repair();
+    reopen_column_repair();
     band_reference();
     mid_repair_bitmap_fallback();
     seeded_baseline();
