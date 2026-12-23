@@ -3,6 +3,7 @@
 /* Both legacy suites share the same synchronized mock driver. */
 #define esp_lcd_panel_draw_bitmap fixture_draw_bitmap
 #include "core/present_control.h"
+#include "core/present_producer.h"
 #include "support/legacy_panel.h"
 #undef esp_lcd_panel_draw_bitmap
 #include "core/present_engine.h"
@@ -1115,6 +1116,8 @@ static void aligned_row_bands(void)
         size_t expected;
     } cases[] = {
         {3, 0, 0, false, 2},
+        {3, 0, 1, false, 2},
+        {64, 1, 0, false, 2},
         {64, 0, 0, false, 2},
         {4, 0, 0, true, 1},
         {4, 2, 2, false, 1},
@@ -2324,6 +2327,8 @@ static void delete_after_partial_resource_cleanup(void)
 
 static void public_lease_identity(void)
 {
+    assert(present_next_lease_id(UINT32_MAX - 1) == UINT32_MAX);
+    assert(present_next_lease_id(UINT32_MAX) == 1);
     struct fake_lcd panel;
     init_panel(&panel);
     esp_display_presenter_config_t input = config(&panel, false);
@@ -2347,7 +2352,8 @@ static void public_lease_identity(void)
     OK(esp_display_presenter_submit_buffer(presenter, &buffer, &area, 16));
     esp_display_presenter_buffer_t next;
     OK(esp_display_presenter_acquire_buffer(presenter, &next));
-    assert(next.surface.pixels == buffer.surface.pixels && next.lease_id != buffer.lease_id);
+    assert(buffer.lease_id == 1 && next.lease_id == 2);
+    assert(next.surface.pixels == buffer.surface.pixels);
     size_t rows = 99;
     assert(buffer.resolve_rows(buffer.resolve_rows_ctx, buffer.lease_id, 16, 4, &rows) == ESP_ERR_INVALID_STATE && !rows);
     assert(esp_display_presenter_submit_buffer(presenter, &buffer, &area, 16) == ESP_ERR_INVALID_STATE);

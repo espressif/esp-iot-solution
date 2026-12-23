@@ -59,7 +59,7 @@ struct esp_display_presenter {
     struct {
         present_task_t task;
         present_lease_identity_t lease;
-        uint32_t next_lease;
+        uint32_t last_lease;
         bool active, full_next, lvgl_bound, cancel_pending, released;
     } producer; /* Facade admission and public lease identity, not backend state. */
     struct {
@@ -311,7 +311,6 @@ esp_err_t esp_display_presenter_create(const esp_display_presenter_config_t *cfg
     presenter->producer.task = present_current_task();
     presenter->producer.released = true;
     presenter->producer.full_next = true;
-    presenter->producer.next_lease = 1;
     presenter->observer.timeline.generation = 1;
     bool bounce = cfg->target.hw.rgb_bounce_buffer;
 #ifdef CONFIG_ESP_DISPLAY_PRESENT_RGB_BOUNCE_CONFIRMED
@@ -681,8 +680,10 @@ static esp_err_t plan_frame(esp_display_presenter_t *presenter,
     const bool compact = n > PRESENT_MAX_DAMAGE_AREAS && !presenter->producer.full_next && partition;
     const esp_display_present_render_alignment_t *alignment = &request->render_alignment;
     const esp_display_present_size_t logical_size = {width, height};
+    const uint16_t y_step = alignment->y_pixels ? alignment->y_pixels : 1;
+    const uint16_t height_step = alignment->height_pixels ? alignment->height_pixels : 1;
     const bool row_bands = partition && alignment->x_pixels == width && alignment->width_pixels == width &&
-                           alignment->y_pixels == alignment->height_pixels;
+                           y_step == height_step;
     /* Align before bounding long lists. Merging raw widgets from different
      * strips can otherwise include untouched rows between the strips. */
     const bool prealign = compact && row_bands;
@@ -884,7 +885,7 @@ esp_err_t esp_display_presenter_acquire_buffer(esp_display_presenter_t *presente
     }
     (void)present_mutex_take(presenter->gate, UINT32_MAX);
     esp_err_t error = producer(presenter);
-    if (error == ESP_OK && (!presenter->producer.active || presenter->producer.lease.public_id || !presenter->producer.next_lease || presenter->state != ESP_DISPLAY_PRESENTER_STATE_OPEN)) {
+    if (error == ESP_OK && (!presenter->producer.active || presenter->producer.lease.public_id || presenter->state != ESP_DISPLAY_PRESENTER_STATE_OPEN)) {
         error = ESP_ERR_INVALID_STATE;
     }
     esp_display_present_lease_t lease = {0};
@@ -892,10 +893,11 @@ esp_err_t esp_display_presenter_acquire_buffer(esp_display_presenter_t *presente
         error = esp_display_present_engine_acquire_buffer(core(presenter), &lease);
     }
     if (error == ESP_OK) {
+        presenter->producer.last_lease = present_next_lease_id(presenter->producer.last_lease);
         presenter->producer.lease = (present_lease_identity_t) {
             .native_id = lease.id,
             .pixels = lease.surface.pixels,
-            .public_id = presenter->producer.next_lease++
+            .public_id = presenter->producer.last_lease
         };
         *out = (esp_display_presenter_buffer_t) {
             .surface = {lease.surface.pixels, lease.surface.layout.stride_bytes,

@@ -10,6 +10,12 @@
 extern "C" {
 #endif
 
+/* The facade serializes leases. Zero denotes an empty lease, including at wrap. */
+static inline uint32_t present_next_lease_id(uint32_t current)
+{
+    return current == UINT32_MAX ? 1 : current + 1;
+}
+
 /** @brief Begin a frame on the owner task within an explicit acquisition budget. */
 esp_err_t present_presenter_begin_budget(esp_display_present_engine_t *, const esp_display_present_frame_request_t *, uint32_t);
 /** @brief Cancel the active pre-commit frame on the owner task within an explicit budget. */
