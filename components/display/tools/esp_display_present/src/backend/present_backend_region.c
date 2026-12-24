@@ -521,7 +521,7 @@ static esp_err_t region_prepare_submit_context(present_backend_t *backend, esp_d
     }
     if (!backend->config.deferred_submit && channel_full(backend)) {
         present_lock_exit(&backend->lock, false);
-        return ESP_ERR_NO_MEM;
+        return ESP_ERR_NOT_FINISHED;
     }
     present_lock_exit(&backend->lock, false);
     esp_display_present_rect_t physical_area;
@@ -572,7 +572,7 @@ static esp_err_t region_submit_region_ex(present_backend_t *backend, esp_display
     region_tx_t *tx = claim_tx(backend, ctx.draw_index, ctx.frame);
     if (!tx) {
         present_lock_exit(&backend->lock, false);
-        return ESP_ERR_NO_MEM;
+        return ESP_ERR_NOT_FINISHED;
     }
     tx->surface = (esp_display_present_surface_t) {
         ctx.draw->pixels, backend->tile_bytes, {
@@ -613,8 +613,7 @@ static esp_err_t region_submit_region_ex(present_backend_t *backend, esp_display
         ctx.draw->state = DRAW_LEASED;
         abandon_tx(tx);
         present_lock_exit(&backend->lock, false);
-        /* Keep the producer-facing backpressure result stable. */
-        return result.result == ESP_ERR_NOT_FINISHED ? ESP_ERR_NO_MEM : result.result != ESP_OK ? result.result : ESP_FAIL;
+        return resolved.result;
     }
     --ctx.record->leased;
     settle_submit(backend, tx, ctx.record, resolved);

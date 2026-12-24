@@ -81,6 +81,7 @@ struct present_backend {
     size_t next_tile;
     esp_display_present_lease_t lease;
     present_copy_handle_t copy;
+    size_t repair_end; /* Exclusive RECTS cursor. Worker borrows it from submit through take. */
     size_t resolved_jobs;
     struct {
         bool active;

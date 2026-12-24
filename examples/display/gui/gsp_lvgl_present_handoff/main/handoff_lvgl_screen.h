@@ -16,11 +16,8 @@
 extern "C" {
 #endif
 
-/** Create and activate the demo screen on @p display. */
+/** Populate the active screen owned by @p display. */
 void handoff_lvgl_screen_create(lv_display_t *display, int cycle, int cycles);
-
-/** Delete the demo screen (children and animations go with it). */
-void handoff_lvgl_screen_delete(void);
 
 #ifdef __cplusplus
 }

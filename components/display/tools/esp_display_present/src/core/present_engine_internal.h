@@ -32,6 +32,7 @@ struct esp_display_present_engine {
     bool deferred_region;
     bool backend_only_submit;
     bool copy_on_backend_worker;
+    uint8_t te_pending_limit; /* Zero unless a worker owns TE submission. */
     present_lock_t control;
     present_metrics_t *metrics; /* Opt-in sampler protected by control. */
     present_transfer_tracker_t transfer;

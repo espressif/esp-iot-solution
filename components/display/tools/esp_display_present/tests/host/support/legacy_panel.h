@@ -15,6 +15,13 @@
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
+
+#if CONFIG_ESP_DISPLAY_PRESENT_REGION_INLINE
+#define REGION_USES_WORKER 0
+#else
+#define REGION_USES_WORKER 1
+#endif
+
 #define OK(x) assert((x) == ESP_OK)
 struct fake_lcd {
     unsigned available_fbs; /* Zero retains the three-FB fixture default. */
@@ -224,7 +231,16 @@ esp_err_t esp_lcd_panel_del(esp_lcd_panel_handle_t panel)
     ++panel->deleted;
     return ESP_OK;
 }
-static void boundary(struct fake_lcd *panel)
+static inline void wait_panel_calls(struct fake_lcd *panel, unsigned count)
+{
+    pthread_mutex_lock(&panel->lock);
+    while (panel->calls < count) {
+        pthread_cond_wait(&panel->changed, &panel->lock);
+    }
+    assert(panel->calls == count);
+    pthread_mutex_unlock(&panel->lock);
+}
+static inline void boundary(struct fake_lcd *panel)
 {
     pthread_mutex_lock(&panel->lock);
     dpi_cb_t dsi = panel->dsi;
@@ -238,7 +254,7 @@ static void boundary(struct fake_lcd *panel)
         (void)rgb(panel, NULL, user);
     }
 }
-static void init_panel(struct fake_lcd *panel)
+static inline void init_panel(struct fake_lcd *panel)
 {
     memset(panel, 0, sizeof(*panel));
     assert(pthread_mutex_init(&panel->lock, NULL) == 0);
@@ -249,7 +265,7 @@ static void init_panel(struct fake_lcd *panel)
         memset(panel->buffers[i], 0, 64);
     }
 }
-static void free_panel(struct fake_lcd *panel)
+static inline void free_panel(struct fake_lcd *panel)
 {
     assert(!panel->deleted && !panel->dsi_color && !panel->dsi && !panel->rgb && !panel->io);
     for (unsigned i = 0; i < 3; ++i) {
@@ -265,6 +281,23 @@ static esp_display_presenter_config_t config(struct fake_lcd *panel, bool rgb)
             .hw = {.panel = panel, .panel_type = rgb ? ESP_DISPLAY_PRESENT_PANEL_RGB : ESP_DISPLAY_PRESENT_PANEL_MIPI_DSI},
             .fb = {.mode = ESP_DISPLAY_PRESENT_MODE_DOUBLE_PARTIAL}, .drawbuf = {.lines = 4},
         },
+    };
+}
+
+static inline esp_display_presenter_config_t panel_io_config(struct fake_lcd *panel)
+{
+    esp_display_presenter_config_t cfg = config(panel, false);
+    cfg.target.hw.panel_type = ESP_DISPLAY_PRESENT_PANEL_IO;
+    cfg.target.hw.io = panel;
+    cfg.target.fb.mode = ESP_DISPLAY_PRESENT_MODE_NONE;
+    return cfg;
+}
+
+static inline void enable_te(esp_display_presenter_config_t *cfg)
+{
+    cfg->target.hw.te_enabled = true;
+    cfg->target.hw.te_sync = (esp_display_present_te_sync_config_t) {
+        .gpio_num = 1, .bus_freq_hz = 8000000
     };
 }
 

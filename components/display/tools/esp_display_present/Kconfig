@@ -1,4 +1,34 @@
 menu "Display presenter"
+
+config ESP_DISPLAY_PRESENT_REGION_INLINE
+    bool "Submit REGION tiles from the caller"
+    default n
+    help
+        Skip the background submit task for two Panel IO draw buffers
+        without TE. This can improve continuous throughput but may increase
+        caller latency and delay lower priority tasks on the same core.
+
+choice ESP_DISPLAY_PRESENT_BACKENDS
+    prompt "Linked display backends"
+    default ESP_DISPLAY_PRESENT_BACKENDS_ALL
+    help
+        Select one backend to reduce flash usage in a fixed-panel application.
+        AUTO still resolves from the panel configuration. A mode requiring an
+        excluded backend returns ESP_ERR_NOT_SUPPORTED.
+
+    config ESP_DISPLAY_PRESENT_BACKENDS_ALL
+        bool "All backends supported by this chip"
+
+    config ESP_DISPLAY_PRESENT_BACKENDS_FB
+        bool "Framebuffer only (RGB or MIPI DSI)"
+
+    config ESP_DISPLAY_PRESENT_BACKENDS_REGION
+        bool "Panel IO only (without TE synchronization)"
+
+    config ESP_DISPLAY_PRESENT_BACKENDS_TE
+        bool "Panel IO only (TE synchronization)"
+endchoice
+
 config ESP_DISPLAY_PRESENT_BACKEND_TASK_PRIORITY
     int "Backend task priority (0 inherits producer at binding)"
     range 0 24
@@ -22,6 +52,17 @@ config ESP_DISPLAY_PRESENT_BACKEND_TASK_STACK_SIZE
         public presenter. Measure task stack high-water mark under target
         rotation/accelerator workloads before lowering below 4096.
 
+config ESP_DISPLAY_PRESENT_DMA2D_BURST_32
+    bool "Use 32-byte bursts for ESP32-S31 DMA2D pixel copies"
+    depends on IDF_TARGET_ESP32S31 && SOC_DMA2D_SUPPORTED
+    default n
+    help
+        Request 32-byte data bursts instead of 128 bytes for the presenter's
+        DMA2D copies through esp_async_color_convert. Shorter bursts may help
+        avoid RGB LCD underruns when scanout and copies share PSRAM, at the
+        cost of lower copy throughput. This affects all presenter instances
+        in this build. LCD scanout and PPA burst settings are unchanged.
+
 config ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES
     int "Default input tile byte target"
     range 64 1048576
@@ -30,6 +71,18 @@ config ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES
         Used only when drawbuf.lines is zero. Rounded down to logical whole
         rows and capped by height. At least one row is allocated, so a single
         row may exceed this target. Explicit drawbuf.lines takes precedence.
+
+config ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES
+    int "Optional larger partial framebuffer tile target (bytes)"
+    depends on ESP_DISPLAY_PRESENT_BACKENDS_ALL || ESP_DISPLAY_PRESENT_BACKENDS_FB
+    range 0 1048576
+    default 0
+    help
+        Zero keeps the default tile size. With automatic rows and internal
+        RGB565 partial framebuffer tiles, try this larger target only when
+        internal DMA memory permits. For example, 49152 gives 30 rows at
+        width 800 or 24 at width 1024. On allocation failure, retry the
+        default rows before reducing an automatic buffer count.
 
 config ESP_DISPLAY_PRESENT_IO_STAGING_SLOT_BYTES
     int "Panel IO internal DMA staging byte limit per slot"

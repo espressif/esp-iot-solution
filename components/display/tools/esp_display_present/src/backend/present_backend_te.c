@@ -213,6 +213,12 @@ static size_t progress_copies(present_backend_t *backend)
     return pending;
 }
 
+static bool te_gate_needs_poll(const present_backend_t *backend)
+{
+    const esp_display_present_te_gate_t *gate = &backend->config.te_gate;
+    return gate->admit && (!gate->has_phase_timer || !gate->has_phase_timer(gate->user));
+}
+
 static esp_err_t service_frame(present_backend_t *backend, size_t index, size_t pending)
 {
     if (!backend) {
@@ -368,9 +374,7 @@ static esp_err_t service_frame(present_backend_t *backend, size_t index, size_t 
         if (error != ESP_OK) {
             (void)present_te_composer_reject(backend->composer, job->compose_frame);
             if (error == ESP_ERR_TIMEOUT) {
-                bool timer_active = backend->config.te_gate.has_phase_timer &&
-                                    backend->config.te_gate.has_phase_timer(backend->config.te_gate.user);
-                if (!timer_active) {
+                if (te_gate_needs_poll(backend)) {
                     present_lock_enter(&backend->lock, false);
                     job->waiting_window = true;
                     present_lock_exit(&backend->lock, false);
@@ -431,6 +435,8 @@ static esp_err_t service_frame(present_backend_t *backend, size_t index, size_t 
         backend->config.te_gate.start(backend->config.te_gate.user);
     }
     esp_display_present_tx_result_t tx = backend->config.panel.submit(backend->config.panel.context, &surface, &area, cookie);
+    /* A polled gate may have no separate notification for the next edge. */
+    bool retry_poll = tx.acceptance == ESP_DISPLAY_PRESENT_TX_REJECTED && te_gate_needs_poll(backend);
     present_lock_enter(&backend->lock, false);
     present_transaction_resolution_t resolved = present_transaction_resolve(&job->transaction, tx);
     if (resolved.rejected && backend->config.te_gate.done) {
@@ -438,6 +444,7 @@ static esp_err_t service_frame(present_backend_t *backend, size_t index, size_t 
     }
     if (resolved.rejected) {
         job->phase = TE_READY;
+        job->waiting_window = retry_poll;
         job->cookie = 0;
         (void)present_te_composer_reject(backend->composer, job->compose_frame);
         present_lock_exit(&backend->lock, false);
@@ -846,6 +853,9 @@ static esp_err_t te_submit_region_ex(present_backend_t *backend, esp_display_pre
     }
     if (error == ESP_OK) {
         tile->lease.id.value = 0;
+    } else if (backend->config.async_copy && error == ESP_ERR_NO_MEM) {
+        /* queue_write only reserves fixed slots; write also finishes coverage. */
+        return ESP_ERR_NOT_FINISHED;
     }
     return error;
 }

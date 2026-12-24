@@ -44,6 +44,12 @@ esp_display_present_mode_t present_mode_to_public(esp_display_present_present_mo
     return ESP_DISPLAY_PRESENT_MODE_AUTO;
 }
 
+static esp_err_t check_backend(esp_display_present_engine_backend_t kind)
+{
+    const esp_display_present_engine_backend_t linked = PRESENT_LINKED_KIND(kind);
+    return linked == kind ? ESP_OK : ESP_ERR_NOT_SUPPORTED;
+}
+
 esp_err_t present_mode_resolve_target(const esp_display_present_target_config_t *target, present_mode_resolution_t *out)
 {
     if (!target || !out || (target->hw.rotation != 0 && target->hw.rotation != 90 && target->hw.rotation != 180 && target->hw.rotation != 270) ||
@@ -84,7 +90,13 @@ esp_err_t present_mode_resolve_target(const esp_display_present_target_config_t 
         .frame_buffers = fb ? profiles[mode].frame_buffers : 0,
         .active_writes = false,
     };
+#ifdef PRESENT_SOC_IO_ONLY
+    /* The default framebuffer-count query describes panel policy even on
+     * a chip without scanout. Engine creation still checks linked backends. */
     return ESP_OK;
+#else
+    return check_backend(out->kind);
+#endif
 }
 
 esp_err_t present_mode_resolve_engine(const esp_display_present_engine_config_t *input, esp_display_present_plan_defaults_t defaults,
@@ -118,7 +130,7 @@ esp_err_t present_mode_resolve_engine(const esp_display_present_engine_config_t 
                 (input->backend.buffer_count < 2 || input->backend.active_writes)) {
             return ESP_ERR_NOT_SUPPORTED;
         }
-        return ESP_OK;
+        return check_backend(out->backend_kind);
     }
     if (mode == ESP_DISPLAY_PRESENT_ENGINE_MODE_NONE) {
         out->backend.render_contract = profiles[mode].contract;
@@ -126,7 +138,7 @@ esp_err_t present_mode_resolve_engine(const esp_display_present_engine_config_t 
             return ESP_ERR_NOT_SUPPORTED;
         }
         out->backend_kind = ESP_DISPLAY_PRESENT_ENGINE_REGION;
-        return ESP_OK;
+        return check_backend(out->backend_kind);
     }
     if (mode == ESP_DISPLAY_PRESENT_ENGINE_MODE_TE_SYNC) {
         if (input->backend_kind == ESP_DISPLAY_PRESENT_ENGINE_FB) {
@@ -134,7 +146,7 @@ esp_err_t present_mode_resolve_engine(const esp_display_present_engine_config_t 
         }
         out->backend_kind = ESP_DISPLAY_PRESENT_ENGINE_TE;
         out->backend.render_contract = profiles[mode].contract;
-        return ESP_OK;
+        return check_backend(out->backend_kind);
     }
     if (input->backend_kind != ESP_DISPLAY_PRESENT_ENGINE_FB) {
         return ESP_ERR_NOT_SUPPORTED;
@@ -144,5 +156,5 @@ esp_err_t present_mode_resolve_engine(const esp_display_present_engine_config_t 
         return ESP_ERR_INVALID_ARG;
     }
     out->backend.render_contract = profiles[mode].contract;
-    return ESP_OK;
+    return check_backend(out->backend_kind);
 }

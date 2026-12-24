@@ -17,6 +17,9 @@ extern "C" {
  * retain the engine's existing serialization without granting frame/lease access.
  */
 
+/** @brief Allow another internal repair within the current worker ticket. */
+bool present_engine_continue_repair(void *work_user);
+
 /** @brief Drain and bind the calling task as the new engine producer without canceling transfers. */
 esp_err_t present_presenter_control_bind_producer(esp_display_present_engine_t *, uint32_t);
 /** @brief Poll a stopped producer's receipts without executing driver submissions and release tracked observer. */

@@ -208,7 +208,7 @@ static void immediate_and_retry(void)
         lease = acquire(g, f);
         for (int retry = 0; retry < 3; ++retry) {
             p.response.result = retry == 1 ? ESP_ERR_NOT_FINISHED : ESP_ERR_NO_MEM;
-            assert(ops->submit_region(g, f, lease.id) == ESP_ERR_NO_MEM);
+            assert(ops->submit_region(g, f, lease.id) == p.response.result);
             for (size_t i = 0; i < 16; ++i) {
                 assert(((uint8_t *)lease.surface.pixels)[i] == i);
                 assert(p.last_pixels[i] == (i ^ 1));

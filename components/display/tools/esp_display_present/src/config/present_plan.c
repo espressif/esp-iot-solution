@@ -516,8 +516,11 @@ static esp_err_t resolve_budget(plan_resolve_ctx_t *ctx)
     backend_config->logical_in_psram = config->resources.logical_memory == ESP_DISPLAY_PRESENT_MEMORY_EXTERNAL;
     backend_config->transfer_capacity = plan->tx_capacity;
     plan->normalized.output_caps = plan->output;
+    /* A reference to unused TE accounting can pull in the timer startup hook. */
     plan->metadata_bytes = present_presenter_memory(&plan->normalized) +
-                           (kind == ESP_DISPLAY_PRESENT_ENGINE_REGION ? present_region_memory(backend_config) : kind == ESP_DISPLAY_PRESENT_ENGINE_TE ? present_te_memory(backend_config) : present_fb_memory(backend_config));
+                           (PRESENT_LINKED_KIND(kind) == ESP_DISPLAY_PRESENT_ENGINE_FB ? present_fb_memory(backend_config) :
+                            PRESENT_LINKED_KIND(kind) == ESP_DISPLAY_PRESENT_ENGINE_TE ? present_te_memory(backend_config) :
+                            present_region_memory(backend_config));
     /* Reserve the peak worker stack even when native FULL allocates lazily. */
     bool pixel_worker = kind != ESP_DISPLAY_PRESENT_ENGINE_REGION && backend_config->async_copy && !backend_config->copy_on_backend_worker;
     plan->stack_bytes = pixel_worker ? 4096 : 0;

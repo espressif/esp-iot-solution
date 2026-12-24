@@ -6,6 +6,7 @@
 #include "esp_display_present_session.h"
 #include "config/present_geometry.h"
 #include "backend/present_records.h"
+#include "backend/present_rect.h"
 #include "resources/present_resources.h"
 #include "config/present_mode.h"
 #include "core/present_engine.h"
@@ -58,7 +59,7 @@ struct esp_display_presenter {
     struct {
         present_task_t task;
         present_lease_identity_t lease;
-        uint32_t next_lease;
+        uint32_t last_lease;
         bool active, full_next, lvgl_bound, cancel_pending, released;
     } producer; /* Facade admission and public lease identity, not backend state. */
     struct {
@@ -310,7 +311,6 @@ esp_err_t esp_display_presenter_create(const esp_display_presenter_config_t *cfg
     presenter->producer.task = present_current_task();
     presenter->producer.released = true;
     presenter->producer.full_next = true;
-    presenter->producer.next_lease = 1;
     presenter->observer.timeline.generation = 1;
     bool bounce = cfg->target.hw.rgb_bounce_buffer;
 #ifdef CONFIG_ESP_DISPLAY_PRESENT_RGB_BOUNCE_CONFIRMED
@@ -598,6 +598,69 @@ static esp_err_t rectangle(const esp_display_present_area_t *a, uint32_t width, 
     };
     return ESP_OK;
 }
+
+static esp_err_t aligned_rectangle(const esp_display_present_area_t *dirty, esp_display_present_size_t size,
+                                   const esp_display_present_render_alignment_t *alignment, esp_display_present_rect_t *out)
+{
+    esp_display_present_area_t aligned;
+    esp_err_t error = esp_display_present_geometry_align_area(size, dirty, alignment, &aligned);
+    return error == ESP_OK ? rectangle(&aligned, size.width, size.height, out) : error;
+}
+
+/* Only expand raster requests. A bounding box never proves write coverage.
+ * Validated coordinates fit the 16-bit display dimensions. */
+static void add_render_damage(esp_display_present_rect_t *areas, size_t *used, esp_display_present_rect_t r)
+{
+    size_t best = 0;
+    uint32_t cost = UINT32_MAX;
+    esp_display_present_rect_t merged = r;
+    for (size_t i = 0; i < *used; ++i) {
+        esp_display_present_rect_t a = areas[i];
+        uint32_t x = a.x < r.x ? a.x : r.x;
+        uint32_t y = a.y < r.y ? a.y : r.y;
+        uint32_t right = a.x + a.width > r.x + r.width ? a.x + a.width : r.x + r.width;
+        uint32_t bottom = a.y + a.height > r.y + r.height ? a.y + a.height : r.y + r.height;
+        uint32_t growth = (right - x) * (bottom - y) - (uint32_t)a.width * a.height;
+        if (!growth) {
+            return;
+        }
+        if (growth < cost) {
+            best = i;
+            cost = growth;
+            merged = (esp_display_present_rect_t) {
+                x, y, right - x, bottom - y
+            };
+        }
+    }
+    if (*used < PRESENT_MAX_DAMAGE_AREAS) {
+        areas[(*used)++] = r;
+    } else {
+        areas[best] = merged;
+    }
+}
+
+/* Full-width alignment can map disjoint widgets onto the same scan lines.
+ * Sort the bounded raster plan in place, then take its exact union. */
+static size_t merge_row_bands(esp_display_present_rect_t *areas, size_t count)
+{
+    for (size_t i = 1; i < count; ++i) {
+        esp_display_present_rect_t band = areas[i];
+        size_t j = i;
+        while (j && areas[j - 1].y > band.y) {
+            areas[j] = areas[j - 1];
+            --j;
+        }
+        areas[j] = band;
+    }
+    size_t used = 1;
+    for (size_t i = 1; i < count; ++i) {
+        if (!present_rect_merge_adjacent(&areas[used - 1], areas[i])) {
+            areas[used++] = areas[i];
+        }
+    }
+    return used;
+}
+
 /* V1 validates damage even when the negotiated raster is full. Full raster
  * is represented by full=true, count=0; the flag never supplies pixel coverage. */
 static esp_err_t plan_frame(esp_display_presenter_t *presenter,
@@ -613,14 +676,33 @@ static esp_err_t plan_frame(esp_display_presenter_t *presenter,
     if ((!request->dirty_areas) != (n == 0) || n > max_damage || n > capacity || (n && !has_output)) {
         return ESP_ERR_INVALID_ARG;
     }
+    const bool partition = presenter->geometry.caps.contract == ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_PARTITION;
+    const bool compact = n > PRESENT_MAX_DAMAGE_AREAS && !presenter->producer.full_next && partition;
+    const esp_display_present_render_alignment_t *alignment = &request->render_alignment;
+    const esp_display_present_size_t logical_size = {width, height};
+    const uint16_t y_step = alignment->y_pixels ? alignment->y_pixels : 1;
+    const uint16_t height_step = alignment->height_pixels ? alignment->height_pixels : 1;
+    const bool row_bands = partition && alignment->x_pixels == width && alignment->width_pixels == width &&
+                           y_step == height_step;
+    /* Align before bounding long lists. Merging raw widgets from different
+     * strips can otherwise include untouched rows between the strips. */
+    const bool prealign = compact && row_bands;
+    size_t used = 0;
     for (size_t i = 0; i < n; ++i) {
+        const esp_display_present_area_t *dirty = &request->dirty_areas[i];
         esp_display_present_rect_t validated;
-        esp_err_t error = rectangle(&request->dirty_areas[i], width, height, &validated);
-        if (error == ESP_OK && i < 32) {
-            areas[i] = validated;
-        }
+        esp_err_t error = prealign ? aligned_rectangle(dirty, logical_size, alignment, &validated) :
+                          rectangle(dirty, width, height, &validated);
         if (error != ESP_OK) {
             return error;
+        }
+        if (compact) {
+            if (row_bands && used == PRESENT_MAX_DAMAGE_AREAS) {
+                used = merge_row_bands(areas, used);
+            }
+            add_render_damage(areas, &used, validated);
+        } else if (i < PRESENT_MAX_DAMAGE_AREAS) {
+            areas[i] = validated;
         }
     }
     if (request->has_scroll) {
@@ -629,7 +711,7 @@ static esp_err_t plan_frame(esp_display_presenter_t *presenter,
                 (!request->scroll_dx && !request->scroll_dy)) {
             return ESP_ERR_INVALID_ARG;
         }
-        if (presenter->geometry.caps.contract == ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_PARTITION) {
+        if (partition) {
             return ESP_ERR_NOT_SUPPORTED;
         }
     }
@@ -637,27 +719,39 @@ static esp_err_t plan_frame(esp_display_presenter_t *presenter,
                        areas[0].width == width && areas[0].height == height;
     /* DIRECT inherits a coherent previous logical image before acquire.
      * FULL, transforms, scroll and persistent single-FB keep V1's full raster. */
-    /* More producer damage than the core's bounded hint list requests a
-     * genuine full raster; coverage still comes from successful writes. */
-    *full = presenter->producer.full_next || !n || n > 32 || whole_dirty ||
+    if (compact) {
+        n = used;
+    }
+    *full = presenter->producer.full_next || !n || n > PRESENT_MAX_DAMAGE_AREAS || whole_dirty ||
             presenter->geometry.caps.contract == ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_FULL ||
             (presenter->geometry.caps.contract == ESP_DISPLAY_PRESENT_ENGINE_CONTRACT_DIRECT && (!previous_readable(presenter) || request->has_scroll));
     *count = *full ? 0 : n;
-    const esp_display_present_size_t logical_size = {width, height};
     for (size_t i = 0; i < *count; ++i) {
-        esp_display_present_area_t aligned;
-        esp_err_t error = esp_display_present_geometry_align_area(
-                              logical_size, &request->dirty_areas[i], &request->render_alignment, &aligned);
+        esp_display_present_rect_t r = areas[i];
+        if (!prealign) {
+            esp_display_present_area_t dirty = {r.x, r.y, r.x + r.width - 1, r.y + r.height - 1};
+            esp_err_t error = aligned_rectangle(&dirty, logical_size, alignment, &r);
+            if (error != ESP_OK) {
+                return error;
+            }
+        }
+        esp_err_t error = esp_display_present_engine_resolve_render_area(core(presenter), &r, &areas[i]);
         if (error != ESP_OK) {
             return error;
         }
-        esp_display_present_rect_t r;
-        error = rectangle(&aligned, width, height, &r);
-        if (error == ESP_OK) {
-            error = esp_display_present_engine_resolve_render_area(core(presenter), &r, &areas[i]);
-        }
-        if (error != ESP_OK) {
-            return error;
+    }
+    if (*count > 1 && row_bands) {
+        *count = merge_row_bands(areas, *count);
+    }
+    if (compact) {
+        uint64_t pixels = 0;
+        for (size_t i = 0; i < *count; ++i) {
+            pixels += (uint32_t)areas[i].width * areas[i].height;
+            if (pixels >= width * height) {
+                *full = true;
+                *count = 0;
+                break;
+            }
         }
     }
     return ESP_OK;
@@ -680,7 +774,7 @@ esp_err_t esp_display_presenter_begin_next_frame(esp_display_presenter_t *presen
     if (error == ESP_OK && (presenter->state != ESP_DISPLAY_PRESENTER_STATE_OPEN || presenter->producer.active)) {
         error = ESP_ERR_INVALID_STATE;
     }
-    esp_display_present_rect_t areas[32];
+    esp_display_present_rect_t areas[PRESENT_MAX_DAMAGE_AREAS];
     size_t n = 0;
     bool all = false;
     if (error == ESP_OK) {
@@ -791,7 +885,7 @@ esp_err_t esp_display_presenter_acquire_buffer(esp_display_presenter_t *presente
     }
     (void)present_mutex_take(presenter->gate, UINT32_MAX);
     esp_err_t error = producer(presenter);
-    if (error == ESP_OK && (!presenter->producer.active || presenter->producer.lease.public_id || !presenter->producer.next_lease || presenter->state != ESP_DISPLAY_PRESENTER_STATE_OPEN)) {
+    if (error == ESP_OK && (!presenter->producer.active || presenter->producer.lease.public_id || presenter->state != ESP_DISPLAY_PRESENTER_STATE_OPEN)) {
         error = ESP_ERR_INVALID_STATE;
     }
     esp_display_present_lease_t lease = {0};
@@ -799,10 +893,11 @@ esp_err_t esp_display_presenter_acquire_buffer(esp_display_presenter_t *presente
         error = esp_display_present_engine_acquire_buffer(core(presenter), &lease);
     }
     if (error == ESP_OK) {
+        presenter->producer.last_lease = present_next_lease_id(presenter->producer.last_lease);
         presenter->producer.lease = (present_lease_identity_t) {
             .native_id = lease.id,
             .pixels = lease.surface.pixels,
-            .public_id = presenter->producer.next_lease++
+            .public_id = presenter->producer.last_lease
         };
         *out = (esp_display_presenter_buffer_t) {
             .surface = {lease.surface.pixels, lease.surface.layout.stride_bytes,
@@ -861,7 +956,7 @@ esp_err_t esp_display_presenter_commit_frame_with_receipt(esp_display_presenter_
     if (error == ESP_OK && tracking && !presenter->geometry.caps.supports_present_confirmation) {
         error = ESP_ERR_NOT_SUPPORTED;
     }
-    esp_display_present_rect_t areas[32];
+    esp_display_present_rect_t areas[PRESENT_MAX_DAMAGE_AREAS];
     esp_display_present_frame_coverage_t coverage = {.full_coverage = true};
     if (error == ESP_OK && submit) {
         if (submit->coverage == ESP_DISPLAY_PRESENT_COVERAGE_AREAS) {
@@ -872,13 +967,13 @@ esp_err_t esp_display_presenter_commit_frame_with_receipt(esp_display_presenter_
             for (size_t i = 0; i < submit->area_count && error == ESP_OK; ++i) {
                 esp_display_present_rect_t validated;
                 error = rectangle(&submit->areas[i], presenter->geometry.caps.draw_layout.width, presenter->geometry.caps.draw_layout.height, &validated);
-                if (error == ESP_OK && i < 32) {
+                if (error == ESP_OK && i < PRESENT_MAX_DAMAGE_AREAS) {
                     areas[i] = validated;
                 }
             }
             coverage = (esp_display_present_frame_coverage_t) {
-                submit->area_count <= 32 ? areas : NULL,
-                       submit->area_count <= 32 ? submit->area_count : 0, false
+                submit->area_count <= PRESENT_MAX_DAMAGE_AREAS ? areas : NULL,
+                       submit->area_count <= PRESENT_MAX_DAMAGE_AREAS ? submit->area_count : 0, false
             };
             /* The core derives coverage/history from successful submissions.
              * Omitting oversized, validated hints never fabricates coverage. */

@@ -2,13 +2,18 @@ dependencies:
   idf:
     version: ">=6.1"
   lvgl/lvgl:
-    version: ">=9,<10"
+    version: ">=9.5,<10"
+    public: true
+  espressif/esp_display_present:
+    version: "^2.0.0"
+    override_path: "../../../../../components/display/tools/esp_display_present"
     public: true
   espressif/esp_lv_present:
-    version: "^0.1.1"
+    version: "^0.2.0"
+    override_path: "../../../../../components/display/tools/esp_lv_present"
     public: true
   espressif/esp-gsp:
-    version: "*"
+    version: "^1.13.0"
     public: true
   hw_init:
     path: "../../common/hw_init"

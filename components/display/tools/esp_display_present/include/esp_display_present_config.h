@@ -80,8 +80,9 @@ typedef struct {
 /**
  * @brief Frame-buffer presentation profile for RGB and MIPI-DSI paths.
  *
- * Borrowed @c frame_buffers must outlive the presenter and satisfy the driver's
- * DMA/cache alignment contract; a zero @c frame_buffer_count queries the driver pool.
+ * Borrowed @c frame_buffers must outlive the presenter. Each base address
+ * must be 64-byte aligned and meet the driver's DMA and cache requirements.
+ * A zero @c frame_buffer_count queries the driver pool.
  * In DOUBLE_FULL and DOUBLE_DIRECT, when 3 driver framebuffers are probed or
  * declared, the 3rd framebuffer is borrowed as the logical conversion canvas
  * (never scanned out) instead of allocating a 4th framebuffer.
@@ -98,7 +99,7 @@ typedef struct {
  * one input buffer uses the caller; two use one backend task.
  */
 typedef struct {
-    uint16_t lines;   /**< Input tile rows; 0 uses the configured default byte target. */
+    uint16_t lines;   /**< Input tile rows; 0 selects rows automatically from the configured byte targets. */
     uint8_t buffers;  /**< Input tile count (1 or 2; 0 selects automatically with 2->1 fallback). */
     bool in_psram;    /**< Prefer PSRAM for input tiles when available. */
     uint8_t te_compose_buffers; /**< TE_SYNC full-screen compose buffers (0/1 single, 2 pipelined). */

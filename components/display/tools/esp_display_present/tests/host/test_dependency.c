@@ -95,7 +95,7 @@ static void bounded_canvas(unsigned rotation)
     OK(ops->acquire(b, f, &extra, 0, &lease));
     write_rect(&lease, extra, 0x3333);
     esp_display_present_region_submit_t s = {.logical_area = extra, .stride_bytes = lease.surface.layout.stride_bytes};
-    assert(ops->submit_region_ex(b, f, lease.id, &s) == ESP_ERR_NO_MEM);
+    assert(ops->submit_region_ex(b, f, lease.id, &s) == ESP_ERR_NOT_FINISHED);
     assert(ops->copy_work(b));
     OK(ops->submit_region_ex(b, f, lease.id, &s)); /* Completed descriptor recycled by retry. */
     /* First region's real completion permits an overlapping new write.

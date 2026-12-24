@@ -295,6 +295,12 @@ void present_fb_progress_copy(present_backend_t *backend)
         return;
     }
     backend->copy.slot = 0;
+    /* The queue's DONE publication returns ownership of the cursor. The
+     * first span was marked at enqueue. Only the owner advances the builder. */
+    for (size_t i = backend->image.rect; result == ESP_OK && i < backend->repair_end; ++i) {
+        result = present_image_mark_repaired(&backend->image, &backend->image.workspace->repair.areas[i]);
+    }
+    backend->repair_end = 0;
     if (result == ESP_OK) {
         if (backend->active != SIZE_MAX && backend->slots[backend->active].state == FB_SLOT_PREFILL) {
             backend->slots[backend->active].state = FB_SLOT_DRAWING;
@@ -451,8 +457,12 @@ static fb_advance_result_t advance_build_pipeline(present_backend_t *backend, fb
                     present_image_mark_repaired(&backend->image, &area);
                     continue;
                 }
+                if (backend->config.continue_repair && backend->image.repair_mode == PRESENT_REPAIR_RECTS) {
+                    backend->repair_end = backend->image.rect + 1;
+                }
                 error = present_copy_queue_submit(backend->copy_queue, &copy, &backend->copy);
                 if (error != ESP_OK) {
+                    backend->repair_end = 0;
                     if (context == FB_SEAL_ACCEPTED) {
                         fail_active_build(backend, error);
                     }
@@ -667,12 +677,12 @@ static size_t copy_job_count(const esp_display_present_backend_config_t *config)
 
 /* Task snapshot outside the engine gate. Slot stages are atomic; identity,
  * confirmation and life/fault publication use the existing backend lock. */
-static bool fb_can_defer_service(present_backend_t *backend)
+static bool can_defer_stage(present_backend_t *backend, fb_state_t stage)
 {
     present_lock_enter(&backend->lock, false);
     bool defer = backend->core.life == PRESENT_CORE_RUNNING &&
                  backend->core.fault.result == ESP_OK && backend->active != SIZE_MAX &&
-                 backend->slots[backend->active].state == FB_SLOT_DRAWING;
+                 backend->slots[backend->active].state == stage;
     if (defer && backend->pending != SIZE_MAX && backend->slots[backend->pending].confirmed) {
         defer = false;
     }
@@ -683,6 +693,30 @@ static bool fb_can_defer_service(present_backend_t *backend)
     }
     present_lock_exit(&backend->lock, false);
     return defer;
+}
+
+static bool fb_can_defer_service(present_backend_t *backend)
+{
+    return can_defer_stage(backend, FB_SLOT_DRAWING);
+}
+
+/* Only the internal PARTITION executor opts in. A RECTS ticket pins the
+ * immutable physical baseline, destination and disjoint list until take.
+ * Never hold the engine gate during the blocking copy. */
+static esp_err_t execute_fb_copy(void *user, const esp_display_present_copy_request_t *request)
+{
+    present_backend_t *backend = user;
+    esp_err_t result = run_sync_copy(backend, request);
+    while (result == ESP_OK && backend->repair_end &&
+            backend->repair_end < backend->image.workspace->repair.count &&
+            backend->config.continue_repair(backend->config.work_user) &&
+            can_defer_stage(backend, FB_SLOT_REPAIR)) {
+        esp_display_present_rect_t area = backend->image.workspace->repair.areas[backend->repair_end];
+        esp_display_present_copy_request_t copy = baseline_copy(backend, backend->active, area);
+        result = run_sync_copy(backend, &copy);
+        ++backend->repair_end;
+    }
+    return result;
 }
 
 static void fb_set_copy_priority(present_backend_t *backend, unsigned priority)
@@ -700,10 +734,10 @@ static esp_err_t create_copy_queue(present_backend_t *backend)
         .external_worker = config->copy_on_backend_worker,
         .on_work = copy_work_ready,
         .on_done = copy_done,
-        .execute = config->copy_execute,
+        .execute = config->continue_repair ? execute_fb_copy : config->copy_execute,
         .work_user = backend,
         .done_user = backend,
-        .execute_user = config->copy_user,
+        .execute_user = config->continue_repair ? backend : config->copy_user,
     };
     present_copy_queue_t *queue = NULL;
     esp_err_t result = present_copy_queue_create(&qc, &queue);
@@ -1320,7 +1354,7 @@ static esp_err_t fb_submit_region_ex(present_backend_t *backend, esp_display_pre
             present_copy_handle_t handle;
             esp_err_t error = present_copy_queue_submit(backend->copy_queue, &copy, &handle);
             if (error != ESP_OK) {
-                return error;
+                return error == ESP_ERR_NO_MEM ? ESP_ERR_NOT_FINISHED : error;
             }
             tile->copy = handle;
             tile->area = physical;
@@ -1344,7 +1378,8 @@ static esp_err_t fb_submit_region_ex(present_backend_t *backend, esp_display_pre
             }
             esp_err_t error = present_fb_submit_resolved_region(backend, area);
             if (error != ESP_OK) {
-                return error;
+                /* Only async enqueue uses NO_MEM for a full descriptor pool. */
+                return backend->config.async_copy && error == ESP_ERR_NO_MEM ? ESP_ERR_NOT_FINISHED : error;
             }
             draw->id.value = 0;
             return ESP_OK;

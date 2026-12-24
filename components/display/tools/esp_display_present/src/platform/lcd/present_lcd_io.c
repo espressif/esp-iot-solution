@@ -107,10 +107,11 @@ static bool PRESENT_ISR_ATTR finish_color(esp_display_present_lcd_io_t *spi, boo
     }
     ++spi->active_callbacks;
     spi->stage.slots[spi->stage.active].done = true;
+    /* While submitting, only the sender publishes this cookie. Once woken,
+     * it can start a direct transfer before this callback returns. */
+    bool late = !spi->submitting;
     present_lock_exit(&spi->lock, isr);
-    bool yield = present_event_signal(spi->stage.event, isr);
-    /* Also retires a late callback after a timed-out submit has exited. */
-    yield |= publish_color(spi, isr);
+    bool yield = late ? publish_color(spi, isr) : present_event_signal(spi->stage.event, isr);
     present_lock_enter(&spi->lock, isr);
     --spi->active_callbacks;
     present_lock_exit(&spi->lock, isr);

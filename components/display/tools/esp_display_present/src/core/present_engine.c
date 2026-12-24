@@ -276,6 +276,13 @@ static bool exiting(esp_display_present_engine_t *presenter)
     return exit;
 }
 
+bool present_engine_continue_repair(void *work_user)
+{
+    esp_display_present_engine_t *presenter = work_user;
+    return presenter->state == ESP_DISPLAY_PRESENT_ENGINE_RUNNING && !presenter->user_progress &&
+           !exiting(presenter) && transfer_wait_ms(presenter) != 0;
+}
+
 void present_engine_request_exit(esp_display_present_engine_t *presenter)
 {
     present_lock_enter(&presenter->control, false);
@@ -594,8 +601,8 @@ esp_err_t esp_display_present_engine_create(const esp_display_present_engine_con
                                         exec_mode == ESP_DISPLAY_PRESENT_EXEC_FB_SHARED;
     presenter->output = config->output_caps;
     presenter->rotation = config->backend.rotation;
-    presenter->ops = presenter->kind == ESP_DISPLAY_PRESENT_ENGINE_TE ? &present_te_backend :
-                     presenter->kind == ESP_DISPLAY_PRESENT_ENGINE_FB ? &present_fb_backend : &present_region_backend;
+    presenter->ops = PRESENT_LINKED_KIND(presenter->kind) == ESP_DISPLAY_PRESENT_ENGINE_TE ? &present_te_backend :
+                     PRESENT_LINKED_KIND(presenter->kind) == ESP_DISPLAY_PRESENT_ENGINE_FB ? &present_fb_backend : &present_region_backend;
     presenter->event_isr = presenter->ops->on_event_isr;
     presenter->owner = present_current_task();
     presenter->backend_worker.inherit_priority = config->worker_priority == 0;
@@ -626,6 +633,9 @@ esp_err_t esp_display_present_engine_create(const esp_display_present_engine_con
     esp_display_present_backend_config_t backend = config->backend;
     backend.deferred_submit = presenter->deferred_region;
     if (presenter->backend_only_submit && presenter->kind == ESP_DISPLAY_PRESENT_ENGINE_TE) {
+        /* The legacy two-image composer is serialized. Pipelining also
+         * needs a second receipt slot to admit a second frame. */
+        presenter->te_pending_limit = backend.compose_count == 2 && backend.max_frames > 1 ? 2 : 1;
         backend.can_submit = panel_can_submit;
         backend.submit_user = presenter;
     }
@@ -735,18 +745,23 @@ static esp_err_t begin_next_frame_impl(esp_display_present_engine_t *presenter, 
         return ESP_ERR_INVALID_ARG;
     }
     uint64_t start = present_now_ms();
+    bool waiting_for_image = false;
     for (;;) {
         if (presenter->state != ESP_DISPLAY_PRESENT_ENGINE_RUNNING || presenter->frame.value) {
             return ESP_ERR_INVALID_STATE;
         }
-        ret = present_engine_reap_ready(presenter, true);
+        /* After the first admission check, a full TE queue only needs a
+         * completion. Servicing it here would wake the worker on each of
+         * its own notifications while the same TE window is still closed. */
+        ret = present_engine_reap_ready(presenter, !waiting_for_image);
         if (ret != ESP_OK) {
             return ret;
         }
         if (presenter->completion.first_error != ESP_OK) {
             return presenter->completion.first_error;
         }
-        if (presenter->completion.count < presenter->completion.limit) {
+        if ((!waiting_for_image || presenter->completion.count < presenter->te_pending_limit) &&
+                presenter->completion.count < presenter->completion.limit) {
             ret = presenter->ops->begin(presenter->backend, request, &presenter->frame);
             if (ret == ESP_OK) {
                 presenter->copy_held = false;
@@ -758,6 +773,7 @@ static esp_err_t begin_next_frame_impl(esp_display_present_engine_t *presenter, 
         if (poll) {
             return ESP_ERR_NOT_FINISHED;
         }
+        waiting_for_image = presenter->te_pending_limit && presenter->completion.count >= presenter->te_pending_limit;
         present_metrics_on_buffer_wait_mark(presenter, buffer_wait);
         /* Wake on any copy drain or VSYNC completion, not only head terminal:
          * post-seal async copy drain frees b->active in microseconds without
@@ -813,8 +829,8 @@ esp_err_t present_engine_resolve_rows_impl(esp_display_present_engine_t *present
     if (out) {
         *out = 0;
     }
-    /* Caller checked the owner and holds the gate. valid_lease rejects a lease
-     * that belonged to the previous owner. */
+    /* Caller checked the owner and serialized the producer. Keep this a
+     * read-only query of producer state; workers run concurrently. */
     if (!out || !stride || !requested) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -870,7 +886,7 @@ esp_err_t present_engine_submit_buffer_impl(esp_display_present_engine_t *presen
             return ret != ESP_OK ? ret : presenter->completion.first_error;
         }
         ret = presenter->ops->submit_region_ex(presenter->backend, presenter->frame, presenter->held.id, &submit);
-        if (ret != ESP_ERR_NO_MEM && ret != ESP_ERR_TIMEOUT) {
+        if (ret != ESP_ERR_NOT_FINISHED) {
             break;
         }
         ret = present_engine_wait_change(presenter, start, presenter->timeout, gate_held);
@@ -1187,13 +1203,11 @@ esp_err_t present_presenter_resolve_lease_rows(esp_display_present_engine_t *pre
     if (ret != ESP_OK) {
         return ret;
     }
-    (void)present_mutex_take(presenter->gate, UINT32_MAX);
-    /* Construct a transient validation view from the authoritative held lease.
-     * The caller's token still passes valid_lease; no implicit reacquisition. */
+    /* The facade mutex excludes submit, cancel, rotation, rebind and stop.
+     * Neither worker nor ISR writes the held lease or its layout. Preserve
+     * native token validation without serializing with backend service. */
     const esp_display_present_lease_t lease = {.id = id, .surface = presenter->held.surface};
-    ret = present_engine_resolve_rows_impl(presenter, &lease, stride, requested, out);
-    present_engine_give_gate(presenter);
-    return ret;
+    return present_engine_resolve_rows_impl(presenter, &lease, stride, requested, out);
 }
 
 esp_err_t esp_display_present_engine_commit_frame(esp_display_present_engine_t *presenter, const esp_display_present_frame_coverage_t *coverage)

@@ -15,7 +15,9 @@
 #include "handoff_stress_runner.h"
 
 #include <inttypes.h>
+#include <stdlib.h>
 
+#include "esp_gsp_debug.h"
 #include "esp_gsp_esp_lcd.h"
 #include "esp_log.h"
 #include "esp_lv_present.h"
@@ -32,7 +34,6 @@ static const char *TAG = "gsp_lvgl_handoff";
 
 #define HANDOFF_PAUSE_TIMEOUT_MS 1000
 #define HANDOFF_LVGL_PUMP_MS 5
-#define HANDOFF_QUIESCE_RETRY_MS 1000
 #define HANDOFF_QUIESCE_MAX_ATTEMPTS 3
 #define HANDOFF_RESUME_MAX_ATTEMPTS 10
 #define HANDOFF_STOP_MAX_ATTEMPTS 3
@@ -65,19 +66,16 @@ static void pump_lvgl_until(int64_t end_us)
 
 static esp_err_t resume_gsp_with_retry(esp_gsp_esp_lcd_pause_t *pause,
                                        esp_gsp_handle_t *gsp,
-                                       uint32_t *out_elapsed_ms)
+                                       uint32_t *total_errors)
 {
-    int64_t start = esp_timer_get_time();
     esp_err_t ret = ESP_FAIL;
     for (unsigned attempt = 1; attempt <= HANDOFF_RESUME_MAX_ATTEMPTS;
             ++attempt) {
         ret = esp_gsp_esp_lcd_resume_paused(pause, gsp);
         if (ret == ESP_OK) {
-            if (out_elapsed_ms != NULL) {
-                *out_elapsed_ms = elapsed_ms(start);
-            }
             return ESP_OK;
         }
+        ++(*total_errors);
         ESP_LOGE(TAG, "resume attempt %u/%u failed: %s", attempt,
                  HANDOFF_RESUME_MAX_ATTEMPTS, esp_err_to_name(ret));
         if (attempt < HANDOFF_RESUME_MAX_ATTEMPTS) {
@@ -89,10 +87,7 @@ static esp_err_t resume_gsp_with_retry(esp_gsp_esp_lcd_pause_t *pause,
 
 static esp_err_t quiesce_lvgl_owner_with_retry(
     esp_display_presenter_t *presenter,
-    uint32_t *cycle_errors,
-    uint32_t *total_errors,
-    uint32_t batch,
-    int cycle)
+    uint32_t *total_errors)
 {
     esp_err_t ret = ESP_FAIL;
     for (unsigned attempt = 1; attempt <= HANDOFF_QUIESCE_MAX_ATTEMPTS;
@@ -102,22 +97,20 @@ static esp_err_t quiesce_lvgl_owner_with_retry(
         if (ret == ESP_OK) {
             return ESP_OK;
         }
-        ++(*cycle_errors);
         ++(*total_errors);
-        ESP_LOGE(TAG,
-                 "batch %" PRIu32 " cycle %d: LVGL quiesce failed: %s; "
-                 "keeping LVGL active (attempt=%u/%u errors=%" PRIu32 ")",
-                 batch, cycle, esp_err_to_name(ret), attempt,
-                 HANDOFF_QUIESCE_MAX_ATTEMPTS, *total_errors);
+        ESP_LOGE(TAG, "quiesce attempt %u/%u failed: %s", attempt,
+                 HANDOFF_QUIESCE_MAX_ATTEMPTS, esp_err_to_name(ret));
+        if (ret != ESP_ERR_TIMEOUT) {
+            break;
+        }
         if (attempt < HANDOFF_QUIESCE_MAX_ATTEMPTS) {
-            pump_lvgl_until(esp_timer_get_time() +
-                            (int64_t)HANDOFF_QUIESCE_RETRY_MS * 1000);
+            vTaskDelay(pdMS_TO_TICKS(HANDOFF_RETRY_DELAY_MS));
         }
     }
     return ret;
 }
 
-static esp_err_t stop_lvgl_with_retry(void)
+static esp_err_t stop_lvgl_with_retry(uint32_t *total_errors)
 {
     esp_err_t ret = ESP_FAIL;
     for (unsigned attempt = 1; attempt <= HANDOFF_STOP_MAX_ATTEMPTS;
@@ -126,6 +119,7 @@ static esp_err_t stop_lvgl_with_retry(void)
         if (ret == ESP_OK) {
             return ESP_OK;
         }
+        ++(*total_errors);
         ESP_LOGE(TAG, "LVGL stop attempt %u/%u failed: %s", attempt,
                  HANDOFF_STOP_MAX_ATTEMPTS, esp_err_to_name(ret));
         if (attempt < HANDOFF_STOP_MAX_ATTEMPTS) {
@@ -135,24 +129,15 @@ static esp_err_t stop_lvgl_with_retry(void)
     return ret;
 }
 
-static esp_err_t run_lvgl_owner_phase(esp_display_presenter_t *presenter,
-                                      int cycle,
-                                      int cycles,
-                                      uint32_t *out_frames)
+static void check_transition(esp_err_t ret, const char *stage, uint32_t batch,
+                             int cycle)
 {
-    lv_display_t *display = NULL;
-    esp_err_t ret = esp_lv_present_start(presenter, &display);
     if (ret != ESP_OK) {
-        return ret;
+        ESP_LOGE(TAG, "FAIL batch=%" PRIu32 " cycle=%d stage=%s error=%s",
+                 batch, cycle, stage, esp_err_to_name(ret));
+        /* Never start another producer after a failed ownership transfer. */
+        abort();
     }
-
-    handoff_lvgl_screen_create(display, cycle, cycles);
-    lv_obj_invalidate(lv_display_get_screen_active(display));
-    const int64_t phase_end =
-        esp_timer_get_time() + (int64_t)CONFIG_APP_PHASE_SECONDS * 1000000;
-    pump_lvgl_until(phase_end);
-    *out_frames = esp_lv_present_get_frame_count();
-    return ESP_OK;
 }
 
 static void run_handoff_cycle(esp_display_presenter_t *presenter,
@@ -161,12 +146,14 @@ static void run_handoff_cycle(esp_display_presenter_t *presenter,
                               int cycle,
                               uint32_t *total_errors)
 {
-    uint32_t cycle_errors = 0;
+    const uint32_t errors_before = *total_errors;
+    const uint32_t first_frame = esp_gsp_frame_count(*gsp);
     ESP_LOGI(TAG, "batch %" PRIu32 " cycle %d/%d: GSP phase (%d s)",
              batch, cycle, CONFIG_APP_HANDOFF_CYCLES,
              CONFIG_APP_PHASE_SECONDS);
     vTaskDelay(pdMS_TO_TICKS(CONFIG_APP_PHASE_SECONDS * 1000));
 
+    const uint32_t before_pause = esp_gsp_frame_count(*gsp);
     int64_t start = esp_timer_get_time();
     esp_gsp_esp_lcd_pause_t *pause = NULL;
     esp_err_t ret = esp_gsp_esp_lcd_pause(*gsp, HANDOFF_PAUSE_TIMEOUT_MS,
@@ -177,70 +164,63 @@ static void run_handoff_cycle(esp_display_presenter_t *presenter,
                  "FAIL batch=%" PRIu32 " cycle=%d stage=pause error=%s "
                  "total_errors=%" PRIu32,
                  batch, cycle, esp_err_to_name(ret), *total_errors);
+        /* NOT_FINISHED supplies a recovery token but no handoff fence. */
+        if (pause != NULL) {
+            check_transition(resume_gsp_with_retry(pause, gsp, total_errors),
+                             "rollback", batch, cycle);
+        }
         return;
     }
     const uint32_t pause_ms = elapsed_ms(start);
 
     uint32_t lvgl_frames = 0;
-    ret = run_lvgl_owner_phase(presenter, cycle, CONFIG_APP_HANDOFF_CYCLES,
-                               &lvgl_frames);
+    lv_display_t *display = NULL;
+    ret = esp_lv_present_start(presenter, &display);
     if (ret != ESP_OK) {
         ++(*total_errors);
-        ESP_LOGE(TAG,
-                 "FAIL batch=%" PRIu32 " cycle=%d stage=lvgl_start error=%s "
-                 "total_errors=%" PRIu32,
-                 batch, cycle, esp_err_to_name(ret), *total_errors);
-        uint32_t ignored_resume_ms = 0;
-        ESP_ERROR_CHECK(resume_gsp_with_retry(pause, gsp,
-                                              &ignored_resume_ms));
-        return;
-    }
-
-    if (lvgl_frames == 0) {
-        ++cycle_errors;
-        ++(*total_errors);
-        ESP_LOGE(TAG, "FAIL batch=%" PRIu32 " cycle=%d stage=lvgl "
-                 "reason=no_frames", batch, cycle);
-    }
-
-    ret = quiesce_lvgl_owner_with_retry(presenter, &cycle_errors,
-                                        total_errors, batch, cycle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG,
-                 "FAIL batch=%" PRIu32 " cycle=%d stage=quiesce error=%s; "
-                 "LVGL retains presenter ownership",
+        ESP_LOGE(TAG, "FAIL batch=%" PRIu32 " cycle=%d stage=lvgl_start error=%s",
                  batch, cycle, esp_err_to_name(ret));
-        ESP_ERROR_CHECK(ret);
-    }
+    } else {
+        handoff_lvgl_screen_create(display, cycle, CONFIG_APP_HANDOFF_CYCLES);
+        lv_obj_invalidate(lv_display_get_screen_active(display));
+        pump_lvgl_until(esp_timer_get_time() +
+                        (int64_t)CONFIG_APP_PHASE_SECONDS * 1000000);
+        lvgl_frames = esp_lv_present_get_frame_count();
+        ret = esp_lv_present_get_error();
+        if (ret != ESP_OK || lvgl_frames == 0) {
+            ++(*total_errors);
+            ESP_LOGE(TAG, "FAIL batch=%" PRIu32 " cycle=%d stage=lvgl "
+                     "frames=%" PRIu32 " error=%s", batch, cycle,
+                     lvgl_frames, esp_err_to_name(ret));
+        }
 
-    handoff_lvgl_screen_delete();
-    ret = stop_lvgl_with_retry();
-    if (ret != ESP_OK) {
-        ++cycle_errors;
-        ++(*total_errors);
-        ESP_LOGE(TAG,
-                 "FAIL batch=%" PRIu32 " cycle=%d stage=lvgl_stop error=%s; "
-                 "refusing to resume GSP",
-                 batch, cycle, esp_err_to_name(ret));
-        ESP_ERROR_CHECK(ret);
+        /* Stop releases any pending frame and destroys the display and UI. */
+        check_transition(stop_lvgl_with_retry(total_errors), "lvgl_stop",
+                         batch, cycle);
     }
+    check_transition(quiesce_lvgl_owner_with_retry(presenter, total_errors),
+                     "quiesce", batch, cycle);
 
-    uint32_t resume_ms = 0;
-    ret = resume_gsp_with_retry(pause, gsp, &resume_ms);
-    if (ret != ESP_OK) {
-        ++cycle_errors;
+    start = esp_timer_get_time();
+    check_transition(resume_gsp_with_retry(pause, gsp, total_errors),
+                     "resume", batch, cycle);
+    const uint32_t resume_ms = elapsed_ms(start);
+    const uint32_t gsp_frames = before_pause - first_frame;
+    const uint32_t resumed_frames = esp_gsp_frame_count(*gsp) - before_pause;
+    if (gsp_frames == 0 || resumed_frames == 0) {
         ++(*total_errors);
-        ESP_LOGE(TAG, "FAIL batch=%" PRIu32 " cycle=%d stage=resume error=%s",
-                 batch, cycle, esp_err_to_name(ret));
-        ESP_ERROR_CHECK(ret);
+        ESP_LOGE(TAG, "FAIL batch=%" PRIu32 " cycle=%d stage=gsp reason=no_frames",
+                 batch, cycle);
     }
+    const uint32_t cycle_errors = *total_errors - errors_before;
     ESP_LOGI(TAG,
              "%s batch=%" PRIu32 " cycle=%d/%d pause=%" PRIu32
              "ms lvgl_frames=%" PRIu32 " resume=%" PRIu32
-             "ms cycle_errors=%" PRIu32 " total_errors=%" PRIu32,
+             "ms gsp_frames=%" PRIu32 " resumed_frames=%" PRIu32
+             " cycle_errors=%" PRIu32 " total_errors=%" PRIu32,
              cycle_errors == 0 ? "PASS" : "FAIL", batch, cycle,
              CONFIG_APP_HANDOFF_CYCLES, pause_ms, lvgl_frames, resume_ms,
-             cycle_errors, *total_errors);
+             gsp_frames, resumed_frames, cycle_errors, *total_errors);
 }
 
 void handoff_stress_run(esp_display_presenter_t *presenter,
@@ -248,8 +228,10 @@ void handoff_stress_run(esp_display_presenter_t *presenter,
 {
     void *load_timer = esp_gsp_timer_create(gsp, 250, hello_load_timer_cb, NULL);
     ESP_ERROR_CHECK(load_timer == NULL ? ESP_ERR_NO_MEM : ESP_OK);
-    ESP_LOGI(TAG, "GSP started on app-owned presenter %ux%u", HW_LCD_H_RES,
-             HW_LCD_V_RES);
+    esp_display_presenter_caps_t caps;
+    ESP_ERROR_CHECK(esp_display_presenter_get_caps(presenter, &caps));
+    ESP_LOGI(TAG, "GSP started on app-owned presenter %ux%u (panel %ux%u)",
+             caps.width, caps.height, HW_LCD_H_RES, HW_LCD_V_RES);
 
     uint32_t batch = 1;
     uint32_t total_errors = 0;

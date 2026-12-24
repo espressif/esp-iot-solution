@@ -50,6 +50,15 @@ void app_main(void)
         },
     };
 
+    /* Presenter owns RGB rotation. Keep panel and touch in physical axes. */
+#if CONFIG_EXAMPLE_LCD_INTERFACE_RGB && CONFIG_EXAMPLE_DISPLAY_ROTATION_90
+    display_cfg.hw.rotation = ESP_DISPLAY_PRESENT_ROTATE_90;
+#elif CONFIG_EXAMPLE_LCD_INTERFACE_RGB && CONFIG_EXAMPLE_DISPLAY_ROTATION_180
+    display_cfg.hw.rotation = ESP_DISPLAY_PRESENT_ROTATE_180;
+#elif CONFIG_EXAMPLE_LCD_INTERFACE_RGB && CONFIG_EXAMPLE_DISPLAY_ROTATION_270
+    display_cfg.hw.rotation = ESP_DISPLAY_PRESENT_ROTATE_270;
+#endif
+
     uint8_t frame_buffer_count = 0;
     ESP_ERROR_CHECK(esp_display_present_get_required_frame_buffer_count(
                         &display_cfg, &frame_buffer_count));
@@ -63,9 +72,11 @@ void app_main(void)
 #endif
 
     /* The app owns the presenter. GSP and LVGL borrow it in turn. */
+    const bool portrait = display_cfg.hw.rotation == ESP_DISPLAY_PRESENT_ROTATE_90 ||
+                          display_cfg.hw.rotation == ESP_DISPLAY_PRESENT_ROTATE_270;
     const esp_display_presenter_config_t presenter_config = {
-        .width = HW_LCD_H_RES,
-        .height = HW_LCD_V_RES,
+        .width = portrait ? HW_LCD_V_RES : HW_LCD_H_RES,
+        .height = portrait ? HW_LCD_H_RES : HW_LCD_V_RES,
         .pixel_format = display_cfg.hw.input_pixel_format,
         .max_damage_areas = 16,
         .target = display_cfg,

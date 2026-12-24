@@ -30,14 +30,17 @@ the worker stops after one complete matrix. Enable
 
 ## Build / flash
 
-The panel is selected by the `Hardware Configuration` Kconfig choice, same as
-other GUI examples. LCD bring-up reuses `examples/display/gui/common/hw_init`.
-Target-specific PSRAM/XIP/cache live in `sdkconfig.defaults.esp32s31` /
-`sdkconfig.defaults.esp32p4`. Requires ESP-IDF >= 6.0.
+Use ESP-IDF 6.0 or later for ESP32-P4 and 6.1 or later for ESP32-S31.
+Check the wiring in `../common/hw_init` (`components/hw_init` in the Registry
+example). ESP32-S31 defaults to SPI with PSRAM. For RGB, select
+**Hardware Configuration → LCD Interface Type → RGB Interface (800x480, Touch)**
+in `menuconfig` and save.
 
 ```sh
-# ESP32-S31 (RGB, 250M PSRAM + XIP)
-idf.py set-target esp32s31 build flash monitor
+# ESP32-S31 with ESP-IDF 6.1 (RGB, 250 MHz PSRAM + XIP)
+idf.py --preview set-target esp32s31
+idf.py --preview menuconfig
+idf.py --preview build flash monitor
 
 # ESP32-P4 (MIPI-DSI, HEX PSRAM + L2)
 idf.py set-target esp32p4 build flash monitor
