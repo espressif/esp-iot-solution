@@ -301,6 +301,7 @@ esp_err_t bme280_set_sampling(bme280_handle_t sensor, bme280_sensor_mode mode,
  * @return
  *    - ESP_OK Success
  *    - ESP_FAIL Fail
+ *    - ESP_ERR_TIMEOUT Timeout waiting for calibration data
  */
 esp_err_t bme280_default_init(bme280_handle_t sensor);
 
@@ -316,6 +317,7 @@ esp_err_t bme280_default_init(bme280_handle_t sensor);
  * @return
  *    - ESP_OK Success
  *    - ESP_FAIL Fail
+ *    - ESP_ERR_TIMEOUT Timeout waiting for measurement
  */
 esp_err_t bme280_take_forced_measurement(bme280_handle_t sensor);
 
