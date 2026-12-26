@@ -1,0 +1,28 @@
+peripherals:
+  - name: i2c_master
+    type: i2c
+    role: master
+    config:
+      port: 0
+      pins: {sda: 11, scl: 10}
+
+  - name: i2s_audio_out
+    type: i2s
+    role: master
+    format: std-out
+    config: &audio_bus
+      port: 1
+      sample_rate_hz: 48000
+      mclk_multiple: 256
+      data_bit_width: 16
+      slot_bit_width: I2S_SLOT_BIT_WIDTH_AUTO
+      slot_mode: I2S_SLOT_MODE_STEREO
+      slot_mask: I2S_STD_SLOT_BOTH
+      ws_width: 16
+      pins: {mclk: 12, bclk: 13, ws: 14, dout: 16, din: 15}
+
+  - name: i2s_audio_in
+    type: i2s
+    role: master
+    format: std-in
+    config: *audio_bus

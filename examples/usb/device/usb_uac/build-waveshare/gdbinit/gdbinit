@@ -1,0 +1,2 @@
+source /repo/examples/usb/device/usb_uac/build-waveshare/gdbinit/symbols
+source /repo/examples/usb/device/usb_uac/build-waveshare/gdbinit/connect

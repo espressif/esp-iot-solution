@@ -1,0 +1,5 @@
+board: waveshare_esp32_s3_audio
+chip: esp32s3
+version: 1.1.0
+description: "ESP32-S3-AUDIO-Board USB audio"
+manufacturer: Waveshare

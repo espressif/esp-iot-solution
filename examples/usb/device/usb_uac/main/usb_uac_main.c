@@ -11,6 +11,9 @@
 #include "esp_log.h"
 #include "esp_board_manager_includes.h"
 #include "usb_device_uac.h"
+#if CONFIG_ESP_BOARD_WAVESHARE_ESP32_S3_AUDIO && CONFIG_UAC_SPEAKER_CHANNEL_NUM > 0
+#include "waveshare_keys.h"
+#endif
 
 static const char *TAG = "usb_uac_main";
 
@@ -50,7 +53,11 @@ static void uac_device_set_volume_cb(uint32_t volume, void *arg)
 {
     ESP_LOGI(TAG, "uac_device_set_volume_cb: %"PRIu32"", volume);
     if (s_playback_codec && s_playback_codec->codec_dev) {
+#if CONFIG_ESP_BOARD_WAVESHARE_ESP32_S3_AUDIO && CONFIG_UAC_SPEAKER_CHANNEL_NUM > 0
+        waveshare_set_volume(volume);
+#else
         esp_codec_dev_set_out_vol(s_playback_codec->codec_dev, volume);
+#endif
     }
 }
 
@@ -88,7 +95,11 @@ void app_main(void)
     ESP_ERROR_CHECK(uac_open_codec(ESP_BOARD_DEVICE_NAME_AUDIO_DAC,
                                    CONFIG_UAC_SPEAKER_CHANNEL_NUM,
                                    &s_playback_codec));
+#if CONFIG_ESP_BOARD_WAVESHARE_ESP32_S3_AUDIO
+    ESP_ERROR_CHECK(waveshare_keys_init(s_playback_codec->codec_dev));
+#else
     esp_codec_dev_set_out_vol(s_playback_codec->codec_dev, 60);
+#endif
 #endif
 #if CONFIG_UAC_MIC_CHANNEL_NUM > 0
     ESP_ERROR_CHECK(uac_open_codec(ESP_BOARD_DEVICE_NAME_AUDIO_ADC,

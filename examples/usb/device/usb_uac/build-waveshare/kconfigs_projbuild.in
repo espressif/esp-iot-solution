@@ -1,0 +1,7 @@
+source "/opt/esp/idf/components/bootloader/Kconfig.projbuild"
+source "/opt/esp/idf/components/esp_app_format/Kconfig.projbuild"
+source "/opt/esp/idf/components/esp_rom/Kconfig.projbuild"
+source "/opt/esp/idf/components/esptool_py/Kconfig.projbuild"
+source "/opt/esp/idf/components/partition_table/Kconfig.projbuild"
+source "/repo/examples/usb/device/usb_uac/components/gen_bmgr_codes/Kconfig.projbuild"
+source "/repo/examples/usb/device/usb_uac/managed_components/espressif__esp_board_manager/Kconfig.projbuild"
