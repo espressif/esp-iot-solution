@@ -92,12 +92,11 @@ static bool fifo_boundary(const esp_display_present_copy_request_t *request)
            tail_width * tail_height * bpp <= 192;
 }
 #endif
-static esp_err_t ppa_probe(void *context, const esp_display_present_copy_request_t *request, esp_display_present_executor_reason_t *reason)
+static esp_err_t ppa_transfer(plugin_t *plugin, const esp_display_present_copy_request_t *request, esp_display_present_executor_reason_t *reason)
 {
-    (void)context;
     void *band;
-    size_t bytes;
-    esp_err_t error = hw_probe(request, reason, &band, &bytes);
+    size_t band_bytes;
+    esp_err_t error = hw_probe(request, reason, &band, &band_bytes);
     if (error != ESP_OK) {
         return error;
     }
@@ -114,21 +113,9 @@ static esp_err_t ppa_probe(void *context, const esp_display_present_copy_request
             hw_memory_alignment(request->dst.pixels) > 1) {
         return unsupported(reason, ESP_DISPLAY_PRESENT_EXEC_MEMORY);
     }
-    return ESP_OK;
-}
-static esp_err_t ppa_execute(void *context, const esp_display_present_copy_request_t *request)
-{
-    plugin_t *plugin = context;
-    esp_display_present_executor_reason_t reason;
-    esp_err_t error = ppa_probe(context, request, &reason);
-    if (error != ESP_OK) {
-        return error;
-    }
-    void *band;
-    size_t band_bytes;
-    error = hw_probe(request, &reason, &band, &band_bytes);
-    if (error != ESP_OK) {
-        return error;
+    /* A probe stops here. Execution reuses the checked window on this stack. */
+    if (!plugin) {
+        return ESP_OK;
     }
     size_t bpp = request->src.layout.format == ESP_DISPLAY_PRESENT_FORMAT_RGB565 ? 2 : 3;
     (void)present_mutex_take(plugin->gate, UINT32_MAX);
@@ -174,6 +161,16 @@ static esp_err_t ppa_execute(void *context, const esp_display_present_copy_reque
 done:
     present_mutex_give(plugin->gate);
     return error;
+}
+static esp_err_t ppa_probe(void *context, const esp_display_present_copy_request_t *request, esp_display_present_executor_reason_t *reason)
+{
+    (void)context;
+    return ppa_transfer(NULL, request, reason);
+}
+static esp_err_t ppa_execute(void *context, const esp_display_present_copy_request_t *request)
+{
+    esp_display_present_executor_reason_t reason;
+    return ppa_transfer(context, request, &reason);
 }
 static esp_err_t ppa_destroy(void *context)
 {

@@ -486,8 +486,11 @@ static void verify_cache_bands(esp_display_present_executor_t *executor, bool is
     unsigned before_syncs = syncs;
     assert(esp_display_present_executor_probe(executor, &request, &reason) == ESP_ERR_NOT_SUPPORTED);
     assert(reason == ESP_DISPLAY_PRESENT_EXEC_CAPACITY);
-    assert(submissions == before_submissions && syncs == before_syncs);
+    assert(executor->ops->execute(executor->context, &request) == ESP_ERR_NOT_SUPPORTED);
     request.dst.capacity_bytes = 128;
+    assert(esp_display_present_executor_probe(executor, &request, &reason) == ESP_OK);
+    assert(reason == ESP_DISPLAY_PRESENT_EXEC_SUPPORTED);
+    assert(submissions == before_submissions && syncs == before_syncs);
     expected_sync = dst;
     expected_sync_bytes = 128;
     expected_source = src;

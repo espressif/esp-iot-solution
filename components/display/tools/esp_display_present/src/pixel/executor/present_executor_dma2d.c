@@ -87,12 +87,11 @@ static bool dma2d_row_window(const void *pixels, size_t stride, size_t capacity_
     return true;
 }
 #endif
-static esp_err_t dma2d_probe(void *context, const esp_display_present_copy_request_t *request, esp_display_present_executor_reason_t *reason)
+static esp_err_t dma2d_transfer(plugin_t *plugin, const esp_display_present_copy_request_t *request, esp_display_present_executor_reason_t *reason)
 {
-    (void)context;
     void *band;
-    size_t bytes;
-    esp_err_t error = hw_probe(request, reason, &band, &bytes);
+    size_t band_bytes;
+    esp_err_t error = hw_probe(request, reason, &band, &band_bytes);
     if (error != ESP_OK) {
         return error;
     }
@@ -100,11 +99,11 @@ static esp_err_t dma2d_probe(void *context, const esp_display_present_copy_reque
         return unsupported(reason, ESP_DISPLAY_PRESENT_EXEC_TRANSFORM);
     }
 #if PRESENT_IDF_COLOR_CONVERT_DMA2D_API
-    size_t first_row = 0, rows = 0;
+    size_t first_row, rows, src_first_row, src_rows;
     if (!dma2d_row_window(request->dst.pixels, request->dst.layout.stride_bytes, request->dst.capacity_bytes,
                           request->dst_y, request->src_area.height, true, &first_row, &rows) ||
             !dma2d_row_window(request->src.pixels, request->src.layout.stride_bytes, request->src.capacity_bytes,
-                              request->src_area.y, request->src_area.height, false, &first_row, &rows)) {
+                              request->src_area.y, request->src_area.height, false, &src_first_row, &src_rows)) {
         return unsupported(reason, ESP_DISPLAY_PRESENT_EXEC_CAPACITY);
     }
 #endif
@@ -120,33 +119,14 @@ static esp_err_t dma2d_probe(void *context, const esp_display_present_copy_reque
                         (request->dst_x * bpp) % di || (request->src_area.width * bpp) % di))) {
         return unsupported(reason, ESP_DISPLAY_PRESENT_EXEC_ALIGNMENT);
     }
-    return ESP_OK;
-}
-static esp_err_t dma2d_execute(void *context, const esp_display_present_copy_request_t *request)
-{
-    plugin_t *plugin = context;
-    esp_display_present_executor_reason_t reason;
-    esp_err_t error = dma2d_probe(context, request, &reason);
-    if (error != ESP_OK) {
-        return error;
+    /* A probe stops here. Execution reuses the checked window on this stack. */
+    if (!plugin) {
+        return ESP_OK;
     }
-    void *band;
-    size_t band_bytes;
-    error = hw_probe(request, &reason, &band, &band_bytes);
-    if (error != ESP_OK) {
-        return error;
-    }
-    size_t bpp = request->src.layout.format == ESP_DISPLAY_PRESENT_FORMAT_RGB565 ? 2 : 3;
     (void)present_mutex_take(plugin->gate, UINT32_MAX);
 #if PRESENT_IDF_COLOR_CONVERT_DMA2D_API
     /* esp_async_color_convert synchronizes both source and destination windows
      * before DMA; rebase both pictures to cache-aligned row boundaries. */
-    size_t src_first_row = 0, src_rows = 0;
-    size_t first_row = 0, rows = 0;
-    (void)dma2d_row_window(request->src.pixels, request->src.layout.stride_bytes, request->src.capacity_bytes,
-                           request->src_area.y, request->src_area.height, false, &src_first_row, &src_rows);
-    (void)dma2d_row_window(request->dst.pixels, request->dst.layout.stride_bytes, request->dst.capacity_bytes,
-                           request->dst_y, request->src_area.height, true, &first_row, &rows);
     async_color_convert_request_t op = {
         .src_buffer = (const uint8_t *)request->src.pixels + src_first_row * request->src.layout.stride_bytes,
         .src_stride = request->src.layout.stride_bytes / bpp,
@@ -215,6 +195,16 @@ done:
 #endif
     present_mutex_give(plugin->gate);
     return error;
+}
+static esp_err_t dma2d_probe(void *context, const esp_display_present_copy_request_t *request, esp_display_present_executor_reason_t *reason)
+{
+    (void)context;
+    return dma2d_transfer(NULL, request, reason);
+}
+static esp_err_t dma2d_execute(void *context, const esp_display_present_copy_request_t *request)
+{
+    esp_display_present_executor_reason_t reason;
+    return dma2d_transfer(context, request, &reason);
 }
 static esp_err_t dma2d_destroy(void *context)
 {
