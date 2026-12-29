@@ -111,6 +111,12 @@ typedef struct {
     uint16_t DOD80;             /* 80 % DOD */
     uint16_t DOD90;             /* 90 % DOD */
     uint16_t DOD100;            /* 100 % DOD (empty) */
+
+    /* Optional current thresholds (mA); set to 0 to keep the existing gauge setting */
+    uint16_t taper_current;     /* Charge termination taper current (mA, 0..32767) */
+    uint16_t dsg_current_thresh; /* Discharge detection current threshold (mA, 0..2000) */
+    uint16_t chg_current_thresh; /* Charge detection current threshold (mA, 0..2000) */
+    uint16_t quit_current;      /* Relaxation quit current threshold (mA, 0..1000; < dsg/chg when both set) */
 } parameter_cedv_t;
 
 typedef struct {

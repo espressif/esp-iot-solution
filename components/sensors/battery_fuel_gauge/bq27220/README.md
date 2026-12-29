@@ -79,6 +79,8 @@ bq27220 = bq27220_create(&bq27220_cfg);
 
 During initialization, the driver verifies all non-learned fields in the configured battery profile. It skips CONFIG UPDATE when the stored profile matches, otherwise it writes the required data-memory ranges, waits for gauge reinitialization, verifies the complete profile, and seals the gauge. `bq27220_create()` returns `NULL` if communication, update, or verification fails.
 
+For small-capacity cells where the ROM defaults (`Taper=100 mA`, `Dsg=60 mA`, `Chg=75 mA`, `Quit=40 mA`) exceed the actual charge/discharge currents, set the optional `taper_current`, `dsg_current_thresh`, `chg_current_thresh`, and `quit_current` fields in `parameter_cedv_t`. Leaving any of them at `0` preserves the existing gauge value without extra Data Memory transfers.
+
 Set `skip_profile_init` to `true` to make `bq27220_create()` skip profile verification, security transitions, and Data Memory updates. This fast path only probes the device and leaves its security state unchanged. It is intended for gauges that were already configured or have the required profile in OTP. RAM profile values are lost after a gauge power-on reset.
 
 After fast creation, the profile can be explicitly checked and updated when the application is ready for the potentially blocking operation. It uses the same verification as `bq27220_create()` and skips CONFIG UPDATE when the stored profile already matches:
