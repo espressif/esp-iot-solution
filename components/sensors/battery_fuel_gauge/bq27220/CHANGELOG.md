@@ -1,5 +1,11 @@
 # ChangeLog
 
+## v0.3.0 - 2026-12-29
+
+### Enhancements:
+
+- Add optional current threshold fields (`taper_current`, `dsg_current_thresh`, `chg_current_thresh`, `quit_current`) to `parameter_cedv_t` so small-capacity cells can override the 3000 mAh ROM defaults in the same CONFIG UPDATE pass during `bq27220_create()` or `bq27220_update_profile()`. Zero values preserve existing gauge settings with no extra I2C traffic.
+
 ## v0.2.0 - 2026-11-11
 
 ### Enhancements:

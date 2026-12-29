@@ -273,6 +273,83 @@ TEST_CASE("bq27220 deferred profile update skips matching profile", "[bq27220]")
     test_bq27220_deinit();
 }
 
+TEST_CASE("bq27220 profile update configures optional current thresholds", "[bq27220]")
+{
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_MASTER_SDA_IO,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_io_num = I2C_MASTER_SCL_IO,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = 400 * 1000,
+    };
+    i2c_bus = i2c_bus_create(I2C_NUM_0, &conf);
+    TEST_ASSERT_NOT_NULL(i2c_bus);
+    bq27220_config_t config = {
+        .i2c_bus = i2c_bus,
+        .skip_profile_init = true,
+    };
+    bq27220 = bq27220_create(&config);
+    TEST_ASSERT_NOT_NULL(bq27220);
+
+    // Reject out-of-range thresholds and quit >= dsg/chg before touching the gauge.
+    parameter_cedv_t invalid_cedv = default_cedv;
+    invalid_cedv.dsg_current_thresh = 10;
+    invalid_cedv.quit_current = 10;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bq27220_update_profile(bq27220, &default_config, &invalid_cedv));
+
+    invalid_cedv = default_cedv;
+    invalid_cedv.chg_current_thresh = 10;
+    invalid_cedv.quit_current = 12;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bq27220_update_profile(bq27220, &default_config, &invalid_cedv));
+
+    invalid_cedv = default_cedv;
+    invalid_cedv.dsg_current_thresh = 2001;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bq27220_update_profile(bq27220, &default_config, &invalid_cedv));
+
+    invalid_cedv = default_cedv;
+    invalid_cedv.quit_current = 1001;
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, bq27220_update_profile(bq27220, &default_config, &invalid_cedv));
+
+    // Apply all four optional current thresholds and verify a matching call skips CONFIG UPDATE.
+    parameter_cedv_t custom_cedv = default_cedv;
+    custom_cedv.taper_current = 10;
+    custom_cedv.dsg_current_thresh = 10;
+    custom_cedv.chg_current_thresh = 10;
+    custom_cedv.quit_current = 5;
+    TEST_ASSERT_EQUAL(ESP_OK, bq27220_update_profile(bq27220, &default_config, &custom_cedv));
+
+    profile_update_start_count = 0;
+    previous_log_vprintf = esp_log_set_vprintf(test_log_vprintf);
+    esp_err_t ret = bq27220_update_profile(bq27220, &default_config, &custom_cedv);
+    esp_log_set_vprintf(previous_log_vprintf);
+    TEST_ASSERT_EQUAL(ESP_OK, ret);
+    TEST_ASSERT_EQUAL_UINT32(0, profile_update_start_count);
+
+    // Updating a single optional threshold must preserve the remaining previously programmed values.
+    parameter_cedv_t partial_cedv = default_cedv;
+    partial_cedv.quit_current = 6;
+    TEST_ASSERT_EQUAL(ESP_OK, bq27220_update_profile(bq27220, &default_config, &partial_cedv));
+
+    custom_cedv.quit_current = 6;
+    profile_update_start_count = 0;
+    previous_log_vprintf = esp_log_set_vprintf(test_log_vprintf);
+    ret = bq27220_update_profile(bq27220, &default_config, &custom_cedv);
+    esp_log_set_vprintf(previous_log_vprintf);
+    TEST_ASSERT_EQUAL(ESP_OK, ret);
+    TEST_ASSERT_EQUAL_UINT32(0, profile_update_start_count);
+
+    // Restore ROM default current thresholds before completing the test.
+    parameter_cedv_t rom_default_cedv = default_cedv;
+    rom_default_cedv.taper_current = 100;
+    rom_default_cedv.dsg_current_thresh = 60;
+    rom_default_cedv.chg_current_thresh = 75;
+    rom_default_cedv.quit_current = 40;
+    TEST_ASSERT_EQUAL(ESP_OK, bq27220_update_profile(bq27220, &default_config, &rom_default_cedv));
+
+    test_bq27220_deinit();
+}
+
 TEST_CASE(MANUAL_REBOOT_TEST_NAME, "[bq27220][manual]")
 {
     parameter_cedv_t alternate_cedv = default_cedv;
