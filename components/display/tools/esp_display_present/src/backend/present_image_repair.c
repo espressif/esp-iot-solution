@@ -9,6 +9,13 @@
 #include <string.h>
 #include <assert.h>
 
+/* Only the live prefix is readable. Leave inactive rectangles untouched. */
+static void damage_reset(present_damage_set_t *damage)
+{
+    damage->count = 0;
+    damage->full = false;
+}
+
 /* Overflow leaves the exact rectangles intact for bitmap promotion. */
 static bool damage_try_add(present_damage_set_t *damage, esp_display_present_rect_t a)
 {
@@ -147,7 +154,10 @@ esp_err_t present_image_begin(present_image_builder_t *builder, size_t candidate
     builder->coverage_error = ESP_OK;
     builder->full_covered = false;
     if (builder->workspace) {
-        memset(builder->workspace, 0, sizeof(*builder->workspace));
+        damage_reset(&builder->workspace->writes);
+        damage_reset(&builder->workspace->exact);
+        damage_reset(&builder->workspace->seeded);
+        damage_reset(&builder->workspace->repair);
     }
     builder->rect = builder->offset = builder->repaired_pixels = 0;
     builder->repair_ready = false;
@@ -212,8 +222,7 @@ static void invalidate_repair(present_image_builder_t *builder)
     builder->repair_ready = false;
     builder->repair_mode = PRESENT_REPAIR_TRACK;
     builder->rect = builder->offset = 0;
-    builder->workspace->repair.count = 0;
-    builder->workspace->repair.full = false;
+    damage_reset(&builder->workspace->repair);
 }
 
 esp_err_t present_image_cover(present_image_builder_t *builder, esp_display_present_rect_t area)
@@ -444,8 +453,7 @@ void present_image_prepare_repair(present_image_builder_t *builder, bool direct)
         builder->workspace->repair.full = true;
     } else {
         const present_image_stale_t *stale = &builder->stale[builder->candidate];
-        if ((stale->full || stale->count + builder->workspace->exact.count > PRESENT_MAX_DAMAGE_AREAS) &&
-                prepare_whole_rects(builder, stale)) {
+        if (prepare_whole_rects(builder, stale)) {
             return;
         }
         if (stale->full) {
@@ -557,6 +565,17 @@ static uint32_t coverage_band_end(const present_image_builder_t *builder, uint32
     }
     return limit;
 }
+static uint32_t next_covered_x(const present_damage_set_t *set, uint32_t y, uint32_t x, uint32_t limit)
+{
+    for (size_t i = 0; i < set->count; ++i) {
+        esp_display_present_rect_t a = set->areas[i];
+        if (y >= a.y && y - a.y < a.height && a.x > x && a.x < limit) {
+            limit = a.x;
+        }
+    }
+    return limit;
+}
+
 bool present_image_next_repair(present_image_builder_t *builder, esp_display_present_rect_t *out)
 {
     if (!builder->workspace) {
@@ -618,36 +637,19 @@ bool present_image_next_repair(present_image_builder_t *builder, esp_display_pre
                 continue;
             }
             uint32_t x = a.x + rx;
-            uint32_t end = x + 1;
-            uint32_t limit = a.x + a.width;
-            if (!builder->coverage) {
-                /* Find the next covered interval from rectangle boundaries. */
-                end = limit;
-                for (size_t i = 0; i < builder->workspace->exact.count; ++i) {
-                    esp_display_present_rect_t covered_area = builder->workspace->exact.areas[i];
-                    if (y >= covered_area.y && y - covered_area.y < covered_area.height &&
-                            covered_area.x > x && covered_area.x < end) {
-                        end = covered_area.x;
-                    }
-                }
-                for (size_t i = 0; i < builder->workspace->seeded.count; ++i) {
-                    esp_display_present_rect_t covered_area = builder->workspace->seeded.areas[i];
-                    if (y >= covered_area.y && y - covered_area.y < covered_area.height &&
-                            covered_area.x > x && covered_area.x < end) {
-                        end = covered_area.x;
-                    }
-                }
-            }
-            while (builder->coverage && end < limit) {
+            /* Seeds are separate from the bitmap. Even an all-zero byte
+             * cannot be copied past the first prefilled pixel on this row. */
+            uint32_t limit = next_covered_x(&builder->workspace->seeded, y, x, a.x + a.width);
+            uint32_t end = builder->coverage ? x + 1 : next_covered_x(&builder->workspace->exact, y, x, limit);
+            while (end < limit && builder->coverage) {
                 size_t bit = row_base + end;
-                if (builder->coverage && bit % 8 == 0 && end + 8 <= limit && builder->coverage[bit / 8] == 0x00) {
+                if (bit % 8 == 0 && limit - end >= 8 && builder->coverage[bit / 8] == 0x00) {
                     end += 8;
-                    continue;
-                }
-                if (covered(builder, bit)) {
+                } else if (builder->coverage[bit / 8] & (1u << (bit % 8))) {
                     break;
+                } else {
+                    end++;
                 }
-                end++;
             }
             uint32_t span_w = end - x;
             uint32_t rows = builder->coverage ? 1 : coverage_band_end(builder, y, a.y + a.height) - y;
@@ -722,7 +724,7 @@ esp_err_t present_image_commit(present_image_builder_t *builder)
     for (size_t i = 0; i < builder->history_slots; ++i) {
         present_image_stale_t *stale = &builder->stale[i];
         if (i == builder->candidate) {
-            memset(stale, 0, sizeof(*stale));
+            damage_reset(stale);
             continue;
         }
         if (stale->full) {
@@ -736,14 +738,15 @@ esp_err_t present_image_commit(present_image_builder_t *builder)
         }
         /* Reuse the conservative merge algorithm without widening current
          * frame coverage. Overflow affects this image only. */
-        present_damage_set_t merged = {0};
+        present_damage_set_t merged;
+        damage_reset(&merged);
         for (size_t j = 0; j < stale->count; ++j) {
             damage_add(&merged, stale->areas[j]);
         }
         for (size_t j = 0; j < builder->workspace->writes.count; ++j) {
             damage_add(&merged, builder->workspace->writes.areas[j]);
         }
-        stale->full = merged.full || merged.count > PRESENT_IMAGE_STALE_AREAS;
+        stale->full = merged.full;
         if (stale->full) {
             /* Keep the previous prefix for exactly one generation. */
             continue;

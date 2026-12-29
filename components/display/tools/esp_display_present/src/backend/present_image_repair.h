@@ -13,7 +13,6 @@
 /** @brief Image repair history and slot capacity constants. */
 enum {
     PRESENT_IMAGE_SLOTS = 3,   /**< Maximum tracked image slots. */
-    PRESENT_IMAGE_STALE_AREAS = PRESENT_MAX_DAMAGE_AREAS, /**< Bounded stale regions per physical image. */
 };
 
 /** @brief Bounded damage rectangle set or full-frame flag. */
@@ -32,11 +31,7 @@ enum {
 };
 
 /** @brief Missing regions for one image. On overflow, count retains the prefix for one frame. */
-typedef struct {
-    esp_display_present_rect_t areas[PRESENT_IMAGE_STALE_AREAS];
-    size_t count;
-    bool full;
-} present_image_stale_t;
+typedef present_damage_set_t present_image_stale_t;
 
 /** @brief Region-only scratch state; absent for the FULL render contract. */
 typedef struct {

@@ -195,7 +195,7 @@ static void repair_fragmentation(void)
     }
     present_image_deinit(&image);
 }
-static void reopen_rectangle_repair(void)
+static void reopen_rectangle_repair(unsigned writes)
 {
     present_image_builder_t image;
     assert(present_image_init(&image, 64, 2, 2) == ESP_OK);
@@ -208,7 +208,7 @@ static void reopen_rectangle_repair(void)
     assert(present_image_cover(&image, rect(63, 0, 1, 1)) == ESP_OK);
     assert(present_image_commit(&image) == ESP_OK);
     assert(present_image_begin(&image, 0, 1) == ESP_OK);
-    for (unsigned x = 0; x < 62; x += 2) {
+    for (unsigned x = 0; x < 2 * writes; x += 2) {
         assert(present_image_cover(&image, rect(x, 1, 1, 1)) == ESP_OK);
     }
     present_image_prepare_repair(&image, false);
@@ -435,13 +435,16 @@ static void seeded_bitmap_band(void)
     }
     assert(b.coverage);
     assert(present_image_seed(&b, rect(0, 4, W, 1)) == ESP_OK);
+    /* An all-zero coverage byte can contain a separately seeded subrange. */
+    assert(present_image_seed(&b, rect(74, 0, 4, 1)) == ESP_OK);
     present_image_prepare_repair(&b, false);
     esp_display_present_rect_t area;
     while (present_image_next_repair(&b, &area)) {
         assert(area.y > 4 || area.y + area.height <= 4);
+        assert(area.y || area.x >= 78 || area.x + area.width <= 74);
         assert(present_image_mark_repaired(&b, &area) == ESP_OK);
     }
-    assert(b.repaired_pixels == W * H - W - (PRESENT_MAX_DAMAGE_AREAS + 1));
+    assert(b.repaired_pixels == W * H - W - 4 - (PRESENT_MAX_DAMAGE_AREAS + 1));
     present_image_cancel(&b);
     present_image_deinit(&b);
 }
@@ -647,7 +650,8 @@ int main(void)
     te_sync_coverage_oom();
     rectangle_reference();
     repair_fragmentation();
-    reopen_rectangle_repair();
+    reopen_rectangle_repair(1);
+    reopen_rectangle_repair(31);
     reopen_column_repair();
     band_reference();
     mid_repair_bitmap_fallback();
