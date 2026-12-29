@@ -2,6 +2,7 @@
 
 ## 2.1.1
 
+- Honor the preferred tile budget for internal RGB888 partial framebuffers.
 - Skip prefilled spans during bitmap repair, including partial bytes.
 - Reuse rectangle storage and handle disjoint updates directly.
 

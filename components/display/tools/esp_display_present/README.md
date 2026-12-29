@@ -102,9 +102,11 @@ Other pixel requests run in the background. FULL also has an inline CPU path
 for 180° full-frame conversion. A backend task does not imply every pixel
 operation is asynchronous; having no background task does not make DMA synchronous.
 
-For partial RGB565 framebuffers with internal draw buffers, set
-`CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES=49152` to try 30 rows
-at 800 pixels or 24 at 1024. The default is off. Set `drawbuf.lines=0`
+For partial framebuffers with internal draw buffers, set
+`CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES` to try larger tiles.
+At 800 pixels wide, 49152 bytes fits 30 RGB565 rows. For RGB888, 40960
+bytes selects 16 rows so each tile ends on a 64-byte boundary.
+The default is off. Set `drawbuf.lines=0`
 and keep the preferred target above the default tile budget. The planner
 checks for a contiguous tile and 64 KiB of remaining internal DMA memory
 per buffer. This is an estimate at creation, not a reservation. On out of

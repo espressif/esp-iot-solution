@@ -79,9 +79,10 @@ config ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES
     default 0
     help
         Zero keeps the default tile size. With automatic rows and internal
-        RGB565 partial framebuffer tiles, try this larger target only when
-        internal DMA memory permits. For example, 49152 gives 30 rows at
-        width 800 or 24 at width 1024. On allocation failure, retry the
+        partial framebuffer tiles, try this larger target only when internal
+        DMA memory permits. At width 800, 49152 gives 30 RGB565 rows.
+        RGB888 prefers a multiple of 64 bytes (40960 gives 16 rows at
+        width 800). On allocation failure, retry the
         default rows before reducing an automatic buffer count.
 
 config ESP_DISPLAY_PRESENT_IO_STAGING_SLOT_BYTES

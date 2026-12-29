@@ -600,7 +600,9 @@ static void check_tile_rows(esp_display_presenter_config_t input, size_t expecte
     void *buffers[2];
     size_t actual, bytes;
     OK(esp_display_present_engine_get_draw_buffers(present_resources_presenter(resources), buffers, 2, &actual, &bytes));
-    assert(actual == count && bytes == input.width * 2 * expected_rows);
+    size_t bpp = input.pixel_format == ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB888 ? 3 : 2;
+    assert(actual == count && bytes == input.width * bpp * expected_rows);
+    assert(status.plan.tiles.bytes_each >= bytes && status.plan.tiles.bytes_each % 64 == 0);
     OK(present_resources_destroy(resources, 1000));
 }
 
@@ -611,7 +613,7 @@ static void fb_tile_growth(void)
     panel.physical_width = 16;
     for (unsigned i = 0; i < 3; ++i) {
         free(panel.buffers[i]);
-        panel.buffers[i] = aligned_alloc(64, 128);
+        panel.buffers[i] = aligned_alloc(64, 256);
         assert(panel.buffers[i]);
     }
     esp_display_presenter_config_t input = config(&panel, false);
@@ -637,6 +639,26 @@ static void fb_tile_growth(void)
     check_tile_rows(input, 3, 2);
     input.target.drawbuf.lines = 0;
     input.target.drawbuf.in_psram = true;
+    check_tile_rows(input, 2, 2);
+
+    /* Five 48-byte rows fit the budget, four end on a cache line. */
+    panel.physical_height = input.height = 5;
+    input.target.drawbuf.in_psram = false;
+    input.pixel_format = ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB888;
+    input.target.hw.input_pixel_format = input.pixel_format;
+    check_tile_rows(input, 4, 2);
+    largest_internal_dma_block = 128;
+    check_tile_rows(input, 1, 2);
+    largest_internal_dma_block = SIZE_MAX;
+    allocation_limit = 128;
+    check_tile_rows(input, 1, 2);
+    assert(rejected);
+    allocation_limit = SIZE_MAX;
+    /* A short frame keeps all three rows (144 bytes) in one padded tile. */
+    panel.physical_height = input.height = 3;
+    check_tile_rows(input, 3, 2);
+    panel.physical_height = input.height = 5;
+    input.target.drawbuf.lines = 2;
     check_tile_rows(input, 2, 2);
     free_panel(&panel);
     largest_internal_dma_block = SIZE_MAX;
