@@ -240,6 +240,20 @@ Choose the configuration macro based on your display interface:
 - SPI/I2C/I80/QSPI are collectively called "OTHER" interfaces in the adapter and support `NONE` and GPIO-based `TE_SYNC`
 - MONO (Monochrome) interface supports I1 horizontal tiled (HTILED) and vertical tiled (VTILED) layouts, and **supports rotation**
 
+**RGB565 byte order (LVGL 9)**
+
+The adapter swaps RGB565 bytes by default on SPI, I2C, I80 and QSPI displays. Keep the default for an 8-bit I80 panel that expects the high byte first. If a 16-bit I80 panel accepts native RGB565 words, or the panel IO already swaps the bytes, set this before registering the display:
+
+```c
+disp_cfg.profile.disable_rgb565_swap = true;
+```
+
+Check the panel's byte order with red, green and blue bars. Bus width alone does not determine byte order. LVGL 8 still uses `LV_COLOR_16_SWAP`.
+
+When upgrading to 0.8.1, rebuild components that use the display profile. Use a default configuration macro or zero-initialize custom profiles before setting their fields.
+
+**No TE pin?** Use a non-TE configuration from the table above. Setting `gpio_num = -1` does not switch a TE configuration to `NONE`.
+
 #### Computing Frame Buffer Count
 
 For RGB/MIPI DSI, compute required frame buffers early before hardware initialization:

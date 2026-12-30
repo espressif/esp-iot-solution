@@ -235,6 +235,20 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 - SPI/I2C/I80/QSPI 等接口在适配器中统称为 "OTHER" 接口，支持 `NONE` 和基于 GPIO 的 `TE_SYNC`
 - MONO（单色显示）接口支持 I1 水平平铺 (HTILED) 和垂直平铺 (VTILED) 两种布局，且**支持旋转**
 
+**RGB565 字节序（LVGL 9）**
+
+适配器默认对 SPI、I2C、I80 和 QSPI 屏交换 RGB565 的高低字节。8 位 I80 屏若要求先发高字节，保留默认配置即可。若 16 位 I80 屏直接接收原生 RGB565 数据，或面板 IO 已完成字节交换，请在注册显示设备前设置以下字段。
+
+```c
+disp_cfg.profile.disable_rgb565_swap = true;
+```
+
+仅凭总线位宽无法确定字节序，建议用红、绿、蓝色条核对。LVGL 8 仍使用 `LV_COLOR_16_SWAP`。
+
+升级到 0.8.1 时，请重新编译使用显示配置结构体的组件。建议使用默认配置宏，自定义配置请先清零再逐项赋值。
+
+**没有 TE 引脚时**，请选用上表中不带 TE 的配置宏。将 `gpio_num` 设为 `-1` 不会自动把 TE 模式切换为 `NONE`。
+
 #### 计算帧缓冲数量
 
 在 RGB/MIPI DSI 初始化前，需要计算所需的帧缓冲数量：

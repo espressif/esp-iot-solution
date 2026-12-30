@@ -2,8 +2,9 @@
 
 ## v0.8.1 (2026-12-30)
 
+* Allow disabling RGB565 byte swapping per display in LVGL 9.
 * Fix CPU readings in the LVGL benchmark and common demo.
-* Document native PPA setup with esp_lv_decoder 0.5.2 or later.
+* Clarify I80, TE and native PPA configuration.
 
 ## v0.8.0~1 (2026-12-07)
 

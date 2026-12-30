@@ -102,7 +102,7 @@ typedef enum {
  * is the recommended high-performance mode: LVGL rendering may continue while
  * the worker transfers a coherent frame after TE.
  *
- * @note Set gpio_num to -1 to disable TE synchronization
+ * @note TE_SYNC requires a valid GPIO. For panels without TE, use a non-TE display configuration.
  * @note Set time_tvdl_ms/time_tvdh_ms to 0 to use defaults
  * @note Set refresh_window_percent to 0 to use default (66%)
  * @note Disabling bounce_buffer_enabled submits the complete staging frame in one
@@ -116,7 +116,7 @@ typedef enum {
  *       Draw errors drain the configured panel IO; custom drivers must use that IO.
  */
 typedef struct {
-    int gpio_num;                   /*!< TE GPIO number (-1 to disable) */
+    int gpio_num;                   /*!< TE GPIO number (-1 when TE is not used) */
     uint32_t time_tvdl_ms;          /*!< Panel refresh window (Tvdl), 0 for default (13ms) */
     uint32_t time_tvdh_ms;          /*!< Panel idle window (Tvdh), 0 for default (1ms) */
     uint32_t bus_freq_hz;           /*!< LCD bus frequency (Hz) for auto-calculation */
@@ -152,6 +152,7 @@ typedef struct {
     bool enable_ppa_accel;                  /*!< Enable PPA drawing for this display; rotation is independent */
     bool require_double_buffer;             /*!< Require double buffering */
     esp_lv_adapter_mono_layout_t mono_layout;      /*!< Monochrome layout selection */
+    bool disable_rgb565_swap;              /*!< LVGL 9 OTHER panels: send RGB565 in native byte order instead of swapping bytes */
 } esp_lv_adapter_display_profile_t;
 
 /**
@@ -176,7 +177,8 @@ typedef struct {
     .use_psram             = false,                                                       \
     .enable_ppa_accel      = false,                                                       \
     .require_double_buffer = false,                                                       \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                             \
+    .disable_rgb565_swap   = false
 
 /* RGB interface default configuration */
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_RGB_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation)  \
@@ -186,7 +188,8 @@ typedef struct {
     .use_psram             = false,                                                       \
     .enable_ppa_accel      = false,                                                       \
     .require_double_buffer = false,                                                       \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                             \
+    .disable_rgb565_swap   = false
 
 /* SPI/I2C and other interfaces default configuration with PSRAM*/
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_BASE_CONFIG(_hor_res, _ver_res, _rotation)     \
@@ -200,12 +203,14 @@ typedef struct {
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation)    \
     ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_BASE_CONFIG(_hor_res, _ver_res, _rotation),          \
     .require_double_buffer = true,                                                                     \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                                          \
+    .disable_rgb565_swap   = false
 
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation) \
     ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_BASE_CONFIG(_hor_res, _ver_res, _rotation),          \
     .require_double_buffer = false,                                                                    \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                                          \
+    .disable_rgb565_swap   = false
 
 /* SPI/I2C and other interfaces default configuration without PSRAM*/
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITHOUT_PSRAM_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation) \
@@ -215,7 +220,8 @@ typedef struct {
     .use_psram             = false,                                                                    \
     .enable_ppa_accel      = false,                                                                    \
     .require_double_buffer = false,                                                                    \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                                          \
+    .disable_rgb565_swap   = false
 
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_MONO_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation, _mono_layout) \
     .interface             = ESP_LV_ADAPTER_PANEL_IF_OTHER,                                            \
@@ -224,7 +230,8 @@ typedef struct {
     .use_psram             = false,                                                                    \
     .enable_ppa_accel      = false,                                                                    \
     .require_double_buffer = false,                                                                    \
-    .mono_layout           = (_mono_layout)
+    .mono_layout           = (_mono_layout),                                                           \
+    .disable_rgb565_swap   = false
 
 /**
  * @brief Display configuration structure
