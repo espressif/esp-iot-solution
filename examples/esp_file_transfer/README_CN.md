@@ -217,7 +217,7 @@ receiver 不需要 `receive` 命令。收到 metadata 后，接收状态机会�
 
 ## 使用 Android App 调试 `receiver_demo`
 
-`receiver_demo` 以 `ESP-File-Transfer` 广播并通过 BLE 接收文件。也可以使用 [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) 在 Android 12 及以上手机上代替 `sender_demo` 开发板调试。从 [v0.0.1 发布页](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.0.1)安装 [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.0.1/app-debug.apk)，授予蓝牙权限并启动 `receiver_demo`。在 App 中打开 **GMP File Transfer → Scan & Connect**，连接 `ESP-File-Transfer`，再到 **Transfer** 中选择文件并点击 **Send File**。
+`receiver_demo` 以 `ESP-File-Transfer` 广播并通过 BLE 接收文件。也可以使用 [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) 在 Android 12 及以上手机上代替 `sender_demo` 开发板调试。从 [v0.1.0 发布页](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.1.0)安装 [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.1.0/app-debug.apk)，授予蓝牙权限并启动 `receiver_demo`。在 App 中打开 **GMP File Transfer → Scan & Connect**，连接 `ESP-File-Transfer`，再到 **Transfer** 中选择文件并点击 **Send File**。
 
 主界面用于进入文件传输程序；**Scan & Connect** 用于查找接收端，**Transfer** 用于选择待发送文件。截图展示的是未连接状态，连接后才能发送。
 

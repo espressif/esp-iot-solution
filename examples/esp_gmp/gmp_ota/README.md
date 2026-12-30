@@ -40,7 +40,7 @@ idf.py build flash monitor
 
 The server advertises as `ESP-GMP-OTA` and receives firmware over BLE. Keep the uploaded image within the OTA slot size described above.
 
-You can use the [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) to debug `ble_gmp_ota_server` from an Android 12 or newer phone instead of using the example client board. Install [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.0.1/app-debug.apk) from the [v0.0.1 release](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.0.1), grant Bluetooth permissions, and start the server. Open **GMP OTA → Scan & Connect**, connect to `ESP-GMP-OTA`, then select a firmware `.bin` file and tap **Start GMP OTA Update**.
+You can use the [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) to debug `ble_gmp_ota_server` from an Android 12 or newer phone instead of using the example client board. Install [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.1.0/app-debug.apk) from the [v0.1.0 release](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.1.0), grant Bluetooth permissions, and start the server. Open **GMP OTA → Scan & Connect**, connect to `ESP-GMP-OTA`, then select a firmware `.bin` file and tap **Start GMP OTA Update**.
 
 Select **GMP OTA** on the launcher. **Scan & Connect** finds the server, and the **GMP OTA** page selects the firmware binary to upload. The screenshots show the disconnected state, not an OTA in progress.
 

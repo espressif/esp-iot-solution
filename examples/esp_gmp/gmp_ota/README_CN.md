@@ -38,7 +38,7 @@ idf.py build flash monitor
 
 Server 以 `ESP-GMP-OTA` 广播并通过 BLE 接收固件。待上传镜像不得超过上文说明的 OTA 槽容量。
 
-也可以使用 [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) 在 Android 12 及以上手机上代替示例 Client 开发板调试 `ble_gmp_ota_server`。从 [v0.0.1 发布页](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.0.1)安装 [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.0.1/app-debug.apk)，授予蓝牙权限并启动 Server。在 App 中打开 **GMP OTA → Scan & Connect**，连接 `ESP-GMP-OTA`，再选择固件 `.bin` 文件并点击 **Start GMP OTA Update**。
+也可以使用 [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) 在 Android 12 及以上手机上代替示例 Client 开发板调试 `ble_gmp_ota_server`。从 [v0.1.0 发布页](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.1.0)安装 [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.1.0/app-debug.apk)，授予蓝牙权限并启动 Server。在 App 中打开 **GMP OTA → Scan & Connect**，连接 `ESP-GMP-OTA`，再选择固件 `.bin` 文件并点击 **Start GMP OTA Update**。
 
 在主界面选择 **GMP OTA**；**Scan & Connect** 用于查找 Server，**GMP OTA** 页面用于选择待上传的固件文件。截图展示的是未连接状态，并非正在升级。
 

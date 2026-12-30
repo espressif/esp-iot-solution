@@ -207,7 +207,7 @@ application while preserving `/fatfs`.
 
 ## Debug `receiver_demo` with an Android app
 
-`receiver_demo` advertises as `ESP-File-Transfer` and receives files over BLE. You can also use the [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) to debug it from an Android 12 or newer phone instead of using a `sender_demo` board. Install [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.0.1/app-debug.apk) from the [v0.0.1 release](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.0.1), grant Bluetooth permissions, and start `receiver_demo`. In the app, open **GMP File Transfer → Scan & Connect**, connect to `ESP-File-Transfer`, then select a file in **Transfer** and tap **Send File**.
+`receiver_demo` advertises as `ESP-File-Transfer` and receives files over BLE. You can also use the [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) to debug it from an Android 12 or newer phone instead of using a `sender_demo` board. Install [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.1.0/app-debug.apk) from the [v0.1.0 release](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.1.0), grant Bluetooth permissions, and start `receiver_demo`. In the app, open **GMP File Transfer → Scan & Connect**, connect to `ESP-File-Transfer`, then select a file in **Transfer** and tap **Send File**.
 
 The launcher opens the file-transfer tool. **Scan & Connect** finds the receiver, and **Transfer** selects the file to send. The screenshots show the disconnected state; sending becomes available after connection.
 

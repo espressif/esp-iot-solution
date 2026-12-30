@@ -63,7 +63,7 @@ idf.py monitor
    - Receive data from the client and log its size
    - Continuously send a fixed-size test buffer (`SPP_TEST_TRANSFER_SIZE`, ~4.3 KB) whenever its send session is idle
 
-You can use the [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) on Android 12 or newer to debug `ble_spp_server`. Install [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.0.1/app-debug.apk) from the [v0.0.1 release](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.0.1) and grant Bluetooth permissions. Open **Flux Data Transfer → Scan & Connect**, connect to `ble-spp-server`, then use **Transfer** to send text or a sample payload and **Logs** to inspect messages.
+You can use the [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) on Android 12 or newer to debug `ble_spp_server`. Install [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.1.0/app-debug.apk) from the [v0.1.0 release](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.1.0) and grant Bluetooth permissions. Open **Flux Data Transfer → Scan & Connect**, connect to `ble-spp-server`, then use **Transfer** to send text or a sample payload and **Logs** to inspect messages.
 
 Select **Flux Data Transfer** on the launcher. **Scan & Connect** finds the server; the Flux service filter is optional. **Transfer** offers sample payload sizes and a text field. The screenshots show the disconnected state, so the send controls are disabled.
 
