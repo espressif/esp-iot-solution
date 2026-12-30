@@ -11,5 +11,5 @@ sbom:
 dependencies:
   idf: ">=4.3"
   ble_conn_mgr:
-    version: "~1.*"
+    version: ">=1.0.0,<3.0.0"
     override_path: "../../../ble_conn_mgr"
