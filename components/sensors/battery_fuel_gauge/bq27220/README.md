@@ -79,7 +79,28 @@ bq27220 = bq27220_create(&bq27220_cfg);
 
 During initialization, the driver verifies all non-learned fields in the configured battery profile. It skips CONFIG UPDATE when the stored profile matches, otherwise it writes the required data-memory ranges, waits for gauge reinitialization, verifies the complete profile, and seals the gauge. `bq27220_create()` returns `NULL` if communication, update, or verification fails.
 
-For small-capacity cells where the ROM defaults (`Taper=100 mA`, `Dsg=60 mA`, `Chg=75 mA`, `Quit=40 mA`) exceed the actual charge/discharge currents, set the optional `taper_current`, `dsg_current_thresh`, `chg_current_thresh`, and `quit_current` fields in `parameter_cedv_t`. Leaving any of them at `0` preserves the existing gauge value without extra Data Memory transfers.
+To override additional Data Memory parameters in the same CONFIG UPDATE pass—such as small-capacity cell current thresholds or `SYSDWN` thresholds—pass named `BQ_DM_*` IDs from `bq27220_dm.h` via `extra_dm_params` and `extra_dm_param_count` on `bq27220_config_t`, or call `bq27220_update_profile_with_dm()`. Addresses, byte widths, and type ranges are resolved automatically from the TRM Data Memory table, and consecutive entries with contiguous ascending addresses are coalesced into a single transfer up to 32 bytes. Keep chip-level constraints consistent when overriding related registers (for example, `quit_current < dsg/chg` and `SysDown Clear > SysDown Set`):
+
+``` c
+static const bq27220_dm_param_t extra_dm[] = {
+    { BQ_DM_TAPER_CURRENT,                 10   },
+    { BQ_DM_DISCHARGE_DETECTION_THRESHOLD, 10   },
+    { BQ_DM_CHARGE_DETECTION_THRESHOLD,    10   },
+    { BQ_DM_QUIT_CURRENT,                  5    },
+    { BQ_DM_SYSDOWN_SET_VOLT_THRESHOLD,    3300 },
+    { BQ_DM_SYSDOWN_SET_VOLT_TIME,         2    },
+    { BQ_DM_SYSDOWN_CLEAR_VOLT_THRESHOLD,  3400 },
+};
+
+bq27220_config_t bq27220_cfg = {
+    .i2c_bus = i2c_bus,
+    .cfg = &default_config,
+    .cedv = &default_cedv,
+    .extra_dm_params = extra_dm,
+    .extra_dm_param_count = sizeof(extra_dm) / sizeof(extra_dm[0]),
+};
+bq27220 = bq27220_create(&bq27220_cfg);
+```
 
 Set `skip_profile_init` to `true` to make `bq27220_create()` skip profile verification, security transitions, and Data Memory updates. This fast path only probes the device and leaves its security state unchanged. It is intended for gauges that were already configured or have the required profile in OTP. RAM profile values are lost after a gauge power-on reset.
 

@@ -291,11 +291,7 @@ static esp_err_t bq27220_enter_full_access(bq27220_handle_t bq_handle)
     return ret == ESP_OK ? ESP_OK : ESP_FAIL;
 }
 
-#define BQ27220_PROFILE_BASE_FIELD_COUNT 26
-#define BQ27220_PROFILE_MAX_FIELD_COUNT (BQ27220_PROFILE_BASE_FIELD_COUNT + 4)
-#define BQ27220_TAPER_CURRENT_MAX_MA 32767u
-#define BQ27220_DSG_CHG_THRESH_MAX_MA 2000u
-#define BQ27220_QUIT_CURRENT_MAX_MA 1000u
+#define BQ27220_PROFILE_FIELD_COUNT 26
 
 static const bq27220_profile_block_desc_t s_profile_read_blocks[] = {
     {.first_field = BQ_DM_SELF_DISCHARGE_RATE, .size = 7},
@@ -313,28 +309,90 @@ static const bq27220_profile_block_desc_t s_profile_write_blocks[] = {
     {.first_field = BQ_DM_VOLTAGE_0_DOD, .size = 22},
 };
 
-#define BQ27220_PROFILE_BASE_READ_BLOCK_COUNT BQ27220_ARRAY_SIZE(s_profile_read_blocks)
-#define BQ27220_PROFILE_MAX_READ_BLOCK_COUNT (BQ27220_PROFILE_BASE_READ_BLOCK_COUNT + 2)
-#define BQ27220_PROFILE_BASE_WRITE_BLOCK_COUNT BQ27220_ARRAY_SIZE(s_profile_write_blocks)
-#define BQ27220_PROFILE_MAX_WRITE_BLOCK_COUNT (BQ27220_PROFILE_BASE_WRITE_BLOCK_COUNT + 4)
+#define BQ27220_PROFILE_READ_BLOCK_COUNT BQ27220_ARRAY_SIZE(s_profile_read_blocks)
+#define BQ27220_PROFILE_WRITE_BLOCK_COUNT BQ27220_ARRAY_SIZE(s_profile_write_blocks)
 
-static esp_err_t bq27220_validate_current_thresholds(const parameter_cedv_t *cedv)
+static bool bq27220_ranges_overlap(uint32_t start_a, uint32_t size_a, uint32_t start_b, uint32_t size_b)
 {
-    ESP_RETURN_ON_FALSE(cedv->taper_current <= BQ27220_TAPER_CURRENT_MAX_MA, ESP_ERR_INVALID_ARG, TAG,
-                        "taper_current %u exceeds max %u mA", cedv->taper_current, BQ27220_TAPER_CURRENT_MAX_MA);
-    ESP_RETURN_ON_FALSE(cedv->dsg_current_thresh <= BQ27220_DSG_CHG_THRESH_MAX_MA, ESP_ERR_INVALID_ARG, TAG,
-                        "dsg_current_thresh %u exceeds max %u mA", cedv->dsg_current_thresh, BQ27220_DSG_CHG_THRESH_MAX_MA);
-    ESP_RETURN_ON_FALSE(cedv->chg_current_thresh <= BQ27220_DSG_CHG_THRESH_MAX_MA, ESP_ERR_INVALID_ARG, TAG,
-                        "chg_current_thresh %u exceeds max %u mA", cedv->chg_current_thresh, BQ27220_DSG_CHG_THRESH_MAX_MA);
-    ESP_RETURN_ON_FALSE(cedv->quit_current <= BQ27220_QUIT_CURRENT_MAX_MA, ESP_ERR_INVALID_ARG, TAG,
-                        "quit_current %u exceeds max %u mA", cedv->quit_current, BQ27220_QUIT_CURRENT_MAX_MA);
-    ESP_RETURN_ON_FALSE(cedv->quit_current == 0 || cedv->dsg_current_thresh == 0 || cedv->quit_current < cedv->dsg_current_thresh,
-                        ESP_ERR_INVALID_ARG, TAG, "quit_current (%u) must be < dsg_current_thresh (%u)",
-                        cedv->quit_current, cedv->dsg_current_thresh);
-    ESP_RETURN_ON_FALSE(cedv->quit_current == 0 || cedv->chg_current_thresh == 0 || cedv->quit_current < cedv->chg_current_thresh,
-                        ESP_ERR_INVALID_ARG, TAG, "quit_current (%u) must be < chg_current_thresh (%u)",
-                        cedv->quit_current, cedv->chg_current_thresh);
+    return start_a < start_b + size_b && start_b < start_a + size_a;
+}
+
+static esp_err_t bq27220_encode_dm_param(const bq27220_dm_param_t *param, uint16_t *address, uint8_t *size, uint8_t out[4])
+{
+    ESP_RETURN_ON_FALSE((unsigned)param->id < BQ_DM_COUNT, ESP_ERR_INVALID_ARG, TAG,
+                        "Invalid Data Memory parameter id %d", (int)param->id);
+    const bq27220_data_memory_entry_t *entry = &bq27220_dm_table[param->id];
+    const int32_t value = param->value;
+    if (strcmp(entry->type, "I1") == 0) {
+        ESP_RETURN_ON_FALSE(value >= INT8_MIN && value <= INT8_MAX, ESP_ERR_INVALID_ARG, TAG,
+                            "DM id=%u (0x%04x) I1 value %" PRId32 " out of range", (unsigned)param->id, entry->address, value);
+        out[0] = (uint8_t)value;
+        *size = 1;
+    } else if (strcmp(entry->type, "U1") == 0 || strcmp(entry->type, "H1") == 0) {
+        ESP_RETURN_ON_FALSE(value >= 0 && value <= UINT8_MAX, ESP_ERR_INVALID_ARG, TAG,
+                            "DM id=%u (0x%04x) %s value %" PRId32 " out of range", (unsigned)param->id, entry->address, entry->type, value);
+        out[0] = (uint8_t)value;
+        *size = 1;
+    } else if (strcmp(entry->type, "I2") == 0) {
+        ESP_RETURN_ON_FALSE(value >= INT16_MIN && value <= INT16_MAX, ESP_ERR_INVALID_ARG, TAG,
+                            "DM id=%u (0x%04x) I2 value %" PRId32 " out of range", (unsigned)param->id, entry->address, value);
+        const uint16_t raw = (uint16_t)value;
+        out[0] = (uint8_t)(raw >> 8);
+        out[1] = (uint8_t)raw;
+        *size = 2;
+    } else if (strcmp(entry->type, "U2") == 0 || strcmp(entry->type, "H2") == 0) {
+        ESP_RETURN_ON_FALSE(value >= 0 && value <= UINT16_MAX, ESP_ERR_INVALID_ARG, TAG,
+                            "DM id=%u (0x%04x) %s value %" PRId32 " out of range", (unsigned)param->id, entry->address, entry->type, value);
+        const uint16_t raw = (uint16_t)value;
+        out[0] = (uint8_t)(raw >> 8);
+        out[1] = (uint8_t)raw;
+        *size = 2;
+    } else if (strcmp(entry->type, "F4") == 0) {
+        const uint32_t raw = (uint32_t)value;
+        out[0] = (uint8_t)(raw >> 24);
+        out[1] = (uint8_t)(raw >> 16);
+        out[2] = (uint8_t)(raw >> 8);
+        out[3] = (uint8_t)raw;
+        *size = 4;
+    } else {
+        ESP_LOGE(TAG, "Unsupported Data Memory type %s for id=%u", entry->type, (unsigned)param->id);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    *address = entry->address;
     return ESP_OK;
+}
+
+/* Coalesce contiguous extra DM entries into one block up to BQ27220_DM_BLOCK_MAX_SIZE. */
+static bool bq27220_next_extra_dm_block(const bq27220_dm_param_t *params, size_t count, size_t *index,
+                                        bq27220_profile_block_t *block)
+{
+    if (*index >= count) {
+        return false;
+    }
+    uint16_t address = 0;
+    uint8_t size = 0;
+    uint8_t encoded[4];
+    if (bq27220_encode_dm_param(&params[*index], &address, &size, encoded) != ESP_OK) {
+        return false;
+    }
+    block->address = address;
+    block->size = size;
+    memcpy(block->data, encoded, size);
+    ++(*index);
+
+    while (*index < count) {
+        if (bq27220_encode_dm_param(&params[*index], &address, &size, encoded) != ESP_OK) {
+            return false;
+        }
+        if ((uint32_t)address != (uint32_t)block->address + block->size ||
+                (size_t)block->size + size > BQ27220_DM_BLOCK_MAX_SIZE) {
+            break;
+        }
+        memcpy(&block->data[block->size], encoded, size);
+        block->size += size;
+        ++(*index);
+    }
+    return true;
 }
 
 static void bq27220_init_profile_blocks(bq27220_profile_block_t *blocks, const bq27220_profile_block_desc_t *descs,
@@ -348,69 +406,11 @@ static void bq27220_init_profile_blocks(bq27220_profile_block_t *blocks, const b
     }
 }
 
-static size_t bq27220_build_read_blocks(const parameter_cedv_t *cedv,
-                                        bq27220_profile_block_t blocks[BQ27220_PROFILE_MAX_READ_BLOCK_COUNT])
+static esp_err_t bq27220_read_profile_blocks(bq27220_handle_t handle,
+                                             bq27220_profile_block_t blocks[BQ27220_PROFILE_READ_BLOCK_COUNT])
 {
-    bq27220_init_profile_blocks(blocks, s_profile_read_blocks, BQ27220_PROFILE_BASE_READ_BLOCK_COUNT);
-    size_t count = BQ27220_PROFILE_BASE_READ_BLOCK_COUNT;
-    if (cedv->taper_current > 0) {
-        blocks[count++] = (bq27220_profile_block_t) {
-            .address = bq27220_dm_table[BQ_DM_TAPER_CURRENT].address,
-            .size = 2,
-        };
-    }
-    if (cedv->dsg_current_thresh > 0 || cedv->chg_current_thresh > 0 || cedv->quit_current > 0) {
-        blocks[count++] = (bq27220_profile_block_t) {
-            .address = bq27220_dm_table[BQ_DM_DISCHARGE_DETECTION_THRESHOLD].address,
-            .size = 6,
-        };
-    }
-    return count;
-}
-
-static size_t bq27220_build_write_blocks(const parameter_cedv_t *cedv,
-                                         bq27220_profile_block_t blocks[BQ27220_PROFILE_MAX_WRITE_BLOCK_COUNT])
-{
-    bq27220_init_profile_blocks(blocks, s_profile_write_blocks, BQ27220_PROFILE_BASE_WRITE_BLOCK_COUNT);
-    size_t count = BQ27220_PROFILE_BASE_WRITE_BLOCK_COUNT;
-    if (cedv->taper_current > 0) {
-        blocks[count++] = (bq27220_profile_block_t) {
-            .address = bq27220_dm_table[BQ_DM_TAPER_CURRENT].address,
-            .size = 2,
-        };
-    }
-    /* Coalesce 0x9228..0x922D when all three thresholds are set; otherwise write individual 2-byte fields. */
-    if (cedv->dsg_current_thresh > 0 && cedv->chg_current_thresh > 0 && cedv->quit_current > 0) {
-        blocks[count++] = (bq27220_profile_block_t) {
-            .address = bq27220_dm_table[BQ_DM_DISCHARGE_DETECTION_THRESHOLD].address,
-            .size = 6,
-        };
-    } else {
-        if (cedv->dsg_current_thresh > 0) {
-            blocks[count++] = (bq27220_profile_block_t) {
-                .address = bq27220_dm_table[BQ_DM_DISCHARGE_DETECTION_THRESHOLD].address,
-                .size = 2,
-            };
-        }
-        if (cedv->chg_current_thresh > 0) {
-            blocks[count++] = (bq27220_profile_block_t) {
-                .address = bq27220_dm_table[BQ_DM_CHARGE_DETECTION_THRESHOLD].address,
-                .size = 2,
-            };
-        }
-        if (cedv->quit_current > 0) {
-            blocks[count++] = (bq27220_profile_block_t) {
-                .address = bq27220_dm_table[BQ_DM_QUIT_CURRENT].address,
-                .size = 2,
-            };
-        }
-    }
-    return count;
-}
-
-static esp_err_t bq27220_read_profile_blocks(bq27220_handle_t handle, bq27220_profile_block_t *blocks, size_t block_count)
-{
-    for (size_t i = 0; i < block_count; ++i) {
+    bq27220_init_profile_blocks(blocks, s_profile_read_blocks, BQ27220_PROFILE_READ_BLOCK_COUNT);
+    for (size_t i = 0; i < BQ27220_PROFILE_READ_BLOCK_COUNT; ++i) {
         esp_err_t ret = bq27220_read_dm_block(handle, blocks[i].address, blocks[i].data, blocks[i].size);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Profile block read failed at 0x%04x: %s", blocks[i].address, esp_err_to_name(ret));
@@ -432,22 +432,22 @@ static bq27220_profile_block_t *bq27220_find_profile_block(bq27220_profile_block
     return NULL;
 }
 
-static esp_err_t bq27220_get_block_field(bq27220_profile_block_t *blocks, size_t block_count,
+static esp_err_t bq27220_get_block_field(bq27220_profile_block_t blocks[BQ27220_PROFILE_READ_BLOCK_COUNT],
                                          const bq27220_profile_field_t *field, uint16_t *value)
 {
     ESP_RETURN_ON_FALSE(field != NULL && value != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid profile field arguments");
-    bq27220_profile_block_t *block = bq27220_find_profile_block(blocks, block_count, field->address, field->size);
+    bq27220_profile_block_t *block = bq27220_find_profile_block(blocks, BQ27220_PROFILE_READ_BLOCK_COUNT, field->address, field->size);
     ESP_RETURN_ON_FALSE(block != NULL, ESP_ERR_NOT_FOUND, TAG, "No block for profile field %s", field->name);
     size_t offset = field->address - block->address;
     *value = field->size == 2 ? ((uint16_t)block->data[offset] << 8) | block->data[offset + 1] : block->data[offset];
     return ESP_OK;
 }
 
-static esp_err_t bq27220_set_block_field(bq27220_profile_block_t *blocks, size_t block_count,
+static esp_err_t bq27220_set_block_field(bq27220_profile_block_t blocks[BQ27220_PROFILE_WRITE_BLOCK_COUNT],
                                          const bq27220_profile_field_t *field)
 {
     ESP_RETURN_ON_FALSE(field != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid profile field");
-    bq27220_profile_block_t *block = bq27220_find_profile_block(blocks, block_count, field->address, field->size);
+    bq27220_profile_block_t *block = bq27220_find_profile_block(blocks, BQ27220_PROFILE_WRITE_BLOCK_COUNT, field->address, field->size);
     ESP_RETURN_ON_FALSE(block != NULL, ESP_ERR_NOT_FOUND, TAG, "No block for profile field %s", field->name);
     size_t offset = field->address - block->address;
     if (field->size == 2) {
@@ -459,8 +459,7 @@ static esp_err_t bq27220_set_block_field(bq27220_profile_block_t *blocks, size_t
     return ESP_OK;
 }
 
-static size_t bq27220_get_profile_fields(const bq27220_config_t *config,
-                                         bq27220_profile_field_t fields[BQ27220_PROFILE_MAX_FIELD_COUNT])
+static void bq27220_get_profile_fields(const bq27220_config_t *config, bq27220_profile_field_t fields[BQ27220_PROFILE_FIELD_COUNT])
 {
     const parameter_cedv_t *cedv = config->cedv;
     size_t i = 0;
@@ -492,61 +491,105 @@ static size_t bq27220_get_profile_fields(const bq27220_config_t *config,
     PROFILE_FIELD("EDV0", BQ_DM_FIXED_EDV_0, cedv->EDV0, 2);
     PROFILE_FIELD("EDV1", BQ_DM_FIXED_EDV_1, cedv->EDV1, 2);
     PROFILE_FIELD("EDV2", BQ_DM_FIXED_EDV_2, cedv->EDV2, 2);
-    if (cedv->taper_current > 0) {
-        PROFILE_FIELD("taper_current", BQ_DM_TAPER_CURRENT, cedv->taper_current, 2);
-    }
-    if (cedv->dsg_current_thresh > 0) {
-        PROFILE_FIELD("dsg_current_thresh", BQ_DM_DISCHARGE_DETECTION_THRESHOLD, cedv->dsg_current_thresh, 2);
-    }
-    if (cedv->chg_current_thresh > 0) {
-        PROFILE_FIELD("chg_current_thresh", BQ_DM_CHARGE_DETECTION_THRESHOLD, cedv->chg_current_thresh, 2);
-    }
-    if (cedv->quit_current > 0) {
-        PROFILE_FIELD("quit_current", BQ_DM_QUIT_CURRENT, cedv->quit_current, 2);
-    }
 #undef PROFILE_FIELD
-    assert(i >= BQ27220_PROFILE_BASE_FIELD_COUNT && i <= BQ27220_PROFILE_MAX_FIELD_COUNT);
-    return i;
+    assert(i == BQ27220_PROFILE_FIELD_COUNT);
+}
+
+static esp_err_t bq27220_validate_profile(const gauging_config_t *cfg, const parameter_cedv_t *cedv,
+                                          const bq27220_dm_param_t *extra_dm_params, size_t extra_dm_param_count)
+{
+    ESP_RETURN_ON_FALSE(cfg != NULL && cedv != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid profile arguments");
+    ESP_RETURN_ON_FALSE(extra_dm_param_count == 0 || extra_dm_params != NULL, ESP_ERR_INVALID_ARG, TAG,
+                        "extra_dm_params is NULL with count %u", (unsigned)extra_dm_param_count);
+
+    if (extra_dm_param_count == 0) {
+        return ESP_OK;
+    }
+
+    bq27220_profile_field_t fields[BQ27220_PROFILE_FIELD_COUNT];
+    bq27220_config_t profile = {
+        .cfg = cfg,
+        .cedv = cedv,
+    };
+    bq27220_get_profile_fields(&profile, fields);
+
+    for (size_t i = 0; i < extra_dm_param_count; ++i) {
+        const bq27220_dm_param_t *param = &extra_dm_params[i];
+        uint16_t addr_i = 0;
+        uint8_t size_i = 0;
+        uint8_t encoded_i[4];
+        ESP_RETURN_ON_ERROR(bq27220_encode_dm_param(param, &addr_i, &size_i, encoded_i), TAG,
+                            "extra_dm_params[%u] is invalid", (unsigned)i);
+        for (size_t j = 0; j < BQ27220_PROFILE_FIELD_COUNT; ++j) {
+            ESP_RETURN_ON_FALSE(!bq27220_ranges_overlap(addr_i, size_i, fields[j].address, fields[j].size),
+                                ESP_ERR_INVALID_ARG, TAG, "extra_dm_params[%u] id=%u (0x%04x) overlaps profile field %s (0x%04x)",
+                                (unsigned)i, (unsigned)param->id, addr_i, fields[j].name, fields[j].address);
+        }
+        for (size_t j = 0; j < i; ++j) {
+            uint16_t addr_j = 0;
+            uint8_t size_j = 0;
+            uint8_t encoded_j[4];
+            ESP_RETURN_ON_ERROR(bq27220_encode_dm_param(&extra_dm_params[j], &addr_j, &size_j, encoded_j), TAG,
+                                "extra_dm_params[%u] is invalid", (unsigned)j);
+            ESP_RETURN_ON_FALSE(!bq27220_ranges_overlap(addr_i, size_i, addr_j, size_j),
+                                ESP_ERR_INVALID_ARG, TAG, "extra_dm_params[%u] id=%u (0x%04x) overlaps extra_dm_params[%u] id=%u (0x%04x)",
+                                (unsigned)i, (unsigned)param->id, addr_i, (unsigned)j, (unsigned)extra_dm_params[j].id, addr_j);
+        }
+    }
+    return ESP_OK;
 }
 
 static esp_err_t bq27220_write_profile(bq27220_handle_t handle, const bq27220_config_t *config)
 {
-    bq27220_profile_field_t fields[BQ27220_PROFILE_MAX_FIELD_COUNT];
-    bq27220_profile_block_t blocks[BQ27220_PROFILE_MAX_WRITE_BLOCK_COUNT];
-    const size_t field_count = bq27220_get_profile_fields(config, fields);
-    const size_t block_count = bq27220_build_write_blocks(config->cedv, blocks);
-    for (size_t i = 0; i < field_count; ++i) {
-        esp_err_t ret = bq27220_set_block_field(blocks, block_count, &fields[i]);
+    bq27220_profile_field_t fields[BQ27220_PROFILE_FIELD_COUNT];
+    bq27220_profile_block_t blocks[BQ27220_PROFILE_WRITE_BLOCK_COUNT];
+    bq27220_get_profile_fields(config, fields);
+    bq27220_init_profile_blocks(blocks, s_profile_write_blocks, BQ27220_PROFILE_WRITE_BLOCK_COUNT);
+    for (size_t i = 0; i < BQ27220_PROFILE_FIELD_COUNT; ++i) {
+        esp_err_t ret = bq27220_set_block_field(blocks, &fields[i]);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Profile staging failed at %s (0x%04x): %s", fields[i].name, fields[i].address, esp_err_to_name(ret));
             return ret;
         }
     }
-    for (size_t i = 0; i < block_count; ++i) {
+    for (size_t i = 0; i < BQ27220_PROFILE_WRITE_BLOCK_COUNT; ++i) {
         esp_err_t ret = bq27220_write_dm_block(handle, blocks[i].address, blocks[i].data, blocks[i].size);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Profile block write failed at 0x%04x: %s", blocks[i].address, esp_err_to_name(ret));
             return ret;
         }
     }
-    ESP_LOGI(TAG, "Battery profile written in %u targeted blocks", (unsigned)block_count);
+    size_t extra_blocks = 0;
+    size_t extra_index = 0;
+    bq27220_profile_block_t extra_block = {0};
+    while (extra_index < config->extra_dm_param_count) {
+        if (!bq27220_next_extra_dm_block(config->extra_dm_params, config->extra_dm_param_count, &extra_index, &extra_block)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        esp_err_t ret = bq27220_write_dm_block(handle, extra_block.address, extra_block.data, extra_block.size);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Extra DM block write failed at 0x%04x: %s", extra_block.address, esp_err_to_name(ret));
+            return ret;
+        }
+        ++extra_blocks;
+    }
+    ESP_LOGI(TAG, "Battery profile written in %u targeted blocks", (unsigned)(BQ27220_PROFILE_WRITE_BLOCK_COUNT + extra_blocks));
     return ESP_OK;
 }
 
 static esp_err_t bq27220_verify_profile(bq27220_handle_t handle, const bq27220_config_t *config, bool include_learned_capacity)
 {
-    bq27220_profile_field_t fields[BQ27220_PROFILE_MAX_FIELD_COUNT];
-    bq27220_profile_block_t blocks[BQ27220_PROFILE_MAX_READ_BLOCK_COUNT];
-    const size_t field_count = bq27220_get_profile_fields(config, fields);
-    const size_t block_count = bq27220_build_read_blocks(config->cedv, blocks);
-    ESP_RETURN_ON_ERROR(bq27220_read_profile_blocks(handle, blocks, block_count), TAG, "Failed to read profile for verification");
+    bq27220_profile_field_t fields[BQ27220_PROFILE_FIELD_COUNT];
+    bq27220_profile_block_t blocks[BQ27220_PROFILE_READ_BLOCK_COUNT];
+    bq27220_get_profile_fields(config, fields);
+    ESP_RETURN_ON_ERROR(bq27220_read_profile_blocks(handle, blocks), TAG, "Failed to read profile for verification");
     size_t verified = 0;
-    for (size_t i = 0; i < field_count; ++i) {
+    for (size_t i = 0; i < BQ27220_PROFILE_FIELD_COUNT; ++i) {
         if (!include_learned_capacity && fields[i].address == bq27220_dm_table[BQ_DM_FULL_CHARGE_CAPACITY].address) {
             continue;
         }
         uint16_t actual = 0;
-        esp_err_t ret = bq27220_get_block_field(blocks, block_count, &fields[i], &actual);
+        esp_err_t ret = bq27220_get_block_field(blocks, &fields[i], &actual);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Profile verify read failed at %s (0x%04x): %s", fields[i].name, fields[i].address,
                      esp_err_to_name(ret));
@@ -559,18 +602,55 @@ static esp_err_t bq27220_verify_profile(bq27220_handle_t handle, const bq27220_c
         }
         ++verified;
     }
+    size_t extra_index = 0;
+    bq27220_profile_block_t expected_block = {0};
+    while (extra_index < config->extra_dm_param_count) {
+        size_t start_index = extra_index;
+        if (!bq27220_next_extra_dm_block(config->extra_dm_params, config->extra_dm_param_count, &extra_index, &expected_block)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        uint8_t actual[BQ27220_DM_BLOCK_MAX_SIZE];
+        esp_err_t ret = bq27220_read_dm_block(handle, expected_block.address, actual, expected_block.size);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Extra DM block read failed at 0x%04x: %s", expected_block.address, esp_err_to_name(ret));
+            return ret;
+        }
+        if (memcmp(actual, expected_block.data, expected_block.size) != 0) {
+            for (size_t k = start_index; k < extra_index; ++k) {
+                const bq27220_dm_param_t *param = &config->extra_dm_params[k];
+                uint16_t param_addr = 0;
+                uint8_t param_size = 0;
+                uint8_t param_data[4];
+                if (bq27220_encode_dm_param(param, &param_addr, &param_size, param_data) == ESP_OK) {
+                    size_t offset = param_addr - expected_block.address;
+                    if (memcmp(&actual[offset], param_data, param_size) != 0) {
+                        ESP_LOGW(TAG, "Extra DM verify mismatch at id=%u (0x%04x, size=%u)",
+                                 (unsigned)param->id, param_addr, param_size);
+                        break;
+                    }
+                }
+            }
+            return ESP_ERR_INVALID_STATE;
+        }
+        verified += (extra_index - start_index);
+    }
     ESP_LOGI(TAG, "Battery profile readback verified (%u fields, learned_capacity=%s)", (unsigned)verified,
              include_learned_capacity ? "included" : "excluded");
     return ESP_OK;
 }
 
-esp_err_t bq27220_update_profile(bq27220_handle_t bq_handle, const gauging_config_t *cfg, const parameter_cedv_t *cedv)
+esp_err_t bq27220_update_profile_with_dm(bq27220_handle_t bq_handle, const gauging_config_t *cfg,
+                                         const parameter_cedv_t *cedv,
+                                         const bq27220_dm_param_t *extra_dm_params, size_t extra_dm_param_count)
 {
-    ESP_RETURN_ON_FALSE(bq_handle != NULL && cfg != NULL && cedv != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid profile update arguments");
-    ESP_RETURN_ON_ERROR(bq27220_validate_current_thresholds(cedv), TAG, "Invalid current thresholds");
+    ESP_RETURN_ON_FALSE(bq_handle != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid profile update arguments");
+    ESP_RETURN_ON_ERROR(bq27220_validate_profile(cfg, cedv, extra_dm_params, extra_dm_param_count), TAG,
+                        "Invalid profile configuration");
     bq27220_config_t profile = {
         .cfg = cfg,
         .cedv = cedv,
+        .extra_dm_params = extra_dm_params,
+        .extra_dm_param_count = extra_dm_param_count,
     };
     bool cfg_update_active = false;
     esp_err_t ret = bq27220_unseal(bq_handle);
@@ -582,6 +662,9 @@ esp_err_t bq27220_update_profile(bq27220_handle_t bq_handle, const gauging_confi
         ESP_LOGI(TAG, "Skip battery profile update: verification=full");
         ESP_RETURN_ON_ERROR(bq27220_seal_from_unsealed(bq_handle), TAG, "Failed to seal after profile check");
         return ESP_OK;
+    }
+    if (ret == ESP_ERR_INVALID_ARG) {
+        goto restore_security;
     }
     ESP_LOGW(TAG, "Stored battery profile requires update: %s", esp_err_to_name(ret));
     ret = ESP_OK;
@@ -627,12 +710,21 @@ restore_security:
     return ret;
 }
 
+esp_err_t bq27220_update_profile(bq27220_handle_t bq_handle, const gauging_config_t *cfg, const parameter_cedv_t *cedv)
+{
+    return bq27220_update_profile_with_dm(bq_handle, cfg, cedv, NULL, 0);
+}
+
 bq27220_handle_t bq27220_create(const bq27220_config_t *config)
 {
     ESP_RETURN_ON_FALSE(config != NULL, NULL, TAG, "Invalid config");
     ESP_RETURN_ON_FALSE(config->i2c_bus != NULL, NULL, TAG, "Invalid i2c_bus");
     ESP_RETURN_ON_FALSE(config->skip_profile_init || config->cedv != NULL, NULL, TAG, "Invalid cedv");
     ESP_RETURN_ON_FALSE(config->skip_profile_init || config->cfg != NULL, NULL, TAG, "Invalid gauging config");
+    if (!config->skip_profile_init) {
+        ESP_RETURN_ON_FALSE(bq27220_validate_profile(config->cfg, config->cedv, config->extra_dm_params, config->extra_dm_param_count) == ESP_OK,
+                            NULL, TAG, "Invalid profile configuration");
+    }
 
     esp_err_t ret = ESP_OK;
     bq27220_data_t *handle = (bq27220_data_t *)calloc(1, sizeof(bq27220_data_t));
@@ -663,7 +755,7 @@ bq27220_handle_t bq27220_create(const bq27220_config_t *config)
         return handle;
     }
 
-    ret = bq27220_update_profile(handle, config->cfg, config->cedv);
+    ret = bq27220_update_profile_with_dm(handle, config->cfg, config->cedv, config->extra_dm_params, config->extra_dm_param_count);
     ESP_GOTO_ON_ERROR(ret, err, TAG, "Failed to update battery profile");
     return handle;
 err:
