@@ -1,5 +1,10 @@
 # ChangeLog
 
+## v0.8.1 (2026-12-30)
+
+* Fix CPU readings in the LVGL benchmark and common demo.
+* Document native PPA setup with esp_lv_decoder 0.5.2 or later.
+
 ## v0.8.0~1 (2026-12-07)
 
 * Update the ESP32-P4 PPA rotation patch and ESP-IDF compatibility guidance.

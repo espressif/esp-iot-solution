@@ -3,6 +3,8 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
 # FreeRTOS configuration
 CONFIG_FREERTOS_HZ=1000
+# LVGL 9.6.1 uses FreeRTOS idle task counters for the CPU monitor.
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 
 # LVGL configuration
 CONFIG_LV_USE_CLIB_MALLOC=y

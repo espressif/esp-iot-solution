@@ -425,6 +425,8 @@ touch_cfg.multi_touch.pointers = 2;
 
 ### 文件系统桥接（可选）
 
+使用原生 FatFs 时，在 `REQUIRES` 中加入 `fatfs`，开启 `CONFIG_LV_USE_FS_FATFS=y`，设置盘符（如 `CONFIG_LV_FS_FATFS_LETTER=65` 表示 A）并挂载卷。
+
 启用 `ESP_LVGL_ADAPTER_ENABLE_FS` 后，可将 `esp_mmap_assets` 生成的资源分区挂载为 LVGL 文件系统：
 
 ```c
@@ -512,7 +514,9 @@ lv_obj_set_style_text_font(label, font30, 0);
 
 #### FPS 统计
 
-需要启用 `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS`。
+启用 `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS` 后，适配器统计软件 FPS。
+
+**CPU 一直显示 100%？** LVGL 9.6.1 使用非 SMP FreeRTOS 时，请在 menuconfig 中检查 `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y`。两个基准示例默认开启此项，统计系统整体 CPU 负载。
 
 ```c
 // 启用 FPS 统计
@@ -755,12 +759,12 @@ static void panel_wake_cb(void *user_data)
 
 ### PPA/DMA2D 加速
 
-- 启用 PPA 加速时，建议设置 `LV_DRAW_SW_DRAW_UNIT_CNT == 1`
-- 旋转操作优先使用 PPA；否则使用 CPU 拷贝路径（带缓存局部性的块拷贝）
-- 绘制与旋转的输出对齐、缓冲区容量或尺寸不满足 PPA 要求时，自动使用软件路径，无需额外配置。
-- **效果与预期**：
-  - PPA 可显著降低 CPU 占用
-  - 通常不会带来明显的 FPS 提升
+| 绘制路径 | 屏幕配置 | sdkconfig |
+|---|---|---|
+| 适配器（LVGL v9） | `profile.enable_ppa_accel = true` | `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1`，关闭原生 PPA |
+| LVGL 9.6.1 原生（`esp_lv_decoder` ≥ 0.5.2） | `profile.enable_ppa_accel = false` | `CONFIG_LV_USE_PPA=y`，将 `CONFIG_LV_DRAW_BUF_ALIGN` 设为数据缓存行大小（如 128 字节） |
+
+适配器按屏幕加速符合条件的 RGB565/RGB888 绘制。绘制到画布时，将 `base.obj` 设为所属对象。不支持的操作回退到软件绘制。屏幕旋转独立选择是否使用 PPA。
 
 ---
 
