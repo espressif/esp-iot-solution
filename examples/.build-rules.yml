@@ -77,10 +77,10 @@ examples/bluetooth/ble_profiles/ble_otp/ble_otp_server:
   enable:
     - if: SOC_BLE_SUPPORTED == 1
 
-# ESL examples: ESP32-H4 / ESP32-C6 / ESP32-S31, IDF >= 6.1 (PAwR/PAST SOC caps).
+# ESL examples require ESP-IDF 6.1 or later for PAwR and PAST.
 examples/bluetooth/ble_profiles/ble_esl/ble_esl_tag:
   enable:
-    - if: IDF_TARGET in ["esp32h4", "esp32c6", "esp32s31"] and IDF_VERSION >= "6.1"
+    - if: IDF_TARGET in ["esp32h2", "esp32h21", "esp32h4", "esp32c6"] and IDF_VERSION >= "6.1"
 
 examples/bluetooth/ble_profiles/ble_esl/ble_esl_ap:
   enable:

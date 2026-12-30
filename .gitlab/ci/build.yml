@@ -347,6 +347,7 @@ build_example_bluetooth_ble_esl_tag:
     - .build_idf_ge_than_v6_1
   variables:
     EXAMPLE_DIR: examples/bluetooth/ble_profiles/ble_esl/ble_esl_tag
+    EXAMPLE_APPEND_ARGS: "--default-build-targets esp32h2,esp32h21,esp32h4,esp32c6"
 
 build_example_bluetooth_ble_esl_ap:
   extends:
