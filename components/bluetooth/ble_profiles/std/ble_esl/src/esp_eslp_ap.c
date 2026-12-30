@@ -8,12 +8,15 @@
  *  @brief Electronic Shelf Label AP Profile
  */
 
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "esp_event.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "esp_ble_conn_mgr.h"
 #include "esp_eslp_ap.h"
@@ -34,12 +37,19 @@ ESP_EVENT_DEFINE_BASE(BLE_ESLP_AP_EVENTS);
 #define CONFIG_BLE_ESL_PROFILE_AP_MAX_SUBEVENTS 16
 #endif
 
+/* One Group ID byte, then at least two bytes per command TLV. */
+#define AP_MAX_RSP_SLOTS ((BLE_ESLP_PAYLOAD_MAX_SIZE - 1) / 2)
+
 typedef struct {
     bool valid;
     uint8_t len;
     uint8_t rsp_slot_start;
     uint8_t rsp_slot_count;
     uint8_t data[BLE_ESLP_EAD_OUTER_MAX_SIZE];
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    uint32_t request_id;
+    uint8_t targets[AP_MAX_RSP_SLOTS];
+#endif
 } eslp_ap_subev_cmd_t;
 
 typedef struct {
@@ -48,6 +58,12 @@ typedef struct {
     bool has_ap_sync_key;
     esp_ble_esl_key_material_t ap_sync_key;
     eslp_ap_subev_cmd_t subev[CONFIG_BLE_ESL_PROFILE_AP_MAX_SUBEVENTS];
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    StaticSemaphore_t subev_lock_storage;
+    SemaphoreHandle_t subev_lock;
+    uint8_t sent_targets[CONFIG_BLE_ESL_PROFILE_AP_MAX_SUBEVENTS][AP_MAX_RSP_SLOTS];
+    uint32_t sent_ids[CONFIG_BLE_ESL_PROFILE_AP_MAX_SUBEVENTS];
+#endif
 } eslp_ap_ctx_t;
 
 static eslp_ap_ctx_t s_ap;
@@ -218,7 +234,7 @@ esp_err_t esp_ble_eslp_ap_pawr_start(const esp_ble_eslp_ap_pawr_config_t *pawr)
     (void)pawr;
     return ESP_ERR_NOT_SUPPORTED;
 #else
-    if (!s_ap.inited) {
+    if (!s_ap.inited || s_ap.pawr_running) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -262,10 +278,15 @@ esp_err_t esp_ble_eslp_ap_pawr_start(const esp_ble_eslp_ap_pawr_config_t *pawr)
     adv_params.sid = 0;
     adv_params.itvl_min = 0x60;
     adv_params.itvl_max = 0x60;
-    (void)esp_ble_conn_adv_params_set(&adv_params);
+    ret = esp_ble_conn_adv_params_set(&adv_params);
+    if (ret != ESP_OK) {
+        return ret;
+    }
 
     ret = esp_ble_conn_adv_start();
     if (ret != ESP_OK) {
+        /* The extended set may already be enabled when periodic setup fails. */
+        (void)esp_ble_conn_adv_stop();
         return ret;
     }
     s_ap.pawr_running = true;
@@ -279,10 +300,28 @@ esp_err_t esp_ble_eslp_ap_pawr_stop(void)
     if (!s_ap.inited) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (!s_ap.pawr_running) {
+        return ESP_OK;
+    }
+    /* Stop announcing SyncInfo before disabling the train. ACL pauses never
+     * enter this path: they must preserve both the train and sent_targets. */
     esp_err_t ret = esp_ble_conn_adv_stop();
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = esp_ble_conn_periodic_adv_stop();
+    if (ret != ESP_OK) {
+        return ret;
+    }
     s_ap.pawr_running = false;
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    xSemaphoreTake(s_ap.subev_lock, portMAX_DELAY);
+    memset(s_ap.sent_targets, BLE_ESL_BROADCAST_ADDRESS, sizeof(s_ap.sent_targets));
+    memset(s_ap.sent_ids, 0, sizeof(s_ap.sent_ids));
+    xSemaphoreGive(s_ap.subev_lock);
+#endif
     ap_post(BLE_ESLP_AP_EVENT_PAWR_STOPPED, NULL, 0);
-    return ret;
+    return ESP_OK;
 }
 
 esp_err_t esp_ble_eslp_ap_sync_transfer(uint16_t conn_handle, uint16_t service_data)
@@ -312,10 +351,43 @@ bool esp_ble_eslp_ap_keeps_sync_without_past(uint16_t conn_handle)
     return eslp_ap_lifecycle_keeps_sync_without_past(conn_handle);
 }
 
-esp_err_t esp_ble_eslp_ap_queue_pawr_command(uint8_t subevent, const uint8_t *tlv, uint8_t tlv_len,
-                                             uint8_t rsp_slot_start, uint8_t rsp_slot_count)
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+static void ap_map_response_slots(eslp_ap_subev_cmd_t *cmd, const uint8_t *tlv, uint8_t len)
+{
+    /* Slot N is the zero-based TLV index, not an offset from rsp_slot_start.
+     * Broadcast TLVs count towards the index but never solicit a response. */
+    memset(cmd->targets, BLE_ESL_BROADCAST_ADDRESS, sizeof(cmd->targets));
+    uint8_t offset = 0;
+    for (uint8_t slot = 0; slot < AP_MAX_RSP_SLOTS && offset < len; slot++) {
+        uint8_t size = BLE_ESL_TLV_TOTAL_LEN(tlv[offset]);
+        if (offset + size > len) {
+            break;
+        }
+        uint8_t id = tlv[offset + 1];
+        offset += size;
+        if (id == BLE_ESL_BROADCAST_ADDRESS) {
+            continue;
+        }
+        /* A Tag aggregates its replies in its last individually addressed slot. */
+        for (uint8_t prev = 0; prev < slot; prev++) {
+            if (cmd->targets[prev] == id) {
+                cmd->targets[prev] = BLE_ESL_BROADCAST_ADDRESS;
+            }
+        }
+        if (slot >= cmd->rsp_slot_start && slot < cmd->rsp_slot_start + cmd->rsp_slot_count) {
+            cmd->targets[slot] = id;
+        }
+    }
+}
+#endif
+
+static esp_err_t ap_queue_pawr_command(uint8_t subevent, const uint8_t *tlv, uint8_t tlv_len,
+                                       uint8_t rsp_slot_start, uint8_t rsp_slot_count, uint32_t request_id,
+                                       bool replace)
 {
 #if !defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    (void)replace;
+    (void)request_id;
     (void)subevent;
     (void)tlv;
     (void)tlv_len;
@@ -337,21 +409,73 @@ esp_err_t esp_ble_eslp_ap_queue_pawr_command(uint8_t subevent, const uint8_t *tl
         return ESP_ERR_INVALID_STATE;
     }
 
-    eslp_ap_subev_cmd_t *slot = &s_ap.subev[subevent];
-    uint8_t enc_len = 0;
+    eslp_ap_subev_cmd_t cmd = {
+        .valid = true,
+        .request_id = request_id,
+        .rsp_slot_start = rsp_slot_start,
+        .rsp_slot_count = rsp_slot_count,
+    };
     esp_err_t ret = eslp_ead_encrypt_sync_command(&s_ap.ap_sync_key, subevent,
                                                   tlv, tlv_len,
-                                                  slot->data, sizeof(slot->data), &enc_len);
+                                                  cmd.data, sizeof(cmd.data), &cmd.len);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "EAD encrypt failed: %s", esp_err_to_name(ret));
         return ret;
     }
 
-    slot->len = enc_len;
-    slot->rsp_slot_start = rsp_slot_start;
-    slot->rsp_slot_count = rsp_slot_count;
-    slot->valid = true;
+    ap_map_response_slots(&cmd, tlv, tlv_len);
+    xSemaphoreTake(s_ap.subev_lock, portMAX_DELAY);
+    const eslp_ap_subev_cmd_t *pending = &s_ap.subev[subevent];
+    if (replace ? (!pending->valid || pending->request_id != request_id)
+            : (pending->valid && pending->request_id != 0)) {
+        xSemaphoreGive(s_ap.subev_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_ap.subev[subevent] = cmd;
+    xSemaphoreGive(s_ap.subev_lock);
     return ESP_OK;
+#endif
+}
+
+esp_err_t esp_ble_eslp_ap_queue_pawr_command_tracked(uint8_t subevent, const uint8_t *tlv, uint8_t tlv_len,
+                                                     uint8_t rsp_slot_start, uint8_t rsp_slot_count, uint32_t request_id)
+{
+    return ap_queue_pawr_command(subevent, tlv, tlv_len, rsp_slot_start, rsp_slot_count, request_id, false);
+}
+
+esp_err_t esp_ble_eslp_ap_replace_pending_pawr_command(uint8_t subevent, const uint8_t *tlv, uint8_t tlv_len,
+                                                       uint8_t rsp_slot_start, uint8_t rsp_slot_count, uint32_t request_id)
+{
+    if (!request_id) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ap_queue_pawr_command(subevent, tlv, tlv_len, rsp_slot_start, rsp_slot_count, request_id, true);
+}
+
+esp_err_t esp_ble_eslp_ap_queue_pawr_command(uint8_t subevent, const uint8_t *tlv, uint8_t tlv_len,
+                                             uint8_t rsp_slot_start, uint8_t rsp_slot_count)
+{
+    return esp_ble_eslp_ap_queue_pawr_command_tracked(subevent, tlv, tlv_len, rsp_slot_start, rsp_slot_count, 0);
+}
+
+bool esp_ble_eslp_ap_cancel_pawr_command(uint8_t subevent, uint32_t request_id)
+{
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    if (!s_ap.inited || subevent >= CONFIG_BLE_ESL_PROFILE_AP_MAX_SUBEVENTS || !request_id) {
+        return false;
+    }
+    xSemaphoreTake(s_ap.subev_lock, portMAX_DELAY);
+    eslp_ap_subev_cmd_t *cmd = &s_ap.subev[subevent];
+    bool pending = cmd->valid && cmd->request_id == request_id;
+    if (pending) {
+        cmd->valid = false;
+    }
+    xSemaphoreGive(s_ap.subev_lock);
+    return pending;
+#else
+    (void)subevent;
+    (void)request_id;
+    return false;
 #endif
 }
 
@@ -442,9 +566,12 @@ static void ap_on_conn_event(void *handler_args, esp_event_base_t base, int32_t 
         }
 
         esp_ble_conn_pawr_subev_data_t items[CONFIG_BLE_CONN_MGR_PAWR_MAX_SUBEV_SET];
-        uint8_t pending_clear[CONFIG_BLE_CONN_MGR_PAWR_MAX_SUBEV_SET];
-        uint8_t pending_clear_n = 0;
+        esp_ble_eslp_ap_pawr_submitted_t submitted[CONFIG_BLE_CONN_MGR_PAWR_MAX_SUBEV_SET];
+        uint8_t submitted_count = 0;
         uint8_t filled = 0;
+        /* Keep the payload and its slot map together until the controller
+         * accepts the batch, even if the app queues the next command. */
+        xSemaphoreTake(s_ap.subev_lock, portMAX_DELAY);
         for (uint8_t i = 0; i < count; i++) {
             uint8_t sub = (uint8_t)(req->subevent_start + i);
             /* Skip idle subevents. Answering DATA_REQ with empty payload and
@@ -460,25 +587,41 @@ static void ap_on_conn_event(void *handler_args, esp_event_base_t base, int32_t 
             items[filled].data_len = slot->len;
             items[filled].response_slot_start = slot->rsp_slot_start;
             items[filled].response_slot_count = slot->rsp_slot_count;
-            pending_clear[pending_clear_n++] = sub;
             filled++;
         }
         if (filled == 0) {
+            xSemaphoreGive(s_ap.subev_lock);
             break;
         }
         esp_err_t ret = esp_ble_conn_pawr_subev_data_set(filled, items);
         if (ret == ESP_OK) {
-            for (uint8_t j = 0; j < pending_clear_n; j++) {
-                s_ap.subev[pending_clear[j]].valid = false;
+            for (uint8_t j = 0; j < filled; j++) {
+                uint8_t sub = items[j].subevent;
+                eslp_ap_subev_cmd_t *cmd = &s_ap.subev[sub];
+                memcpy(s_ap.sent_targets[sub], cmd->targets, sizeof(cmd->targets));
+                s_ap.sent_ids[sub] = cmd->request_id;
+                if (cmd->request_id != 0) {
+                    submitted[submitted_count++] = (esp_ble_eslp_ap_pawr_submitted_t) {
+                        .request_id = cmd->request_id,
+                        .subevent = sub,
+                    };
+                }
+                cmd->valid = false;
             }
-        } else {
+        }
+        xSemaphoreGive(s_ap.subev_lock);
+        /* Completion may queue the next command for this same subevent. */
+        for (uint8_t j = 0; j < submitted_count; j++) {
+            ap_post(BLE_ESLP_AP_EVENT_PAWR_SUBMITTED, &submitted[j], sizeof(submitted[j]));
+        }
+        if (ret != ESP_OK) {
             ESP_LOGW(TAG, "pawr_subev_data_set failed: %s (queue kept)", esp_err_to_name(ret));
         }
         break;
     }
     case ESP_BLE_CONN_EVENT_PER_SUBEV_RESP: {
         const esp_ble_conn_pawr_subev_resp_t *resp = event_data;
-        if (!resp || resp->data_length == 0) {
+        if (!resp) {
             break;
         }
         esp_ble_eslp_ap_subev_resp_t ev = {0};
@@ -486,17 +629,39 @@ static void ap_on_conn_event(void *handler_args, esp_event_base_t base, int32_t 
         ev.response_slot = resp->response_slot;
         ev.data_status = resp->data_status;
 
+        uint8_t preferred_id = BLE_ESL_BROADCAST_ADDRESS;
+        if (resp->subevent < CONFIG_BLE_ESL_PROFILE_AP_MAX_SUBEVENTS && resp->response_slot < AP_MAX_RSP_SLOTS) {
+            xSemaphoreTake(s_ap.subev_lock, portMAX_DELAY);
+            preferred_id = s_ap.sent_targets[resp->subevent][resp->response_slot];
+            ev.request_id = s_ap.sent_ids[resp->subevent];
+            xSemaphoreGive(s_ap.subev_lock);
+        }
+        /* The batch/target are the last submitted mapping, not fields on air. */
+#if CONFIG_BLE_ESL_PROFILE_PAWR_DIAGNOSTICS
+        const esp_log_level_t report_level = ESP_LOG_INFO;
+#else
+        const esp_log_level_t report_level = ESP_LOG_DEBUG;
+#endif
+        const esp_log_level_t level = (resp->data_status != 0 || !resp->data_length) ? ESP_LOG_WARN : report_level;
+        ESP_LOG_LEVEL_LOCAL(level, TAG, "PAwR report adv_handle=%u subevent=%u rsp_slot=%u tx_status=%u data_status=%u"
+                            " rssi=%d len=%u batch=%" PRIu32 " target=%u",
+                            resp->adv_handle, resp->subevent, resp->response_slot, resp->tx_status, resp->data_status,
+                            resp->rssi, resp->data_length, ev.request_id, preferred_id);
+        if (!resp->data_length) {
+            break;
+        }
         esp_ble_esl_address_t addr = {0};
         uint8_t plain_len = 0;
         esp_err_t dret = eslp_ap_lifecycle_decrypt_pawr_response(
-                             resp->subevent, resp->data, (uint8_t)resp->data_length,
+                             resp->subevent, preferred_id, resp->data, (uint8_t)resp->data_length,
                              ev.data, sizeof(ev.data), &plain_len, &addr);
         if (dret == ESP_OK) {
             ev.data_len = plain_len;
             ev.address = addr;
             ev.address_valid = true;
         } else {
-            ESP_LOGW(TAG, "PAwR response EAD decrypt failed: %s", esp_err_to_name(dret));
+            ESP_LOGW(TAG, "PAwR decrypt result=failed batch=%" PRIu32 " subevent=%u rsp_slot=%u target=%u ret=%s",
+                     ev.request_id, ev.subevent, ev.response_slot, preferred_id, esp_err_to_name(dret));
             /* Keep raw encrypted bytes for diagnostics */
             ev.data_len = (uint8_t)MIN(resp->data_length, sizeof(ev.data));
             memcpy(ev.data, resp->data, ev.data_len);
@@ -537,8 +702,15 @@ esp_err_t esp_ble_eslp_ap_init(void)
         return ret;
     }
 
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    s_ap.subev_lock = xSemaphoreCreateMutexStatic(&s_ap.subev_lock_storage);
+    memset(s_ap.sent_targets, BLE_ESL_BROADCAST_ADDRESS, sizeof(s_ap.sent_targets));
+#endif
     ret = esp_event_handler_register(BLE_CONN_MGR_EVENTS, ESP_EVENT_ANY_ID, ap_on_conn_event, NULL);
     if (ret != ESP_OK) {
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+        vSemaphoreDelete(s_ap.subev_lock);
+#endif
         (void)eslp_otp_ap_deinit();
         (void)eslp_ap_cmd_deinit();
         (void)eslp_ap_lifecycle_deinit();
@@ -555,7 +727,14 @@ esp_err_t esp_ble_eslp_ap_deinit(void)
     if (!s_ap.inited) {
         return ESP_ERR_INVALID_STATE;
     }
+    esp_err_t ret = esp_ble_eslp_ap_pawr_stop();
+    if (ret != ESP_OK) {
+        return ret;
+    }
     (void)esp_event_handler_unregister(BLE_CONN_MGR_EVENTS, ESP_EVENT_ANY_ID, ap_on_conn_event);
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    vSemaphoreDelete(s_ap.subev_lock);
+#endif
     (void)eslp_otp_ap_deinit();
     (void)eslp_ap_cmd_deinit();
     (void)eslp_ap_lifecycle_deinit();

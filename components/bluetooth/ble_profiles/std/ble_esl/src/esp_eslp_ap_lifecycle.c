@@ -295,7 +295,7 @@ esp_err_t eslp_ap_lifecycle_on_configured(uint16_t conn_handle, const esp_ble_es
     return ESP_OK;
 }
 
-esp_err_t eslp_ap_lifecycle_decrypt_pawr_response(uint8_t group_id,
+esp_err_t eslp_ap_lifecycle_decrypt_pawr_response(uint8_t group_id, uint8_t preferred_id,
                                                   const uint8_t *enc_ad, uint8_t enc_ad_len,
                                                   uint8_t *out_tlvs, uint8_t out_tlvs_cap,
                                                   uint8_t *out_tlvs_len,
@@ -305,13 +305,17 @@ esp_err_t eslp_ap_lifecycle_decrypt_pawr_response(uint8_t group_id,
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* A slot can be reused before a late report arrives. Only EAD authentication
+     * identifies the sender; the slot just determines which key to try first. */
     uint8_t gid = (uint8_t)(group_id & 0x7F);
-    for (int i = 0; i < CONFIG_BLE_ESL_PROFILE_AP_MAX_TAGS; i++) {
-        eslp_ap_tag_t *tag = &s_tags[i];
-        if (!tag->used || !tag->has_resp_key) {
+    esp_ble_esl_address_t hint = { .esl_id = preferred_id, .group_id_rfu = gid };
+    eslp_ap_tag_t *preferred = preferred_id == BLE_ESL_BROADCAST_ADDRESS ? NULL : ap_life_find_by_addr(&hint);
+    for (int i = preferred ? -1 : 0; i < CONFIG_BLE_ESL_PROFILE_AP_MAX_TAGS; i++) {
+        eslp_ap_tag_t *tag = i < 0 ? preferred : &s_tags[i];
+        if (i >= 0 && tag == preferred) {
             continue;
         }
-        if (BLE_ESL_ADDR_GROUP_ID(tag->address) != gid) {
+        if (!tag->used || !tag->has_resp_key || BLE_ESL_ADDR_GROUP_ID(tag->address) != gid) {
             continue;
         }
         esp_err_t ret = eslp_ead_decrypt_sync_response(&tag->resp_key, enc_ad, enc_ad_len,

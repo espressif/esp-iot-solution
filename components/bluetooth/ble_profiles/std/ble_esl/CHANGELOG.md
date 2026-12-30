@@ -1,3 +1,21 @@
+# ChangeLog
+
+## v1.2.0 - 2026.12.28
+
+Requires `ble_conn_mgr` 2.0.0 or a compatible 2.x release.
+
+Features:
+- AP: track PAwR commands by request ID, replace or cancel pending commands, and report controller acceptance separately from the Tag's response.
+- AP: allow up to 128 tracked Tags through `CONFIG_BLE_ESL_PROFILE_AP_MAX_TAGS`.
+- AP and Tag: add optional INFO-level PAwR response diagnostics with `CONFIG_BLE_ESL_PROFILE_PAWR_DIAGNOSTICS`.
+
+Bug Fixes:
+- AP: match response keys to the PAwR response slot and include the submitted request ID in response events.
+- Tag: prepare flags-only advertising once configuration is complete, so a disconnect before Update Complete or a later sync loss does not advertise the ESL UUID without a reboot. Restore the Unassociated payload on unassociation, factory reset, or Unsynchronized timeout.
+- Tag: keep an active PAwR sync after a completed image-only OTS update. Re-arm PAST on the existing ACL if the sync is lost during Update Complete.
+- Tag: release the periodic sync if the link drops during an unfinished update so connectable advertising can resume with the existing AP bond.
+- Tag: let the PAwR Unassociate response transmit before releasing the periodic sync, and retry bond and sync cleanup after ACL teardown.
+
 ## v1.1.0 - 2026.10.21
 
 Bug Fixes:

@@ -39,7 +39,14 @@ typedef enum {
     BLE_ESLP_AP_EVENT_IMAGE_TRANSFERRED,                                    /*!< OTP image transfer finished */
     BLE_ESLP_AP_EVENT_TAG_STATE_CHANGED,                                    /*!< Tracked Tag lifecycle state changed */
     BLE_ESLP_AP_EVENT_TAG_TIMEOUT,                                          /*!< Tracked Tag sync/unsync timeout */
+    BLE_ESLP_AP_EVENT_PAWR_SUBMITTED,                                       /*!< Controller accepted tracked subevent data */
 } esp_ble_eslp_ap_event_t;
+
+/** Controller submission, not an over-the-air or Tag acknowledgement. */
+typedef struct {
+    uint32_t request_id;                                                    /*!< Caller-supplied request ID */
+    uint8_t subevent;                                                       /*!< PAwR subevent index */
+} esp_ble_eslp_ap_pawr_submitted_t;
 
 /**
  * @brief   Tracked Tag state-changed event
@@ -188,6 +195,7 @@ typedef struct {
     esp_ble_esl_address_t address;                                          /*!< Tag address (when address_valid) */
     uint8_t data_len;                                                       /*!< Decrypted TLV length */
     uint8_t data[BLE_ESL_PAYLOAD_MAX_SIZE];                                 /*!< Plaintext response TLV(s) */
+    uint32_t request_id;                                                    /*!< Last submitted subevent payload ID, 0 for untracked */
 } esp_ble_eslp_ap_subev_resp_t;
 
 /**
@@ -514,6 +522,39 @@ bool esp_ble_eslp_ap_keeps_sync_without_past(uint16_t conn_handle);
  */
 esp_err_t esp_ble_eslp_ap_queue_pawr_command(uint8_t subevent, const uint8_t *tlv, uint8_t tlv_len,
                                              uint8_t rsp_slot_start, uint8_t rsp_slot_count);
+
+/**
+ * @brief Queue a command with optional controller submission notification.
+ *
+ * Same parameters as esp_ble_eslp_ap_queue_pawr_command(), plus a request ID.
+ * A nonzero ID reserves the subevent until submission or cancellation. On
+ * controller acceptance BLE_ESLP_AP_EVENT_PAWR_SUBMITTED carries that ID.
+ * Use a distinct ID for each request; zero disables tracking.
+ *
+ * @return As for esp_ble_eslp_ap_queue_pawr_command(), or ESP_ERR_INVALID_STATE
+ *         if a tracked request already owns the subevent.
+ */
+esp_err_t esp_ble_eslp_ap_queue_pawr_command_tracked(uint8_t subevent, const uint8_t *tlv, uint8_t tlv_len,
+                                                     uint8_t rsp_slot_start, uint8_t rsp_slot_count, uint32_t request_id);
+
+/**
+ * @brief Atomically replace a tracked payload only while it is still pending.
+ *
+ * Arguments match esp_ble_eslp_ap_queue_pawr_command_tracked(). The request ID
+ * must be nonzero. Returns ESP_ERR_INVALID_STATE if the controller already
+ * accepted the command or another request owns the subevent.
+ */
+esp_err_t esp_ble_eslp_ap_replace_pending_pawr_command(uint8_t subevent, const uint8_t *tlv, uint8_t tlv_len,
+                                                       uint8_t rsp_slot_start, uint8_t rsp_slot_count, uint32_t request_id);
+
+/**
+ * @brief Discard a still-pending tracked command, e.g. after a timeout.
+ *
+ * @param[in] subevent   PAwR subevent index
+ * @param[in] request_id Nonzero ID supplied when queuing the command
+ * @return true only if the matching pending command was removed.
+ */
+bool esp_ble_eslp_ap_cancel_pawr_command(uint8_t subevent, uint32_t request_id);
 
 /**
  * @brief Queue a Ping command for a group

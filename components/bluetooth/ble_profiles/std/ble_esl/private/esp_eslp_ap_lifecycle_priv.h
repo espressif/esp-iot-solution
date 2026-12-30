@@ -47,6 +47,7 @@ esp_err_t eslp_ap_lifecycle_restore(const esp_ble_esl_address_t *addr,
  * @brief Decrypt a PAwR response using tracked Tag Response Keys
  *
  * @param[in]  group_id       ESL Group ID
+ * @param[in]  preferred_id   Try this ESL ID first, or BLE_ESL_BROADCAST_ADDRESS for no hint
  * @param[in]  enc_ad         The pointer to store the Encrypted Data AD
  * @param[in]  enc_ad_len     The length of @p enc_ad
  * @param[out] out_tlvs       The pointer to store the response TLV(s)
@@ -59,7 +60,7 @@ esp_err_t eslp_ap_lifecycle_restore(const esp_ble_esl_address_t *addr,
  *  - ESP_ERR_NOT_FOUND if no Response Key matched
  *  - ESP_ERR_INVALID_ARG on wrong parameter
  */
-esp_err_t eslp_ap_lifecycle_decrypt_pawr_response(uint8_t group_id,
+esp_err_t eslp_ap_lifecycle_decrypt_pawr_response(uint8_t group_id, uint8_t preferred_id,
                                                   const uint8_t *enc_ad, uint8_t enc_ad_len,
                                                   uint8_t *out_tlvs, uint8_t out_tlvs_cap,
                                                   uint8_t *out_tlvs_len,

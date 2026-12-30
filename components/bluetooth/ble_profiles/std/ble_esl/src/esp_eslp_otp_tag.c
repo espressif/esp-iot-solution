@@ -330,6 +330,7 @@ static void eslp_otp_event_handler(void *handler_args, esp_event_base_t base, in
                 }
                 obj->state = ESLP_IMG_VALID;
                 eslp_apply_object_to_ots(s_xfer.image_index);
+                eslp_tag_note_image_written(evt->transfer_complete.transfer_info.conn_handle);
                 eslp_otp_tag_post_image_written(s_xfer.image_index, obj->current_size, ESP_OK);
             }
         }
