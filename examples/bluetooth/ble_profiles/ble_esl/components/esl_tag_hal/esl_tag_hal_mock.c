@@ -116,22 +116,20 @@ static esp_err_t ws2812_init(void)
     return ESP_OK;
 }
 
+#if CONFIG_ESL_TAG_LED_BACKEND_GPIO && CONFIG_ESL_TAG_LED_GPIO >= 0
 static void led_gpio_set_on(bool on)
 {
-#if CONFIG_ESL_TAG_LED_BACKEND_GPIO && CONFIG_ESL_TAG_LED_GPIO >= 0
     if (!s_led_gpio_ready) {
         return;
     }
     int level = on ? CONFIG_ESL_TAG_LED_ACTIVE_LEVEL : !CONFIG_ESL_TAG_LED_ACTIVE_LEVEL;
     gpio_set_level(CONFIG_ESL_TAG_LED_GPIO, level);
-#else
-    (void)on;
-#endif
 }
+#endif
 
+#if CONFIG_ESL_TAG_LED_BACKEND_WS2812
 static void ws2812_set_rgb(uint8_t red, uint8_t green, uint8_t blue)
 {
-#if CONFIG_ESL_TAG_LED_BACKEND_WS2812
     if (s_ws2812 == NULL) {
         return;
     }
@@ -141,12 +139,8 @@ static void ws2812_set_rgb(uint8_t red, uint8_t green, uint8_t blue)
     }
     ESP_ERROR_CHECK(led_strip_set_pixel(s_ws2812, 0, red, green, blue));
     ESP_ERROR_CHECK(led_strip_refresh(s_ws2812));
-#else
-    (void)red;
-    (void)green;
-    (void)blue;
-#endif
 }
+#endif
 
 #if CONFIG_ESL_TAG_DISPLAY_BACKEND_EPAPER
 esp_err_t esl_tag_display_epaper_init(void);
@@ -219,7 +213,7 @@ esp_err_t esl_tag_led_apply(uint8_t led_index, const esl_led_control_params_t *p
 
 #if CONFIG_ESL_TAG_LED_BACKEND_WS2812
     ws2812_set_rgb(red, green, blue);
-#elif CONFIG_ESL_TAG_LED_BACKEND_GPIO
+#elif CONFIG_ESL_TAG_LED_BACKEND_GPIO && CONFIG_ESL_TAG_LED_GPIO >= 0
     led_gpio_set_on(on);
     ESP_LOGI(TAG, "[led] gpio %d level=%d",
              CONFIG_ESL_TAG_LED_GPIO, gpio_get_level(CONFIG_ESL_TAG_LED_GPIO));
@@ -230,17 +224,16 @@ esp_err_t esl_tag_led_apply(uint8_t led_index, const esl_led_control_params_t *p
 
 esp_err_t esl_tag_sensor_read(uint8_t sensor_index, uint8_t *buf, size_t buf_size, size_t *out_len)
 {
-    if (buf == NULL || buf_size < 2) {
+    if (sensor_index != 0 || buf == NULL || buf_size < ESL_TAG_TEMPERATURE8_BYTES) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint16_t temp_value = 2500;
-    buf[0] = (uint8_t)(temp_value & 0xFF);
-    buf[1] = (uint8_t)((temp_value >> 8) & 0xFF);
+    const int temperature_c = 25;
+    buf[0] = (uint8_t)(temperature_c * 2);
     if (out_len != NULL) {
-        *out_len = 2;
+        *out_len = ESL_TAG_TEMPERATURE8_BYTES;
     }
 
-    ESP_LOGI(TAG, "[mock sensor] index=%u value=25.0C", sensor_index);
+    ESP_LOGI(TAG, "[mock sensor] index=%u value=%d C", sensor_index, temperature_c);
     return ESP_OK;
 }

@@ -6,7 +6,7 @@ set(AP_SRCS "app_main.c"
             "esl_ap_arbiter.c"
             "esl_ap_led_preset.c")
 
-set(AP_REQUIRES nvs_flash esl_product_common esl_image_manager ble_esl ble_conn_mgr bt)
+set(AP_REQUIRES nvs_flash esp_partition esl_product_common esl_image_manager ble_esl ble_conn_mgr bt)
 
 if(CONFIG_ESL_AP_MODE_WITH_APP)
     list(APPEND AP_SRCS "app_gateway.c")

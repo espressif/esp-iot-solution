@@ -6,9 +6,13 @@
 
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "sdkconfig.h"
 
 #include "esp_ble_conn_mgr.h"
+#include "host/ble_hs.h"
 #include "esl_nvs.h"
 #include "app_esl_ap.h"
 #include "app_inventory.h"
@@ -20,15 +24,20 @@
 
 static const char *TAG = "esl_ap_main";
 
-static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id, void *event_data)
+static void on_host_started(void *handler_args, esp_event_base_t base, int32_t id, void *event_data)
 {
-    (void)handler_args;
+    (void)base;
+    (void)id;
     (void)event_data;
-    if (base != BLE_CONN_MGR_EVENTS || id != ESP_BLE_CONN_EVENT_STARTED) {
-        return;
-    }
+    /* Inventory restore posts back to sys_evt. Leave it free to drain those events. */
+    xTaskNotifyGive((TaskHandle_t)handler_args);
+}
 
+static void start_esl_ap(void)
+{
     ESP_LOGI(TAG, "BLE host synced, starting ESL AP");
+    ESP_LOGI(TAG, "SMP AP: sm_our_key_dist=0x%02x sm_their_key_dist=0x%02x sm_bonding=%d sm_sc=%d",
+             ble_hs_cfg.sm_our_key_dist, ble_hs_cfg.sm_their_key_dist, ble_hs_cfg.sm_bonding, ble_hs_cfg.sm_sc);
     app_inventory_dump("host_sync");
 
 #if CONFIG_ESL_AP_MODE_WITH_APP
@@ -61,10 +70,18 @@ static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id,
 
 void app_main(void)
 {
-    ESP_ERROR_CHECK(esl_nvs_init());
+    const esp_partition_t *nvs = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                          ESP_PARTITION_SUBTYPE_DATA_NVS, "nvs");
+    if (!nvs || nvs->size < 256 * 1024) {
+        ESP_LOGE(TAG, "ESL AP needs 256 KiB NVS; flash the updated partition table and application");
+        return;
+    }
+    esp_err_t nvs_ret = esl_nvs_init();
+    if (nvs_ret != ESP_OK) {
+        ESP_LOGE(TAG, "NVS init failed: %s; existing bonds preserved", esp_err_to_name(nvs_ret));
+        return;
+    }
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    ESP_ERROR_CHECK(esp_event_handler_register(BLE_CONN_MGR_EVENTS, ESP_EVENT_ANY_ID,
-                                               on_conn_event, NULL));
 
     /* Do not advertise ESL UUID (that would look like a Tag). PAwR uses
      * conn_mgr instance 0; NUS advertises on NimBLE instance 1. */
@@ -76,9 +93,19 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_ble_conn_init(&config));
     ESP_ERROR_CHECK(app_esl_ap_init());
 
+    /* Register before starting the host so even an immediate sync wakes app_main. */
+    ESP_ERROR_CHECK(esp_event_handler_register(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_STARTED,
+                                               on_host_started, xTaskGetCurrentTaskHandle()));
     esp_err_t ret = esp_ble_conn_start();
+    if (ret == ESP_OK) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
+    /* The main task is deleted on return, including on host startup failure. */
+    ESP_ERROR_CHECK(esp_event_handler_unregister(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_STARTED,
+                                                 on_host_started));
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_ble_conn_start failed: %s", esp_err_to_name(ret));
         return;
     }
+    start_esl_ap();
 }

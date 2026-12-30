@@ -6,7 +6,7 @@ dependencies:
   esp_gmp:
     override_path: "../../../../../components/esp_gmp"
   ble_conn_mgr:
-    version: "^1.3.5"
+    version: "^2.0.0"
     override_path: "../../../../../components/bluetooth/ble_conn_mgr"
   gmp_ota_common:
     version: "*"

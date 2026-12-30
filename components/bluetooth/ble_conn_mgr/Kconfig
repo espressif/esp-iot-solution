@@ -263,6 +263,15 @@ menu "BLE Connection Management"
             help
                 Set key distribution to indicate which keys to distribute during pairing, it will be set if bond flag is set to 1.
 
+        config BLE_CONN_MGR_SM_REJECT_STORE_OVERFLOW
+            bool "Reject pairing instead of evicting existing NimBLE bonds"
+            depends on BT_NIMBLE_ENABLED
+            default n
+            help
+                Reject bonding when the store is full. Other store overflows
+                (e.g. CCCDs) also fail instead of unpairing an unrelated peer.
+                Applications must explicitly remove peers to free capacity.
+
     endif # BLE_CONN_MGR_SM
 
     config BLE_CONN_MGR_L2CAP_COC_MTU

@@ -32,14 +32,18 @@
 
 #define ESLP_ECP_TIMEOUT_US     ((uint64_t)BLE_ESL_ECP_PROCEDURE_TIMEOUT_S * 1000000ULL)
 #define ESLP_UPDATE_COMPLETE_STABLE_US 1500000ULL
+#define ESLP_CLEANUP_RETRY_US 100000ULL
+#define ESLP_CLEANUP_MAX_RETRIES 2
 
 static const char *TAG = "ble_eslp";
 
 ESP_EVENT_DEFINE_BASE(BLE_ESLP_EVENTS);
+static ESP_EVENT_DEFINE_BASE(ESLP_CLEANUP_EVENTS);
 
 typedef struct {
     bool inited;
     bool associated;
+    bool unsync_adv_prepared;
     bool auto_respond_ecp;
     bool enable_past_receive;
     bool auto_pawr_response;
@@ -48,7 +52,9 @@ typedef struct {
     bool resp_key_written;
     bool abs_time_written;
     bool factory_reset_pending; /* Reject further ECP until disconnect */
-    bool update_complete_pending; /* Wait for PAST, then disconnect */
+    bool update_from_sync;      /* Bonded, encrypted update started with a synchronized train. */
+    bool image_written;         /* A complete OTS write on this ACL only. */
+    bool update_complete_pending; /* Await stable sync (retained or via PAST) and ACL drop */
     bool update_complete_disconnect_pending; /* Wait for PAwR report or bounded delay before ACL drop */
     bool ecp_proc_pending;      /* ECP procedure awaiting Notification */
     bool has_bonded_peer;       /* Peer BD_ADDR stored after successful encryption */
@@ -56,6 +62,12 @@ typedef struct {
     uint8_t bonded_peer_addr_type;
     uint16_t conn_handle;
     uint16_t sync_handle;
+    bool sync_active;           /* Handle zero is valid, even while Updating. */
+    bool pawr_unassociate_pending;
+    uint8_t response_slot_delay;
+    uint8_t response_slot_spacing;
+    uint8_t cleanup_retries;
+    esp_timer_handle_t cleanup_timer;
     uint16_t basic_state;
     esp_timer_handle_t ecp_proc_timer;
     esp_timer_handle_t update_complete_disconnect_timer;
@@ -68,6 +80,15 @@ typedef struct {
 
 static eslp_ctx_t s_eslp;
 
+#ifdef CONFIG_BLE_ESL_OTS_SUPPORT
+void eslp_tag_note_image_written(uint16_t conn_handle)
+{
+    if (s_eslp.update_from_sync && conn_handle == s_eslp.conn_handle) {
+        s_eslp.image_written = true;
+    }
+}
+#endif
+
 static void eslp_post_event(esp_ble_eslp_event_t id, const void *data, size_t len)
 {
     esp_err_t ret = esp_event_post(BLE_ESLP_EVENTS, id, data, len, portMAX_DELAY);
@@ -77,6 +98,7 @@ static void eslp_post_event(esp_ble_eslp_event_t id, const void *data, size_t le
 }
 
 static void eslp_clear_association(void);
+static void eslp_finish_unassociate(void);
 static void eslp_update_complete_cancel_disconnect(void);
 
 static bool eslp_config_complete(void)
@@ -84,6 +106,39 @@ static bool eslp_config_complete(void)
     /* Config complete when Address, both Keys, and Absolute Time are written. */
     return s_eslp.address_written && s_eslp.ap_sync_key_written &&
            s_eslp.resp_key_written && s_eslp.abs_time_written;
+}
+
+/* conn_mgr can resume advertising before the profile receives DISCONNECTED
+ * or SYNC_LOST. Prepare the next payload while the ACL is still up. */
+static void eslp_prepare_advertising(void)
+{
+    static const uint8_t flags_only[] = { 0x02, 0x01, 0x06 };
+    /* A pending factory reset takes precedence even if SYNC_LOST arrives
+     * before the disconnect that clears the association. */
+    const bool unsynchronized = !s_eslp.factory_reset_pending &&
+                                (s_eslp.associated || eslp_config_complete());
+    if (s_eslp.unsync_adv_prepared == unsynchronized) {
+        return;
+    }
+
+    /* NULL restores the configured Unassociated advertising (ESL UUID). */
+    esp_err_t ret = esp_ble_conn_adv_data_set(unsynchronized ? flags_only : NULL,
+                                              unsynchronized ? sizeof(flags_only) : 0);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to prepare %s advertising: %s",
+                 unsynchronized ? "Unsynchronized" : "Unassociated", esp_err_to_name(ret));
+        return;
+    }
+    s_eslp.unsync_adv_prepared = unsynchronized;
+}
+
+static void eslp_mark_associated(void)
+{
+    s_eslp.associated = true;
+    eslp_prepare_advertising();
+    (void)esp_ble_conn_set_pairing_allowed(false);
+    (void)esp_ble_conn_sm_set_bonding(false);
+    eslp_post_event(BLE_ESLP_EVENT_ASSOCIATED, NULL, 0);
 }
 
 static void eslp_service_reset_apply(void)
@@ -110,6 +165,10 @@ static void eslp_sm_on_changed(const esp_ble_eslp_state_changed_t *changed, void
         if (changed->new_state == BLE_ESLP_STATE_UPDATING ||
                 changed->new_state == BLE_ESLP_STATE_SYNCHRONIZED) {
             (void)esp_ble_conn_adv_stop();
+        } else if (changed->new_state == BLE_ESLP_STATE_UNSYNCHRONIZED ||
+                   changed->new_state == BLE_ESLP_STATE_UNASSOCIATED) {
+            /* Retry a failed payload update on entry to an advertising state. */
+            eslp_prepare_advertising();
         }
         eslp_post_event(BLE_ESLP_EVENT_STATE_CHANGED, changed, sizeof(*changed));
     }
@@ -119,22 +178,129 @@ static void eslp_sm_on_timeout(esp_ble_eslp_timeout_kind_t kind, void *ctx)
 {
     (void)ctx;
     if (kind == BLE_ESLP_TIMEOUT_SYNC) {
-        s_eslp.sync_handle = 0;
+        /* A profile timeout is not confirmation of controller sync loss. */
         s_eslp.basic_state &= (uint16_t)~BLE_ESL_BASIC_STATE_SYNCHRONIZED;
         eslp_post_event(BLE_ESLP_EVENT_SYNC_LOST, NULL, 0);
         (void)esp_ble_eslp_sm_set_state(&s_eslp.sm, BLE_ESLP_STATE_UNSYNCHRONIZED);
         return;
     }
     if (kind == BLE_ESLP_TIMEOUT_UNSYNC) {
-        eslp_clear_association();
-        eslp_post_event(BLE_ESLP_EVENT_UNASSOCIATED, NULL, 0);
-        (void)esp_ble_eslp_sm_set_state(&s_eslp.sm, BLE_ESLP_STATE_UNASSOCIATED);
+        eslp_finish_unassociate();
     }
 }
 
 static esp_err_t eslp_set_state(esp_ble_eslp_state_t new_state)
 {
     return esp_ble_eslp_sm_set_state(&s_eslp.sm, new_state);
+}
+
+static void eslp_cleanup_timer_cb(void *arg)
+{
+    (void)arg;
+    /* Serialize cleanup with GAP and ECP events, never block the timer task. */
+    if (s_eslp.inited && esp_event_post(ESLP_CLEANUP_EVENTS, 0, NULL, 0, 0) != ESP_OK) {
+        (void)esp_timer_start_once(s_eslp.cleanup_timer, ESLP_CLEANUP_RETRY_US);
+    }
+}
+
+static esp_err_t eslp_schedule_cleanup(uint64_t delay_us)
+{
+    if (!s_eslp.cleanup_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = eslp_cleanup_timer_cb,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "eslp_cleanup",
+        };
+        esp_err_t ret = esp_timer_create(&args, &s_eslp.cleanup_timer);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+    }
+    return esp_timer_start_once(s_eslp.cleanup_timer, delay_us);
+}
+
+static esp_err_t eslp_terminate_sync(void)
+{
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+    if (!s_eslp.sync_active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = esp_ble_conn_periodic_sync_terminate(s_eslp.sync_handle);
+    if (ret == ESP_OK) {
+        s_eslp.sync_active = false;
+    }
+    return ret;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+static void eslp_release_peer_resources(void)
+{
+    /* An interrupted update releases the sync, but the AP must be able to
+     * reconnect with the existing bond. Only unassociation removes it. */
+    const bool remove_bond = !s_eslp.associated;
+    if (remove_bond && s_eslp.has_bonded_peer) {
+        esp_err_t ret = esp_ble_conn_delete_bond(s_eslp.bonded_peer_addr, s_eslp.bonded_peer_addr_type);
+        if (ret == ESP_OK) {
+            s_eslp.has_bonded_peer = false;
+            memset(s_eslp.bonded_peer_addr, 0, sizeof(s_eslp.bonded_peer_addr));
+        } else {
+            ESP_LOGW(TAG, "Bond deletion failed: %s", esp_err_to_name(ret));
+        }
+    }
+
+    /* NimBLE posts SYNC_LOST on termination and conn_mgr resumes advertising.
+     * Wait for ACL teardown so it cannot restart with the connection slot busy.
+     * DISCONNECTED also retries a bond deletion that failed while connected. */
+    if (s_eslp.conn_handle != BLE_CONN_HANDLE_INVALID) {
+        return;
+    }
+    if (s_eslp.sync_active && eslp_terminate_sync() != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to release periodic sync %u", s_eslp.sync_handle);
+    }
+    const bool bond_pending = remove_bond && s_eslp.has_bonded_peer;
+    if (s_eslp.sync_active || bond_pending) {
+        if (s_eslp.cleanup_timer && esp_timer_is_active(s_eslp.cleanup_timer)) {
+            return;
+        }
+        if (s_eslp.cleanup_retries >= ESLP_CLEANUP_MAX_RETRIES ||
+                eslp_schedule_cleanup(ESLP_CLEANUP_RETRY_US) != ESP_OK) {
+            ESP_LOGE(TAG, "Peer cleanup incomplete (bond=%d sync=%d)", bond_pending, s_eslp.sync_active);
+            return;
+        }
+        ++s_eslp.cleanup_retries;
+    }
+}
+
+static void eslp_finish_unassociate(void)
+{
+    if (s_eslp.pawr_unassociate_pending) {
+        s_eslp.pawr_unassociate_pending = false;
+        (void)esp_timer_stop(s_eslp.cleanup_timer);
+    }
+    eslp_clear_association();
+    eslp_post_event(BLE_ESLP_EVENT_UNASSOCIATED, NULL, 0);
+    (void)eslp_set_state(BLE_ESLP_STATE_UNASSOCIATED);
+}
+
+static void eslp_on_cleanup(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    (void)id;
+    (void)data;
+    if (!s_eslp.inited || !s_eslp.cleanup_timer || esp_timer_is_active(s_eslp.cleanup_timer)) {
+        return;
+    }
+    if (s_eslp.pawr_unassociate_pending) {
+        eslp_finish_unassociate();
+    } else if (s_eslp.conn_handle == BLE_CONN_HANDLE_INVALID && s_eslp.cleanup_retries) {
+        esp_ble_eslp_state_t state = esp_ble_eslp_sm_get_state(&s_eslp.sm);
+        if (state == BLE_ESLP_STATE_UNASSOCIATED || state == BLE_ESLP_STATE_UNSYNCHRONIZED) {
+            eslp_release_peer_resources();
+        }
+    }
 }
 
 static void eslp_clear_association(void)
@@ -151,25 +317,19 @@ static void eslp_clear_association(void)
     (void)esp_ble_esl_set_resp_key(&key);
     (void)esp_ble_esl_set_current_abs_time(&abs_time);
 
-    if (s_eslp.has_bonded_peer) {
-        (void)esp_ble_conn_delete_bond(s_eslp.bonded_peer_addr, s_eslp.bonded_peer_addr_type);
-        s_eslp.has_bonded_peer = false;
-        memset(s_eslp.bonded_peer_addr, 0, sizeof(s_eslp.bonded_peer_addr));
-    }
-
-    /* Allow bonding again when unassociated. */
-    (void)esp_ble_conn_sm_set_bonding(true);
-    (void)esp_ble_conn_set_pairing_allowed(true);
-
     s_eslp.associated = false;
     s_eslp.address_written = false;
     s_eslp.ap_sync_key_written = false;
     s_eslp.resp_key_written = false;
     s_eslp.abs_time_written = false;
-    s_eslp.sync_handle = 0;
+    eslp_prepare_advertising();
     s_eslp.update_complete_pending = false;
     eslp_update_complete_cancel_disconnect();
     s_eslp.basic_state &= (uint16_t)~BLE_ESL_BASIC_STATE_SYNCHRONIZED;
+    s_eslp.cleanup_retries = 0;
+    eslp_release_peer_resources();
+    (void)esp_ble_conn_sm_set_bonding(true);
+    (void)esp_ble_conn_set_pairing_allowed(true);
 }
 
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
@@ -183,17 +343,18 @@ static esp_err_t eslp_enable_past_receive(uint16_t conn_handle)
     }
     esp_ble_conn_periodic_sync_params_t params = {
         .skip = 0,
-        /* 10 ms units. PAwR interval is 400 ms; Core requires at least 6
-         * intervals (2.4 s). 8 s still rides through a few missed events and
-         * lets the Tag advertise again shortly after the AP reboots. */
-        .sync_timeout = 800,
+        /* 10 ms units. HCI maximum is 0x4000 (163.84 s). Core requires
+         * Sync_Timeout >= 6 * PAI. 60 s would need 360 s, which this field
+         * cannot hold, so the timeout stays at the HCI maximum. */
+        .sync_timeout = 0x4000,
         .reports_disabled = false,
     };
     esp_err_t ret = esp_ble_conn_periodic_sync_receive(conn_handle, &params);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "PAST receive enable failed: %s", esp_err_to_name(ret));
     } else {
-        ESP_LOGI(TAG, "PAST receive enabled on conn=%u", (unsigned)conn_handle);
+        ESP_LOGW(TAG, "PAST receive enabled on conn=%u sync_timeout=%u (%u ms)",
+                 (unsigned)conn_handle, (unsigned)params.sync_timeout, (unsigned)params.sync_timeout * 10);
     }
     return ret;
 }
@@ -462,9 +623,7 @@ static esp_err_t eslp_default_handle_ecp(const esp_ble_eslp_ecp_command_t *cmd)
         /* Send response, then clear association. */
         {
             esp_err_t ret = esp_ble_eslp_indicate_basic_state(NULL);
-            eslp_clear_association();
-            eslp_post_event(BLE_ESLP_EVENT_UNASSOCIATED, NULL, 0);
-            (void)eslp_set_state(BLE_ESLP_STATE_UNASSOCIATED);
+            eslp_finish_unassociate();
             return ret;
         }
 
@@ -489,6 +648,7 @@ static esp_err_t eslp_default_handle_ecp(const esp_ble_eslp_ecp_command_t *cmd)
         /* No ECP response; disconnect then unassociate */
         eslp_ecp_proc_complete();
         s_eslp.factory_reset_pending = true;
+        eslp_prepare_advertising();
         eslp_tag_cmd_cancel_pending();
 #ifdef CONFIG_BLE_ESL_OTS_SUPPORT
         eslp_otp_tag_clear_images();
@@ -507,33 +667,37 @@ static esp_err_t eslp_default_handle_ecp(const esp_ble_eslp_ecp_command_t *cmd)
         if (!eslp_ecp_esl_id_valid(cmd->params[0])) {
             return esp_ble_eslp_indicate_error(BLE_ESL_ERR_INVALID_PARAMS);
         }
-        if (!(s_eslp.address_written && s_eslp.ap_sync_key_written &&
-                s_eslp.resp_key_written && s_eslp.abs_time_written)) {
+        if (!eslp_config_complete()) {
             return esp_ble_eslp_indicate_error(BLE_ESL_ERR_INVALID_STATE);
         }
         /* No ECP response. */
         eslp_ecp_proc_complete();
-        s_eslp.associated = true;
-        (void)esp_ble_conn_set_pairing_allowed(false);
-        (void)esp_ble_conn_sm_set_bonding(false);
-        eslp_post_event(BLE_ESLP_EVENT_ASSOCIATED, NULL, 0);
+        eslp_mark_associated();
 
-        /* An ACL opened from PAwR enters Updating while the previous sync can
-         * still appear active. Reusing that sync is unsafe: the controller may
-         * drop it after Update Complete, leaving no receive parameters for the
-         * AP's next PAST. Terminate it while ACL is still available and arm
-         * PAST reception from SYNC_LOST after the controller frees the slot. */
+        /* A real loss before UC took the normal Unsynchronized path. Only
+         * resume Updating on the same authenticated image ACL: PAST events
+         * are not accepted in Unsynchronized. */
+        if (s_eslp.update_from_sync && s_eslp.image_written && !s_eslp.sync_active &&
+                esp_ble_eslp_sm_get_state(&s_eslp.sm) == BLE_ESLP_STATE_UNSYNCHRONIZED) {
+            ESP_LOGI(TAG, "Image Update Complete: PAwR sync lost; await PAST on current ACL");
+            (void)eslp_set_state(BLE_ESLP_STATE_UPDATING);
+        }
         if (esp_ble_eslp_sm_get_state(&s_eslp.sm) == BLE_ESLP_STATE_UPDATING) {
-            uint16_t old_sync = s_eslp.sync_handle;
-            s_eslp.sync_handle = 0;
-            s_eslp.basic_state &= (uint16_t)~BLE_ESL_BASIC_STATE_SYNCHRONIZED;
             s_eslp.update_complete_pending = true;
             eslp_update_complete_cancel_disconnect();
-#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
-            esp_err_t terminate_ret = esp_ble_conn_periodic_sync_terminate(old_sync);
-#else
-            esp_err_t terminate_ret = ESP_ERR_NOT_SUPPORTED;
-#endif
+            /* Image-only updates do not change the train or subevent. Keep UC
+             * pending through the stability window: a late SYNC_LOST cancels
+             * the disconnect and arms PAST on this same ACL. */
+            if (s_eslp.update_from_sync && s_eslp.image_written && s_eslp.sync_active &&
+                    (s_eslp.basic_state & BLE_ESL_BASIC_STATE_SYNCHRONIZED) &&
+                    eslp_set_state(BLE_ESLP_STATE_SYNCHRONIZED) == ESP_OK) {
+                ESP_LOGI(TAG, "Image Update Complete: keep PAwR sync=%u", (unsigned)s_eslp.sync_handle);
+                eslp_update_complete_disconnect_after_sync();
+                return ESP_OK;
+            }
+            /* Reconfiguration and recovery still require fresh PAST. */
+            s_eslp.basic_state &= (uint16_t)~BLE_ESL_BASIC_STATE_SYNCHRONIZED;
+            esp_err_t terminate_ret = eslp_terminate_sync();
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
             if (terminate_ret != ESP_OK) {
                 eslp_enable_past_receive(s_eslp.conn_handle);
@@ -588,7 +752,7 @@ static esp_err_t eslp_default_handle_ecp(const esp_ble_eslp_ecp_command_t *cmd)
 
 static void eslp_handle_ecp_write(const uint8_t *data, size_t len)
 {
-    if (s_eslp.factory_reset_pending) {
+    if (s_eslp.factory_reset_pending || s_eslp.pawr_unassociate_pending) {
         (void)esp_ble_eslp_indicate_error(BLE_ESL_ERR_UNSPECIFIED);
         return;
     }
@@ -655,9 +819,20 @@ static void eslp_handle_ecp_write(const uint8_t *data, size_t len)
 }
 
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+static uint64_t eslp_response_window_us(uint8_t slot)
+{
+    /* Same-subevent response. Count through the end of the selected slot
+     * from report processing (later than the actual subevent start). */
+    if (!s_eslp.response_slot_spacing) {
+        /* No V2 timing information: allow a full maximum subevent interval. */
+        return UINT8_MAX * 1250ULL;
+    }
+    return s_eslp.response_slot_delay * 1250ULL + (slot + 1) * s_eslp.response_slot_spacing * 125ULL;
+}
+
 static void eslp_handle_pawr_report(const esp_ble_conn_periodic_report_t *report)
 {
-    if (!report || report->data_length == 0) {
+    if (!report || report->data_length == 0 || s_eslp.pawr_unassociate_pending) {
         return;
     }
 
@@ -720,6 +895,7 @@ static void eslp_handle_pawr_report(const esp_ble_conn_periodic_report_t *report
     uint8_t rsp_buf[BLE_ESLP_PAYLOAD_MAX_SIZE];
     uint8_t rsp_len = 0;
     uint8_t last_relevant_n = 0;
+    bool unassociate = false;
 
     while (offset < tlvs_len) {
         uint8_t opcode = tlvs[offset];
@@ -779,9 +955,10 @@ static void eslp_handle_pawr_report(const esp_ble_conn_periodic_report_t *report
                 one[1] = (uint8_t)(s_eslp.basic_state & 0xFF);
                 one[2] = (uint8_t)((s_eslp.basic_state >> 8) & 0xFF);
                 one_len = 3;
-                eslp_clear_association();
-                eslp_post_event(BLE_ESLP_EVENT_UNASSOCIATED, NULL, 0);
-                (void)eslp_set_state(BLE_ESLP_STATE_UNASSOCIATED);
+                /* Keep the original Response Key and sync through transmission. */
+                if ((uint16_t)rsp_len + one_len <= BLE_ESLP_PAYLOAD_MAX_SIZE) {
+                    unassociate = true;
+                }
             }
             have = true;
         } else if (opcode == BLE_ESL_CMD_SERVICE_RESET) {
@@ -847,9 +1024,11 @@ static void eslp_handle_pawr_report(const esp_ble_conn_periodic_report_t *report
         return;
     }
 
+    const uint8_t response_slot = (uint8_t)(last_relevant_n - 1);
     esp_ble_esl_key_material_t resp_key = {0};
     if (esp_ble_esl_get_resp_key(&resp_key) != ESP_OK) {
-        ESP_LOGW(TAG, "PAwR response: Response Key unavailable");
+        ESP_LOGW(TAG, "PAwR response: Response Key unavailable esl_id=%u event_counter=%u subevent=%u rsp_slot=%u",
+                 addr.esl_id, report->event_counter, report->subevent, response_slot);
         return;
     }
 
@@ -858,7 +1037,8 @@ static void eslp_handle_pawr_report(const esp_ble_conn_periodic_report_t *report
     ret = eslp_ead_encrypt_sync_response(&resp_key, rsp_buf, rsp_len,
                                          enc_ad, sizeof(enc_ad), &enc_len);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "PAwR response EAD encrypt failed: %s", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "PAwR response EAD encrypt failed: %s esl_id=%u event_counter=%u subevent=%u rsp_slot=%u",
+                 esp_err_to_name(ret), addr.esl_id, report->event_counter, report->subevent, response_slot);
         return;
     }
 
@@ -866,12 +1046,29 @@ static void eslp_handle_pawr_report(const esp_ble_conn_periodic_report_t *report
         .request_event = report->event_counter,
         .request_subevent = report->subevent,
         .response_subevent = report->subevent,
-        .response_slot = (uint8_t)(last_relevant_n - 1),
+        .response_slot = response_slot,
     };
+    /* Reserve the deadline before submitting success. The timer only posts
+     * to this same event loop, so it cannot commit a failed submission. */
+    if (unassociate && eslp_schedule_cleanup(eslp_response_window_us(response_slot)) != ESP_OK) {
+        ESP_LOGW(TAG, "PAwR Unassociate: cannot schedule cleanup");
+        return;
+    }
     ret = esp_ble_conn_pawr_response_data_set(report->sync_handle, &rsp, enc_ad, enc_len);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "PAwR response set failed: %s", esp_err_to_name(ret));
+        if (unassociate) {
+            (void)esp_timer_stop(s_eslp.cleanup_timer);
+        }
+        ESP_LOGW(TAG, "PAwR response_data_set failed: %s esl_id=%u event_counter=%u subevent=%u rsp_slot=%u",
+                 esp_err_to_name(ret), addr.esl_id, rsp.request_event, rsp.request_subevent, response_slot);
+        return;
     }
+    s_eslp.pawr_unassociate_pending = unassociate;
+#if CONFIG_BLE_ESL_PROFILE_PAWR_DIAGNOSTICS
+    /* Log only after the time-critical submission. This is not an on-air TX confirmation. */
+    ESP_LOGI(TAG, "PAwR response_data_set ret=%s esl_id=%u event_counter=%u subevent=%u rsp_slot=%u len=%u",
+             esp_err_to_name(ret), addr.esl_id, rsp.request_event, rsp.request_subevent, response_slot, enc_len);
+#endif
 }
 #endif
 
@@ -906,11 +1103,16 @@ static void eslp_on_esl_event(void *handler_args, esp_event_base_t base, int32_t
         }
         uint8_t total = BLE_ESL_TLV_TOTAL_LEN(buf[0]);
         eslp_handle_ecp_write(buf, total);
-        break;
+        return;
     }
     default:
-        break;
+        return;
     }
+
+    /* Even before Update Complete, a disconnect now retains the association.
+     * Configuration writes also rule out an image-only Update Complete. */
+    s_eslp.update_from_sync = false;
+    eslp_prepare_advertising();
 }
 
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
@@ -949,6 +1151,14 @@ static void eslp_on_conn_event(void *handler_args, esp_event_base_t base, int32_
 
     switch (id) {
     case ESP_BLE_CONN_EVENT_CONNECTED: {
+        /* A cleanup retry from the previous ACL must not touch a new sync
+         * or occupy the timer used for a PAwR Unassociate response. */
+        if (s_eslp.cleanup_retries && !s_eslp.pawr_unassociate_pending) {
+            (void)esp_timer_stop(s_eslp.cleanup_timer);
+            s_eslp.cleanup_retries = 0;
+        }
+        s_eslp.image_written = false;
+        s_eslp.update_from_sync = false;
         if (event_data) {
             s_eslp.conn_handle = ((const uint16_t *)event_data)[0];
         } else {
@@ -991,6 +1201,9 @@ static void eslp_on_conn_event(void *handler_args, esp_event_base_t base, int32_
             s_eslp.has_bonded_peer = true;
             (void)esp_ble_conn_set_pairing_allowed(false);
             (void)esp_ble_conn_sm_set_bonding(false);
+            if (s_eslp.sync_active && esp_ble_eslp_sm_get_state(&s_eslp.sm) == BLE_ESLP_STATE_SYNCHRONIZED) {
+                s_eslp.update_from_sync = true;
+            }
             (void)eslp_set_state(BLE_ESLP_STATE_UPDATING);
         } else {
             memcpy(s_eslp.bonded_peer_addr, ev->enc_change.peer_addr, sizeof(s_eslp.bonded_peer_addr));
@@ -1021,33 +1234,41 @@ static void eslp_on_conn_event(void *handler_args, esp_event_base_t base, int32_
          * ACL. If it is still set, the AP aborted an unconfirmed transaction;
          * do not preserve a local SYNCHRONIZED state that the AP rejected. */
         bool update_complete_uncommitted = s_eslp.update_complete_pending;
+        s_eslp.update_from_sync = false;
+        s_eslp.image_written = false;
         s_eslp.conn_handle = BLE_CONN_HANDLE_INVALID;
         eslp_ecp_proc_complete();
         eslp_update_complete_cancel_disconnect();
         if (s_eslp.factory_reset_pending) {
             s_eslp.factory_reset_pending = false;
             s_eslp.update_complete_pending = false;
-            eslp_clear_association();
-            eslp_post_event(BLE_ESLP_EVENT_UNASSOCIATED, NULL, 0);
-            (void)eslp_set_state(BLE_ESLP_STATE_UNASSOCIATED);
+            eslp_finish_unassociate();
             break;
         }
         s_eslp.update_complete_pending = false;
-        /* Keep Synchronized if PAST already completed */
+        if (s_eslp.pawr_unassociate_pending) {
+            break;
+        }
+        if (esp_ble_eslp_sm_get_state(&s_eslp.sm) == BLE_ESLP_STATE_UNASSOCIATED) {
+            /* ECP Unassociate already cleared the configuration and notified the app. */
+            eslp_release_peer_resources();
+            break;
+        }
+        /* The Tag committed the retained sync or completed PAST. */
         if (!update_complete_uncommitted &&
                 esp_ble_eslp_sm_get_state(&s_eslp.sm) == BLE_ESLP_STATE_SYNCHRONIZED) {
             break;
         }
-        if (s_eslp.associated) {
-            ESP_LOGI(TAG, "Link loss while associated → Unsynchronized");
-            (void)eslp_set_state(BLE_ESLP_STATE_UNSYNCHRONIZED);
-        } else if (eslp_config_complete()) {
+        if (!s_eslp.associated && eslp_config_complete()) {
             /* Config complete before Update Complete: keep materials. */
-            ESP_LOGI(TAG, "Link loss after config complete (pre-UC) → Unsynchronized");
-            s_eslp.associated = true;
-            (void)esp_ble_conn_set_pairing_allowed(false);
-            (void)esp_ble_conn_sm_set_bonding(false);
-            eslp_post_event(BLE_ESLP_EVENT_ASSOCIATED, NULL, 0);
+            eslp_mark_associated();
+        }
+        if (s_eslp.associated) {
+            /* Even before OTS finishes, a held sync suppresses connectable
+             * advertising while an Unsynchronized Tag cannot answer PAwR. */
+            ESP_LOGI(TAG, "Link loss while associated → Unsynchronized");
+            s_eslp.basic_state &= (uint16_t)~BLE_ESL_BASIC_STATE_SYNCHRONIZED;
+            eslp_release_peer_resources();
             (void)eslp_set_state(BLE_ESLP_STATE_UNSYNCHRONIZED);
         } else {
             ESP_LOGI(TAG, "Link loss with incomplete config → Unassociated");
@@ -1069,18 +1290,24 @@ static void eslp_on_conn_event(void *handler_args, esp_event_base_t base, int32_
             break;
         }
 
+        /* Track controller ownership independently of the profile state. */
+        s_eslp.sync_handle = tr->sync_handle;
+        s_eslp.sync_active = true;
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+        s_eslp.response_slot_delay = tr->response_slot_delay;
+        s_eslp.response_slot_spacing = tr->response_slot_spacing;
+#endif
         /* Synchronized only from Configuring or Updating after PAST succeeds. */
         esp_ble_eslp_state_t st = esp_ble_eslp_sm_get_state(&s_eslp.sm);
         if (st == BLE_ESLP_STATE_SYNCHRONIZED) {
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
             if (eslp_select_pawr_subev(tr->sync_handle, tr->num_subevents) != ESP_OK) {
                 if (s_eslp.update_complete_pending) {
-                    (void)esp_ble_conn_periodic_sync_terminate(tr->sync_handle);
+                    (void)eslp_terminate_sync();
                 }
                 break;
             }
 #endif
-            s_eslp.sync_handle = tr->sync_handle;
             s_eslp.basic_state |= BLE_ESL_BASIC_STATE_SYNCHRONIZED;
             if (s_eslp.update_complete_pending) {
                 eslp_update_complete_disconnect_after_sync();
@@ -1089,23 +1316,25 @@ static void eslp_on_conn_event(void *handler_args, esp_event_base_t base, int32_
         }
         if (st != BLE_ESLP_STATE_CONFIGURING && st != BLE_ESLP_STATE_UPDATING) {
             ESP_LOGW(TAG, "PAST ignored in state %s", esp_ble_eslp_state_str(st));
+            if ((st == BLE_ESLP_STATE_UNASSOCIATED || st == BLE_ESLP_STATE_UNSYNCHRONIZED) &&
+                    s_eslp.conn_handle == BLE_CONN_HANDLE_INVALID) {
+                eslp_release_peer_resources();
+            }
             break;
         }
 
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
         if (eslp_select_pawr_subev(tr->sync_handle, tr->num_subevents) != ESP_OK) {
             if (s_eslp.update_complete_pending) {
-                (void)esp_ble_conn_periodic_sync_terminate(tr->sync_handle);
+                (void)eslp_terminate_sync();
             }
             break;
         }
 #endif
-        s_eslp.sync_handle = tr->sync_handle;
         if (eslp_set_state(BLE_ESLP_STATE_SYNCHRONIZED) != ESP_OK) {
             ESP_LOGW(TAG, "PAST: Synchronized transition rejected");
-            s_eslp.sync_handle = 0;
             if (s_eslp.update_complete_pending) {
-                (void)esp_ble_conn_periodic_sync_terminate(tr->sync_handle);
+                (void)eslp_terminate_sync();
             }
             break;
         }
@@ -1122,14 +1351,30 @@ static void eslp_on_conn_event(void *handler_args, esp_event_base_t base, int32_
     }
 #endif
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
-    case ESP_BLE_CONN_EVENT_PERIODIC_SYNC_LOST:
+    case ESP_BLE_CONN_EVENT_PERIODIC_SYNC_LOST: {
+        const esp_ble_conn_periodic_sync_lost_t *lost = event_data;
+        /* Locally terminated syncs can report loss after the next ACL starts.
+         * Only Update Complete needs that notification to re-arm PAST. */
+        if ((!s_eslp.sync_active && !s_eslp.update_complete_pending) ||
+                (lost && lost->sync_handle != s_eslp.sync_handle)) {
+            break;
+        }
+        s_eslp.sync_active = false;
         s_eslp.sync_handle = 0;
         s_eslp.basic_state &= (uint16_t)~BLE_ESL_BASIC_STATE_SYNCHRONIZED;
-        /* Update Complete deliberately terminates the old sync while keeping
-         * ACL. The controller has now freed the sync slot, so receive a fresh
-         * PAST on this ACL and remain Updating until it succeeds. */
+        if (s_eslp.pawr_unassociate_pending) {
+            /* The controller can no longer transmit on this sync. */
+            eslp_finish_unassociate();
+            break;
+        }
+        if (esp_ble_eslp_sm_get_state(&s_eslp.sm) == BLE_ESLP_STATE_UNASSOCIATED) {
+            break;
+        }
+        /* Both a late loss of the retained train and a deliberate termination
+         * free the sync slot. Receive fresh PAST on the existing ACL. */
         if (s_eslp.update_complete_pending) {
-            ESP_LOGI(TAG, "SYNC_LOST while waiting for re-PAST after Update Complete");
+            ESP_LOGI(TAG, "SYNC_LOST while waiting for re-PAST after Update Complete (reason=%d)",
+                     lost ? lost->reason : -1);
             eslp_update_complete_cancel_disconnect();
             if (esp_ble_eslp_sm_get_state(&s_eslp.sm) == BLE_ESLP_STATE_SYNCHRONIZED) {
                 (void)eslp_set_state(BLE_ESLP_STATE_UPDATING);
@@ -1151,6 +1396,7 @@ static void eslp_on_conn_event(void *handler_args, esp_event_base_t base, int32_
             (void)eslp_set_state(BLE_ESLP_STATE_UNASSOCIATED);
         }
         break;
+    }
 #endif
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
     case ESP_BLE_CONN_EVENT_PERIODIC_REPORT:
@@ -1238,6 +1484,12 @@ esp_err_t esp_ble_eslp_init(const esp_ble_eslp_config_t *config)
     }
 
     ret = esp_event_handler_register(BLE_CONN_MGR_EVENTS, ESP_EVENT_ANY_ID, eslp_on_conn_event, NULL);
+    if (ret == ESP_OK) {
+        ret = esp_event_handler_register(ESLP_CLEANUP_EVENTS, 0, eslp_on_cleanup, NULL);
+        if (ret != ESP_OK) {
+            (void)esp_event_handler_unregister(BLE_CONN_MGR_EVENTS, ESP_EVENT_ANY_ID, eslp_on_conn_event);
+        }
+    }
     if (ret != ESP_OK) {
         (void)esp_event_handler_unregister(BLE_ESL_EVENTS, ESP_EVENT_ANY_ID, eslp_on_esl_event);
         (void)eslp_tag_cmd_deinit();
@@ -1275,6 +1527,12 @@ esp_err_t esp_ble_eslp_deinit(void)
         s_eslp.update_complete_disconnect_timer = NULL;
     }
 
+    (void)esp_event_handler_unregister(ESLP_CLEANUP_EVENTS, 0, eslp_on_cleanup);
+    if (s_eslp.cleanup_timer) {
+        (void)esp_timer_stop(s_eslp.cleanup_timer);
+        (void)esp_timer_delete(s_eslp.cleanup_timer);
+        s_eslp.cleanup_timer = NULL;
+    }
     (void)esp_event_handler_unregister(BLE_ESL_EVENTS, ESP_EVENT_ANY_ID, eslp_on_esl_event);
     (void)esp_event_handler_unregister(BLE_CONN_MGR_EVENTS, ESP_EVENT_ANY_ID, eslp_on_conn_event);
     (void)eslp_tag_cmd_deinit();
@@ -1333,10 +1591,7 @@ esp_err_t esp_ble_eslp_restore_association(const esp_ble_esl_address_t *addr,
     memcpy(s_eslp.bonded_peer_addr, peer_addr, 6);
     (void)esp_ble_conn_sm_set_bonding(false);
 
-    /* Flags-only AD so the first post-restore packets are not ESL-UUID
-     * (AP treats UUID ads as Unassociated). App may also prefetch this. */
-    static const uint8_t unsync_adv[] = { 0x02, 0x01, 0x06 };
-    (void)esp_ble_conn_adv_data_set(unsync_adv, sizeof(unsync_adv));
+    eslp_prepare_advertising();
 
     /* Valid path: Unassociated -> Configuring -> Unsynchronized */
     ret = eslp_set_state(BLE_ESLP_STATE_CONFIGURING);

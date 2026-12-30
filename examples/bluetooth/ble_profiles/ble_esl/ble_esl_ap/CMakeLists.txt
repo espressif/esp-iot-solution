@@ -9,8 +9,8 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
 set(BLE_ESL_SUPPORTED_TARGETS esp32h2 esp32h21 esp32h4 esp32c5 esp32c6 esp32c61 esp32s31)
 if(NOT IDF_TARGET IN_LIST BLE_ESL_SUPPORTED_TARGETS)
-    message(FATAL_ERROR
-        "ble_esl_ap requires a PAwR-capable target (ESP32-H2/H21/H4, C5/C6/C61, S31); current: ${IDF_TARGET}")
+    list(JOIN BLE_ESL_SUPPORTED_TARGETS ", " supported_targets)
+    message(FATAL_ERROR "ble_esl_ap does not support ${IDF_TARGET}. Choose one of ${supported_targets}.")
 endif()
 
 project(ble_esl_ap)

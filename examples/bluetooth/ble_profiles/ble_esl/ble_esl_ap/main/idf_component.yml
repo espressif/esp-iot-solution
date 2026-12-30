@@ -1,10 +1,10 @@
 dependencies:
   idf: ">=6.1"
   ble_conn_mgr:
-    version: "~1.*"
+    version: "^2.0.0"
     override_path: "../../../../../../components/bluetooth/ble_conn_mgr"
   ble_esl:
-    version: "~1.*"
+    version: "^1.2.0"
     override_path: "../../../../../../components/bluetooth/ble_profiles/std/ble_esl"
   ble_otp:
     version: "~0.2.*"

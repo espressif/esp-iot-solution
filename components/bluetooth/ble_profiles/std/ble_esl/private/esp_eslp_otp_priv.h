@@ -51,6 +51,8 @@ static inline int eslp_otp_id_to_image_index(const esp_ble_ots_id_t *id)
 #ifdef CONFIG_BLE_ESL_OTS_SUPPORT
 esp_err_t eslp_otp_tag_init(void);
 esp_err_t eslp_otp_tag_deinit(void);
+/* Record the completed write on the current ACL before a queued Update Complete. */
+void eslp_tag_note_image_written(uint16_t conn_handle);
 /**
  * @brief Clear all stored ESL image object contents
  */

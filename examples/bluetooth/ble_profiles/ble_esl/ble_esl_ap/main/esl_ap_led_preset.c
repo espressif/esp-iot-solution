@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/** Default steady-on LED preset (used when test mode 1 multi-demo is off). */
+/** Default steady-on LED preset. */
 
 #include "esl_ap_led_preset.h"
 

@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include "app_tag_events.h"
+#include "epaper.h"
 #include "esl_tag_hal.h"
 #include "esl_tag_storage.h"
 #include "esl_tag_image_store.h"
@@ -28,14 +29,10 @@ static const char *TAG = "app_esl_tag";
 #define BLE_STORE_MAX_BONDS_LOCAL 8
 #endif
 
-#ifndef CONFIG_ESL_TAG_MAX_IMAGES
-#define CONFIG_ESL_TAG_MAX_IMAGES CONFIG_BLE_ESL_MAX_IMAGES
-#endif
-
-_Static_assert(CONFIG_BLE_ESL_MAX_IMAGES >= 4, "OTS needs 4 image slots for the SSD1680 demo");
-_Static_assert(CONFIG_BLE_ESL_MAX_IMAGE_SIZE >= 4736, "OTS object must accept a 4736-byte SSD1680 frame");
-_Static_assert(CONFIG_ESL_TAG_MAX_IMAGES == CONFIG_BLE_ESL_MAX_IMAGES,
-               "reported image slots must match OTS objects");
+_Static_assert(CONFIG_BLE_ESL_MAX_IMAGES == ESL_IMG_PHYSICAL_SLOT_COUNT,
+               "Every advertised OTS object must have a persistent image slot");
+_Static_assert(CONFIG_BLE_ESL_MAX_IMAGE_SIZE >= EPAPER_SCREEN_BUFFER_SIZE,
+               "OTS object must accept a full SSD1680 frame");
 
 /* Same flags-only AD as ble_eslp Unsynchronized. Must be in place before
  * conn_mgr starts advertising, otherwise the first packets still carry
@@ -142,45 +139,51 @@ static void try_restore_association(void)
     ESP_LOGI(TAG, "Restored association, state=UNSYNCHRONIZED");
 }
 
-static void app_esl_set_capabilities(void)
+static esp_err_t app_esl_set_capabilities(void)
 {
+    /* Both backends use the App's landscape view of the portrait framebuffer. */
     esp_ble_esl_display_info_t display = {
-        .width = CONFIG_ESL_TAG_DISPLAY_WIDTH,
-        .height = CONFIG_ESL_TAG_DISPLAY_HEIGHT,
+        .width = EPAPER_H,
+        .height = EPAPER_W,
         .display_type = BLE_ESL_DISPLAY_TYPE_BLACK_WHITE,
     };
     esp_err_t ret = esp_ble_esl_set_display_info(&display, 1);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "set_display_info: %s", esp_err_to_name(ret));
+        return ret;
     }
 
     esp_ble_esl_image_info_t image = {
-        .max_image_index = (uint8_t)(CONFIG_ESL_TAG_MAX_IMAGES - 1),
+        .max_image_index = CONFIG_BLE_ESL_MAX_IMAGES - 1,
     };
     ret = esp_ble_esl_set_image_info(&image);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "set_image_info: %s", esp_err_to_name(ret));
+        return ret;
     }
 
 #if defined(CONFIG_BLE_ESL_LED_INFO)
-    uint8_t led_info = 0x3F;
+#if CONFIG_ESL_TAG_LED_BACKEND_GPIO && CONFIG_ESL_TAG_LED_GPIO >= 0
+    const uint8_t led_info = BLE_ESL_LED_TYPE_MONOCHROME << 6;
+#else
+    const uint8_t led_info = (BLE_ESL_LED_TYPE_SRGB << 6) | 0x3F;
+#if !CONFIG_ESL_TAG_LED_BACKEND_WS2812
+    ESP_LOGW(TAG, "LED Information enabled without a physical LED: simulating RGB in logs");
+#endif
+#endif
     ret = esp_ble_esl_set_led_info(&led_info, 1);
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "set_led_info: %s", esp_err_to_name(ret));
+        return ret;
     }
 #endif
 
 #if defined(CONFIG_BLE_ESL_SENSOR_INFO)
-    uint8_t sensor_info[3] = {
-        0x00,
-        0x4F,
-        0x00,
+    const uint8_t sensor_info[BLE_ESL_SENSOR_SHORT_LEN] = {
+        BLE_ESL_SENSOR_SIZE_SHORT,
+        ESL_TAG_AMBIENT_TEMP_PROPERTY_ID & 0xFF,
+        ESL_TAG_AMBIENT_TEMP_PROPERTY_ID >> 8,
     };
     ret = esp_ble_esl_set_sensor_info(sensor_info, sizeof(sensor_info));
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "set_sensor_info: %s", esp_err_to_name(ret));
-    }
 #endif
+    return ret;
 }
 
 esp_err_t app_esl_tag_init(void)
@@ -188,9 +191,13 @@ esp_err_t app_esl_tag_init(void)
     ESP_ERROR_CHECK(esl_tag_hal_init());
     ESP_ERROR_CHECK(esl_tag_storage_init());
 
-    app_esl_set_capabilities();
+    esp_err_t ret = app_esl_set_capabilities();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register Tag capabilities: %s", esp_err_to_name(ret));
+        return ret;
+    }
 
-    esp_err_t ret = esp_ble_eslp_init(NULL);
+    ret = esp_ble_eslp_init(NULL);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_ble_eslp_init failed: %s", esp_err_to_name(ret));
         return ret;
@@ -201,11 +208,7 @@ esp_err_t app_esl_tag_init(void)
      * esp_ble_conn_start(); product firmware could restore from app_esl_tag_init
      * because it inits NimBLE first. */
 
-    uint8_t ots_slots = CONFIG_ESL_TAG_MAX_IMAGES;
-    if (ots_slots > ESL_IMG_PHYSICAL_SLOT_COUNT) {
-        ots_slots = ESL_IMG_PHYSICAL_SLOT_COUNT;
-    }
-    ret = esl_tag_image_store_init(ots_slots);
+    ret = esl_tag_image_store_init(CONFIG_BLE_ESL_MAX_IMAGES);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esl_tag_image_store_init failed: %s", esp_err_to_name(ret));
         return ret;

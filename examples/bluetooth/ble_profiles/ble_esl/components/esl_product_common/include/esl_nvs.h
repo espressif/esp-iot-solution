@@ -16,7 +16,8 @@ extern "C" {
 esp_err_t esl_nvs_init(void);
 
 /**
- * Load versioned inventory blob.
+ * Load the committed manifest and its selected blocks. Old monolithic
+ * inventories are not imported; the new bonding policy requires reprovisioning.
  *
  * @return
  *  - ESP_OK on success (including empty inventory when key is missing)
@@ -27,7 +28,8 @@ esp_err_t esl_nvs_init(void);
 esp_err_t esl_nvs_load_inventory(esl_inventory_blob_t *blob);
 
 /**
- * Persist inventory blob. Updates header.generation and checksum before write.
+ * Stage changed blocks, then publish the new manifest. On failure the prior
+ * header is restored in RAM; caller-owned record edits are not rolled back.
  */
 esp_err_t esl_nvs_save_inventory(esl_inventory_blob_t *blob);
 

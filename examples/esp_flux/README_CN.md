@@ -38,7 +38,7 @@ idf.py flash monitor
 1. 构建并烧录 `ble_spp_server`，设备以 `ble-spp-server` 名称广播。
 2. 等待 Client 连接。连接参数就绪后，Server 记录收到的数据长度，并在发送会话空闲时持续发送 `SPP_TEST_TRANSFER_SIZE` 大小的测试数据（约 4.3 KB）。
 
-也可以使用 Android 12 及以上手机上的 [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) 调试 Server。从 [v0.0.1 发布页](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.0.1)安装 [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.0.1/app-debug.apk)，授予蓝牙权限，在 **Flux Data Transfer → Scan & Connect** 中连接 `ble-spp-server`，然后通过 **Transfer** 发送文本或示例数据，并在 **Logs** 查看消息。
+也可以使用 Android 12 及以上手机上的 [ESP BLE App](https://github.com/EspressifApps/esp-ble-app) 调试 Server。从 [v0.1.0 发布页](https://github.com/EspressifApps/esp-ble-app/releases/tag/v0.1.0)安装 [app-debug.apk](https://github.com/EspressifApps/esp-ble-app/releases/download/v0.1.0/app-debug.apk)，授予蓝牙权限，在 **Flux Data Transfer → Scan & Connect** 中连接 `ble-spp-server`，然后通过 **Transfer** 发送文本或示例数据，并在 **Logs** 查看消息。
 
 主界面用于进入 Flux Data Transfer；**Scan & Connect** 用于扫描 Server，Flux 服务过滤器可以不启用；**Transfer** 提供预设数据长度和文本输入框。截图展示的是未连接状态，因此发送控件不可用。
 

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -20,7 +21,6 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "os/os_mbuf.h"
-#include "host/ble_att.h"
 #include "host/ble_att.h"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
@@ -35,9 +35,11 @@
 #include "ble_esl_ap.h"
 #include "ble_esl_common.h"
 #include "app_inventory.h"
+#include "app_provision.h"
 #include "app_esl_ap.h"
 #include "app_recovery.h"
 #include "esl_ap_arbiter.h"
+#include "esl_ap_led_preset.h"
 #include "esl_image_manager.h"
 #include "sdkconfig.h"
 
@@ -62,9 +64,8 @@ static const char *TAG = "app_gateway";
 #define GW_TX_LINE_MAX      1024
 /* Leave room for {"v":1,"id":"<48>","ok":true,"data":...} envelope. */
 #define GW_DATA_MAX         (GW_TX_LINE_MAX - 80)
-/* One tag object after recovery-v1 + quarantine/ops_hint fields (~520B typical). */
-#define GW_TAG_JSON_MAX     768
-#define GW_RX_QUEUE_DEPTH   8
+/* Includes recovery, capability validity and the last transferred image. */
+#define GW_TAG_JSON_MAX     832
 #define GW_WORK_QUEUE_DEPTH 16
 /* Full SSD1680 128x296 1bpp frame. NUS JSONL+Base64 remains a temporary APP->AP
  * data path; see README "Temporary image upload transport". */
@@ -118,9 +119,6 @@ static char s_pending_cmd[32];
 static uint8_t s_pending_esl_id;
 static uint8_t s_pending_group_id;
 static uint8_t s_pending_opcode;
-static uint32_t s_next_app_request_id;
-
-#define APP_GATEWAY_PAWR_GUARD_MS  3000u
 
 static struct ble_gatt_chr_def s_chr_defs[3];
 static struct ble_gatt_svc_def s_svc_defs[2];
@@ -137,8 +135,6 @@ static void emit_recovery_summary_on_worker(void);
 static void emit_tag_recovery_on_worker(uint8_t slot);
 static bool json_get_string(const char *json, const char *key, char *out, size_t out_len);
 static bool json_get_int(const char *json, const char *key, int *out);
-static void parse_tag_selector(const char *json, int *esl_id, int *group_id);
-static bool json_get_tag_ble_addr(const char *json, char *out, size_t out_len, int *addr_type);
 static bool parse_ble_addr(const char *str, uint8_t out[6]);
 static const char *find_cmd(const char *json);
 static uint32_t crc32_calc(const uint8_t *data, size_t len);
@@ -508,7 +504,12 @@ void app_gateway_set_pawr_radio_hold(bool hold)
         ESP_LOGI(TAG, "NUS held for PAwR response slot");
         return;
     }
-    if (s_started && s_phone_conn == BLE_HS_CONN_HANDLE_NONE) {
+    if (!s_started) {
+        /* Recovery may release the hold before deferred app_gateway_start(). */
+        ESP_LOGI(TAG, "NUS hold released (gateway not started yet)");
+        return;
+    }
+    if (s_phone_conn == BLE_HS_CONN_HANDLE_NONE) {
         (void)start_nus_advertising();
     }
     ESP_LOGI(TAG, "NUS resumed after PAwR");
@@ -593,7 +594,7 @@ static bool pending_awaits_esl_response(void)
 void app_gateway_on_esl_response(uint8_t esl_id, uint8_t group_id, int resp_type)
 {
     /* PAwR completions are owned by esl_ap_arbiter (opcode-matched).
-     * ECP-only paths (unassociate) finish via app_esl_ap, not this hook. */
+     * Unassociate finishes via app_esl_ap, including local removal. */
     (void)esl_id;
     (void)group_id;
     (void)resp_type;
@@ -948,18 +949,8 @@ static bool reject_if_tag_transfer_busy(const char *id)
     return true;
 }
 
-static bool accept_pawr_cmd(const char *id, const char *cmd, uint8_t esl_id, uint8_t group_id)
+static void accept_command(const char *id, const char *cmd, uint8_t esl_id, uint8_t group_id)
 {
-    bool allow_during_provision =
-        (cmd != NULL && strcmp(cmd, "transfer_image_to_tag") == 0 &&
-         app_esl_ap_can_queue_image_update(esl_id, group_id));
-    if (s_busy || (app_esl_ap_pipeline_busy() && !allow_during_provision)) {
-        ESP_LOGW(TAG, "accept busy: new_cmd=%s pending=%s esl_id=%u group=%u pipeline=%d",
-                 cmd ? cmd : "?", s_pending_cmd, s_pending_esl_id, s_pending_group_id,
-                 (int)app_esl_ap_pipeline_busy());
-        reply_err(id, "busy", "command in flight");
-        return false;
-    }
     strncpy(s_pending_cmd, cmd, sizeof(s_pending_cmd) - 1);
     s_pending_cmd[sizeof(s_pending_cmd) - 1] = '\0';
     s_pending_esl_id = esl_id;
@@ -967,8 +958,43 @@ static bool accept_pawr_cmd(const char *id, const char *cmd, uint8_t esl_id, uin
     s_busy = true;
     ESP_LOGI(TAG, "accept cmd=%s esl_id=%u group=%u busy=1",
              cmd ? cmd : "?", esl_id, group_id);
-    reply_ok(id, "{\"status\":\"accepted\"}");
+    /* Also called on the AP task. Keep the ACK small (id is at most 47 bytes). */
+    char line[128];
+    snprintf(line, sizeof(line), "{\"v\":1,\"id\":\"%s\",\"ok\":true,\"data\":{\"status\":\"accepted\"}}", id);
+    emit_raw(line);
+}
+
+static bool accept_pawr_cmd(const char *id, const char *cmd, uint8_t esl_id, uint8_t group_id)
+{
+    if (s_busy || app_esl_ap_pipeline_busy()) {
+        ESP_LOGW(TAG, "accept busy: new_cmd=%s pending=%s esl_id=%u group=%u pipeline=%d",
+                 cmd ? cmd : "?", s_pending_cmd, s_pending_esl_id, s_pending_group_id,
+                 (int)app_esl_ap_pipeline_busy());
+        reply_err(id, "busy", "command in flight");
+        return false;
+    }
+    accept_command(id, cmd, esl_id, group_id);
     return true;
+}
+
+typedef struct {
+    const char *id;
+    uint8_t esl_id;
+    uint8_t group_id;
+    uint32_t total;
+    bool accepted;
+} gateway_image_request_t;
+
+static void image_update_accepted(void *arg)
+{
+    gateway_image_request_t *req = arg;
+    req->accepted = true;
+    accept_command(req->id, "transfer_image_to_tag", req->esl_id, req->group_id);
+    char prog[128];
+    snprintf(prog, sizeof(prog),
+             "{\"event\":\"image_transfer_progress\",\"esl_id\":%u,\"offset\":0,\"total\":%" PRIu32 "}",
+             req->esl_id, req->total);
+    emit_raw(prog);
 }
 
 static void reject_pawr_cmd(const char *code, const char *message)
@@ -1026,10 +1052,7 @@ static esp_err_t submit_app_pawr(uint8_t esl_id, uint8_t group_id, uint8_t opcod
 {
     esl_ap_arbiter_request_t req;
     memset(&req, 0, sizeof(req));
-    req.request_id = ++s_next_app_request_id;
-    if (req.request_id == 0) {
-        req.request_id = ++s_next_app_request_id;
-    }
+    req.request_id = esl_ap_arbiter_next_id();
     req.boot_id = app_recovery_boot_id();
     req.recovery_generation = 0;
     uint32_t rec_gen = 0;
@@ -1040,7 +1063,10 @@ static esp_err_t submit_app_pawr(uint8_t esl_id, uint8_t group_id, uint8_t opcod
     req.command_opcode = opcode;
     req.expected_response = expected;
     req.priority = ESL_AP_ARBITER_PRIO_APP;
-    req.guard_timeout_ms = APP_GATEWAY_PAWR_GUARD_MS;
+    req.guard_timeout_ms = BLE_ESL_AP_SUBMIT_MS;
+    if (esl_id != BLE_ESL_BROADCAST_ADDRESS) {
+        req.response_timeout_ms = BLE_ESL_AP_RESPONSE_MS;
+    }
     if (params != NULL && params_len > 0) {
         if (params_len > sizeof(req.params)) {
             return ESP_ERR_INVALID_ARG;
@@ -1060,11 +1086,8 @@ static void finish_pawr_dispatch(const char *cmd, uint8_t esl_id, uint8_t group_
         reject_pawr_cmd("not_ready", esp_err_to_name(ret));
         return;
     }
-    /* Broadcast: arbiter send_cb completes immediately and notifies via
-     * app_gateway_on_arbiter_complete. Unicast waits for Tag response/timeout. */
-    (void)cmd;
-    (void)esl_id;
-    (void)group_id;
+    /* Broadcasts finish on controller acceptance. For unicast the arbiter
+     * starts a separate response timer at that point. */
 }
 
 static void handle_esl_cmd(const char *id, const char *line)
@@ -1082,11 +1105,6 @@ static void handle_esl_cmd(const char *id, const char *line)
         reply_err(id, "invalid_argument", "missing cmd");
         return;
     }
-
-    int esl_id = 0, group_id = 0, display_index = 0, image_index = 0;
-    parse_tag_selector(json, &esl_id, &group_id);
-    json_get_int(json, "display_index", &display_index);
-    json_get_int(json, "image_index", &image_index);
 
     if (strcmp(cmd, "get_ap_status") == 0) {
         esl_product_inventory_t *inv = app_inventory_get();
@@ -1316,10 +1334,11 @@ static void handle_esl_cmd(const char *id, const char *line)
         return;
     }
 
-    if (strcmp(cmd, "provision_tag") == 0) {
+    bool reprovision = strcmp(cmd, "reprovision_tag") == 0;
+    if (reprovision || strcmp(cmd, "provision_tag") == 0) {
         char addr_str[20] = { 0 };
-        int addr_type = 0;
-        if (!json_get_tag_ble_addr(json, addr_str, sizeof(addr_str), &addr_type)) {
+        const char *tag = strstr(json, "\"tag\"");
+        if (!json_get_string(tag ? tag : json, "ble_addr", addr_str, sizeof(addr_str))) {
             reply_err(id, "invalid_argument", "missing tag.ble_addr");
             return;
         }
@@ -1328,50 +1347,52 @@ static void handle_esl_cmd(const char *id, const char *line)
             reply_err(id, "invalid_argument", "invalid ble_addr");
             return;
         }
-
-        int esl_id = 0;
-        int group_id = (int)CONFIG_ESL_AP_DEFAULT_GROUP_ID;
-        bool has_esl_id = json_get_int(json, "esl_id", &esl_id);
-        (void)json_get_int(json, "group_id", &group_id);
-
-        if (!has_esl_id) {
-            esl_product_tag_record_t *existing = app_inventory_find_by_addr(addr);
-            if (existing != NULL &&
-                    (existing->wire->provision_phase == ESL_PRODUCT_PHASE_PREPARED ||
-                     existing->wire->provision_phase == ESL_PRODUCT_PHASE_BONDED ||
-                     existing->wire->provision_phase == ESL_PRODUCT_PHASE_CONFIGURED)) {
-                esl_id = existing->wire->esl_id;
-                group_id = existing->wire->group_id;
-            } else {
-                uint8_t alloc_id = 0;
-                uint8_t alloc_group = (uint8_t)group_id;
-                if (app_inventory_allocate_esl_id(&alloc_id, &alloc_group) != ESP_OK) {
-                    reply_err(id, "busy", "no free esl_id");
-                    return;
-                }
-                esl_id = alloc_id;
-                group_id = alloc_group;
+        if (reprovision) {
+            char canonical[18];
+            format_addr(addr, canonical, sizeof(canonical));
+            if (!tag || strcasecmp(addr_str, canonical) != 0) {
+                reply_err(id, "invalid_argument", "invalid tag.ble_addr");
+                return;
             }
-        } else if (esl_id < 0 || esl_id > 0xFE) {
-            reply_err(id, "invalid_argument", "esl_id out of range");
+        }
+
+        app_provision_target_t target;
+        esp_err_t ret = reprovision ? app_reprovision_parse_target(json, &target) :
+                        app_provision_parse_target(json, addr, &target);
+        if (ret == ESP_ERR_NO_MEM) {
+            reply_err(id, "busy", "no free esl_id");
+            return;
+        }
+        if (ret != ESP_OK) {
+            reply_err(id, "invalid_argument", "invalid or conflicting group_id, esl_id or addr_type");
             return;
         }
 
-        if (app_esl_ap_is_provisioning()) {
+        if (app_esl_ap_is_provisioning() || (reprovision && s_busy)) {
             reply_err(id, "busy", "provision in progress");
             return;
         }
 
-        ESP_LOGI(TAG, "provision_tag %s addr_type=%d esl_id=%d group=%d",
-                 addr_str, addr_type, esl_id, group_id);
-        esp_err_t pret = app_esl_ap_provision_tag(addr, (uint8_t)addr_type,
-                                                  (uint8_t)esl_id, (uint8_t)group_id);
+        ESP_LOGI(TAG, "%s %s addr_type=%u esl_id=%u group=%u",
+                 cmd, addr_str, target.addr_type, target.esl_id, target.group_id);
+        esp_err_t pret = reprovision ?
+                         app_esl_ap_reprovision_tag(addr, target.addr_type, target.esl_id, target.group_id) :
+                         app_esl_ap_provision_tag(addr, target.addr_type, target.esl_id, target.group_id);
+        if (pret == ESP_ERR_NOT_FOUND) {
+            reply_err(id, "tag_not_found", "tag not in inventory");
+            return;
+        }
+        if (pret == ESP_ERR_NOT_ALLOWED) {
+            reply_err(id, "not_ready", "tag not eligible for reprovision");
+            return;
+        }
         if (pret == ESP_ERR_INVALID_STATE) {
             reply_err(id, "busy", "cannot start provision");
             return;
         }
         if (pret == ESP_ERR_INVALID_ARG) {
-            reply_err(id, "invalid_argument", "tag or esl_id already provisioned");
+            reply_err(id, "invalid_argument", reprovision ? "tag identity mismatch" :
+                      "tag or esl_id already provisioned");
             return;
         }
         if (pret != ESP_OK) {
@@ -1379,12 +1400,44 @@ static void handle_esl_cmd(const char *id, const char *line)
             return;
         }
 
-        char data[96];
+        char data[112];
         snprintf(data, sizeof(data),
-                 "{\"status\":\"accepted\",\"esl_id\":%d,\"group_id\":%d}",
-                 esl_id, group_id);
+                 "{\"status\":\"accepted\",\"esl_id\":%u,\"group_id\":%u,\"provision_stage\":\"connecting\"}",
+                 target.esl_id, target.group_id);
         reply_ok(id, data);
         return;
+    }
+
+    bool cancel = strcmp(cmd, "cancel_provision") == 0;
+    bool unassociate = strcmp(cmd, "unassociate") == 0;
+    /* Never default a removal request to Tag 0 in group 0. */
+    bool removing = cancel || unassociate;
+    int esl_id = removing ? -1 : 0, group_id = removing ? -1 : 0;
+    if (!app_parse_tag_selector(json, &esl_id, &group_id) ||
+            (removing && (esl_id < 0 || esl_id == BLE_ESL_BROADCAST_ADDRESS || group_id < 0))) {
+        reply_err(id, "invalid_argument", "invalid tag group_id or esl_id");
+        return;
+    }
+    int display_index = CONFIG_ESL_AP_DEFAULT_DISPLAY_INDEX;
+    int image_index = CONFIG_ESL_AP_DEFAULT_IMAGE_INDEX;
+    bool display = strcmp(cmd, "display_image") == 0;
+    bool refresh = strcmp(cmd, "refresh_display") == 0;
+    if (display || refresh) {
+        if (!provision_get_byte(json, "\"display_index\"", &display_index) ||
+                (display && !provision_get_byte(json, "\"image_index\"", &image_index))) {
+            reply_err(id, "invalid_argument", "invalid display or image index");
+            return;
+        }
+        esl_product_tag_record_t view;
+        if (!is_group_broadcast(esl_id) && find_tag_view(esl_id, group_id, &view)) {
+            const esl_product_tag_wire_t *w = view.wire;
+            uint8_t known = esl_product_known_capabilities(w);
+            if (((known & ESL_PRODUCT_CAP_DISPLAY) && display_index >= w->num_displays) ||
+                    (display && !esl_product_image_index_allowed(w, (uint8_t)image_index))) {
+                reply_err(id, "invalid_argument", "display or image index unsupported by tag");
+                return;
+            }
+        }
     }
 
     if (strcmp(cmd, "ping") == 0) {
@@ -1399,7 +1452,7 @@ static void handle_esl_cmd(const char *id, const char *line)
         return;
     }
 
-    if (strcmp(cmd, "display_image") == 0) {
+    if (display) {
         if (!prepare_pawr_dispatch(id, cmd, (uint8_t)esl_id, (uint8_t)group_id)) {
             return;
         }
@@ -1412,7 +1465,7 @@ static void handle_esl_cmd(const char *id, const char *line)
         return;
     }
 
-    if (strcmp(cmd, "refresh_display") == 0) {
+    if (refresh) {
         if (!prepare_pawr_dispatch(id, cmd, (uint8_t)esl_id, (uint8_t)group_id)) {
             return;
         }
@@ -1425,8 +1478,12 @@ static void handle_esl_cmd(const char *id, const char *line)
         return;
     }
 
-    if (strcmp(cmd, "cancel_provision") == 0) {
-        esp_err_t cret = app_inventory_cancel_provision((uint8_t)esl_id, (uint8_t)group_id);
+    if (cancel) {
+        esp_err_t cret = app_esl_ap_cancel_provision((uint8_t)esl_id, (uint8_t)group_id);
+        if (cret == ESP_ERR_NOT_ALLOWED) {
+            reply_err(id, "busy", "provision in progress");
+            return;
+        }
         if (cret == ESP_ERR_NOT_FOUND) {
             reply_err(id, "tag_not_found", "tag not in inventory");
             return;
@@ -1443,11 +1500,7 @@ static void handle_esl_cmd(const char *id, const char *line)
         return;
     }
 
-    if (strcmp(cmd, "unassociate") == 0) {
-        if (is_group_broadcast((uint8_t)esl_id)) {
-            reply_err(id, "invalid_argument", "unassociate does not support group broadcast");
-            return;
-        }
+    if (unassociate) {
         if (!app_inventory_esl_id_in_use((uint8_t)esl_id, (uint8_t)group_id)) {
             reply_err(id, "tag_not_found", "tag not in inventory");
             return;
@@ -1467,8 +1520,18 @@ static void handle_esl_cmd(const char *id, const char *line)
     }
 
     if (strcmp(cmd, "led_control") == 0) {
-        int color_red = 3, color_green = 0, color_blue = 0, brightness = 3;
-        int repeat_type = 1, repeats_duration = 0, led_index = 0;
+        esl_product_tag_record_t view;
+        if (!is_group_broadcast(esl_id) && find_tag_view(esl_id, group_id, &view) &&
+                (esl_product_known_capabilities(view.wire) & ESL_PRODUCT_CAP_LED) &&
+                !(view.wire->capability_flags & ESL_PRODUCT_CAP_LED)) {
+            reply_err(id, "invalid_argument", "tag has no LED");
+            return;
+        }
+        esl_ap_led_settings_t led;
+        esl_ap_led_fill_default_settings(&led);
+        int color_red = led.color_red, color_green = led.color_green;
+        int color_blue = led.color_blue, brightness = led.brightness;
+        int repeat_type = led.repeat_type, repeats_duration = led.repeats_duration, led_index = 0;
         int bit_off_period = 0, bit_on_period = 0;
         char pattern_hex[16] = { 0 };
         json_get_int(json, "color_red", &color_red);
@@ -1482,14 +1545,12 @@ static void handle_esl_cmd(const char *id, const char *line)
         json_get_int(json, "bit_on_period", &bit_on_period);
         bool has_pattern = json_get_string(json, "pattern", pattern_hex, sizeof(pattern_hex));
 
-        esl_ap_led_settings_t led = {
-            .color_red = (uint8_t)color_red,
-            .color_green = (uint8_t)color_green,
-            .color_blue = (uint8_t)color_blue,
-            .brightness = (uint8_t)brightness,
-            .repeat_type = (uint8_t)repeat_type,
-            .repeats_duration = (uint16_t)repeats_duration,
-        };
+        led.color_red = (uint8_t)color_red;
+        led.color_green = (uint8_t)color_green;
+        led.color_blue = (uint8_t)color_blue;
+        led.brightness = (uint8_t)brightness;
+        led.repeat_type = (uint8_t)repeat_type;
+        led.repeats_duration = (uint16_t)repeats_duration;
 
         if (has_pattern) {
             /* pattern: exactly 10 hex chars = 40-bit flashing pattern (LE bytes). */
@@ -1659,12 +1720,18 @@ static void handle_esl_cmd(const char *id, const char *line)
             s_up_active = false;
             return;
         }
-        uint8_t slot = 0;
-        json_get_int(json, "image_index", (int *)&image_index);
-        slot = (uint8_t)image_index;
-        esp_err_t er = esl_image_manager_store_runtime(s_up_image_id, slot, s_up_version,
+        if (!provision_get_byte(json, "\"image_index\"", &image_index)) {
+            reply_err(id, "invalid_argument", "invalid upload image index");
+            s_up_active = false;
+            return;
+        }
+        esp_err_t er = esl_image_manager_store_runtime(s_up_image_id, (uint8_t)image_index, s_up_version,
                                                        s_up_buf, s_up_received);
         s_up_active = false;
+        if (er == ESP_ERR_INVALID_ARG) {
+            reply_err(id, "invalid_argument", "invalid upload image index or data");
+            return;
+        }
         if (er != ESP_OK) {
             reply_err(id, "internal", "store failed");
             return;
@@ -1692,23 +1759,25 @@ static void handle_esl_cmd(const char *id, const char *line)
             reply_err(id, "image_invalid", "image not found");
             return;
         }
-        if (!accept_pawr_cmd(id, cmd, (uint8_t)esl_id, (uint8_t)group_id)) {
+        esl_product_tag_record_t view;
+        if (find_tag_view(esl_id, group_id, &view) && !esl_product_image_index_allowed(view.wire, img.image_index)) {
+            reply_err(id, "invalid_argument", "image index unsupported by tag");
             return;
         }
-        esp_err_t xret = app_esl_ap_request_image_update_id((uint8_t)esl_id,
-                                                            (uint8_t)group_id,
-                                                            (uint32_t)image_id);
-        if (xret != ESP_OK) {
-            if (s_pending_cmd[0] != '\0') {
-                reject_pawr_cmd("not_ready", esp_err_to_name(xret));
-            }
+        if (s_busy) {
+            reply_err(id, "busy", "command in flight");
             return;
         }
-        char prog[128];
-        snprintf(prog, sizeof(prog),
-                 "{\"event\":\"image_transfer_progress\",\"esl_id\":%u,\"offset\":0,\"total\":%" PRIu32 "}",
-                 esl_id, img.data_len);
-        emit_raw(prog);
+        /* The gateway worker waits while the AP orders this request against
+         * CONFIGURED. Once accepted, even immediate failures use command_result. */
+        gateway_image_request_t req = {
+            .id = id, .esl_id = esl_id, .group_id = group_id, .total = img.data_len,
+        };
+        esp_err_t xret = app_esl_ap_submit_image_update(esl_id, group_id, (uint32_t)image_id,
+                                                        image_update_accepted, &req);
+        if (!req.accepted) {
+            reply_err(id, xret == ESP_ERR_INVALID_STATE ? "busy" : "not_ready", esp_err_to_name(xret));
+        }
         return;
     }
 
@@ -1730,7 +1799,7 @@ static void handle_line(const char *line)
                  "{\"protocol\":\"esl-jsonl-v1\",\"fw_ver\":\"0.1.0\",\"device_name\":\"ESP-ESL-AP\","
                  "\"max_chunk\":192,\"max_line\":1024,\"encrypted\":false,"
                  "\"capabilities\":[\"hello\",\"get_ap_status\",\"list_tags\",\"scan_start\",\"scan_stop\","
-                 "\"provision_tag\",\"cancel_provision\",\"unassociate\",\"ping\",\"led_control\","
+                 "\"provision_tag\",\"reprovision_tag\",\"cancel_provision\",\"unassociate\",\"ping\",\"led_control\","
                  "\"display_image\",\"refresh_display\",\"upload_image_begin\",\"upload_image_chunk\","
                  "\"upload_image_end\",\"transfer_image_to_tag\",\"recovery-v1\",\"list-tags-pagination\","
                  "\"group-broadcast\"]}");
@@ -1994,25 +2063,39 @@ static int format_tag_json(char *out, size_t out_len, const esl_product_tag_reco
         snprintf(q_buf, sizeof(q_buf), "null");
     }
     const char *ops_hint = "null";
+    const char *reprovision = "null";
+    if (w->reprovision_pending) {
+        reprovision = app_esl_ap_is_reprovisioning(w->esl_id, w->group_id) ? "\"running\"" : "\"retry\"";
+    }
     if (w->quarantine_reason == ESL_PRODUCT_QUARANTINE_TAG_UNASSOCIATED) {
         ops_hint = "\"requires reprovision\"";
     }
 
+    const char *stage = app_esl_ap_provision_stage(w->esl_id, w->group_id);
+    char stage_json[48] = { 0 };
+    if (stage) {
+        snprintf(stage_json, sizeof(stage_json), ",\"provision_stage\":\"%s\"", stage);
+    }
     return snprintf(out, out_len,
                     "{\"ble_addr\":\"%s\",\"addr_type\":%u,\"esl_id\":%u,\"group_id\":%u,"
                     "\"esl_addr\":%u,\"state\":\"%s\",\"current_image_index\":%u,"
                     "\"has_display\":%s,\"has_led\":%s,\"has_sensor\":%s,"
+                    "\"has_image\":%s,\"capability_known_mask\":%u,"
+                    "\"image_known\":%s,\"image_version\":%" PRIu32 ",\"image_length\":%" PRIu32 ","
                     "\"num_displays\":%u,\"max_image_index\":%u,\"valid\":true,"
                     "\"product_state\":\"%s\",\"esl_runtime_state\":\"%s\",\"associated\":%s,"
                     "\"desired_state\":\"%s\",\"time_synced\":%s,\"recovery_generation\":%" PRIu32 ","
                     "\"last_seen_uptime_ms\":%" PRId64 ",\"retry_count\":%u,"
                     "\"failure_reason\":%s,\"provision_phase\":\"%s\","
-                    "\"quarantine_reason\":%s,\"ops_hint\":%s}",
+                    "\"quarantine_reason\":%s,\"ops_hint\":%s,\"reprovision_state\":%s%s}",
                     addr, w->addr_type, w->esl_id, w->group_id, esl_addr,
                     legacy_sync_state(view), w->current_image_index,
                     (w->capability_flags & ESL_PRODUCT_CAP_DISPLAY) ? "true" : "false",
                     (w->capability_flags & ESL_PRODUCT_CAP_LED) ? "true" : "false",
                     (w->capability_flags & ESL_PRODUCT_CAP_SENSOR) ? "true" : "false",
+                    (w->capability_flags & ESL_PRODUCT_CAP_IMAGE) ? "true" : "false",
+                    esl_product_known_capabilities(w), w->image_known ? "true" : "false",
+                    esl_product_rd_le32(w->image_version_le), esl_product_rd_le32(w->image_length_le),
                     w->num_displays, w->max_image_index,
                     product_state_str(rt->product_state),
                     state_to_str(rt->esl_runtime_state),
@@ -2025,7 +2108,7 @@ static int format_tag_json(char *out, size_t out_len, const esl_product_tag_reco
                     fail_buf,
                     provision_phase_str(w->provision_phase),
                     q_buf,
-                    ops_hint);
+                    ops_hint, reprovision, stage_json);
 }
 
 static void format_addr(const uint8_t addr[6], char *out, size_t out_len)
@@ -2073,37 +2156,6 @@ static bool json_get_int(const char *json, const char *key, int *out)
         return false;
     }
     *out = atoi(p + 1);
-    return true;
-}
-
-static void parse_tag_selector(const char *json, int *esl_id, int *group_id)
-{
-    const char *tag = strstr(json, "\"tag\"");
-    const char *scope = tag != NULL ? tag : json;
-
-    if (!json_get_int(scope, "esl_id", esl_id)) {
-        json_get_int(json, "esl_id", esl_id);
-    }
-    if (!json_get_int(scope, "group_id", group_id)) {
-        json_get_int(json, "group_id", group_id);
-    }
-}
-
-static bool json_get_tag_ble_addr(const char *json, char *out, size_t out_len, int *addr_type)
-{
-    const char *tag = strstr(json, "\"tag\"");
-    const char *scope = tag != NULL ? tag : json;
-    if (!json_get_string(scope, "ble_addr", out, out_len)) {
-        return false;
-    }
-    if (addr_type != NULL) {
-        int at = 0;
-        if (json_get_int(scope, "addr_type", &at)) {
-            *addr_type = at;
-        } else {
-            *addr_type = 0;
-        }
-    }
     return true;
 }
 

@@ -130,7 +130,7 @@ void app_tag_events_handle(void *handler_args, esp_event_base_t base, int32_t id
         if (!ev) {
             break;
         }
-        uint8_t sensor_data[8];
+        uint8_t sensor_data[ESL_TAG_TEMPERATURE8_BYTES];
         size_t sensor_len = 0;
         if (esl_tag_sensor_read(ev->sensor_index, sensor_data, sizeof(sensor_data),
                                 &sensor_len) == ESP_OK) {

@@ -168,21 +168,22 @@ static esp_err_t wait_busy_sem(epaper_panel_t *panel)
     const TickType_t start = xTaskGetTickCount();
     const TickType_t timeout_ticks = pdMS_TO_TICKS(EPAPER_BUSY_TIMEOUT_MS);
 
-    /* IRQ path (NEGEDGE) plus poll sampling so logs can classify wiring faults. */
-    while ((xTaskGetTickCount() - start) < timeout_ticks) {
-        if (xSemaphoreTake(panel->busy_state, pdMS_TO_TICKS(50)) == pdTRUE) {
-            ESP_LOGI(TAG, "BUSY IRQ ok (pin=%d level_now=%d)",
-                     CONFIG_EPAPER_PIN_NUM_BUSY, EPAPER_BUSY());
-            return ESP_OK;
-        }
+    /* The BUSY edge can be missed in light sleep. The timed wait lets the
+     * system sleep and still checks the live level after a timer wakeup. */
+    const TickType_t poll_ticks = pdMS_TO_TICKS(50);
+    TickType_t elapsed;
+    while ((elapsed = xTaskGetTickCount() - start) < timeout_ticks) {
+        /* Sample more frequently until the controller has asserted BUSY. */
+        const TickType_t interval = saw_high && poll_ticks > 0 ? poll_ticks : 1;
+        const TickType_t remaining = timeout_ticks - elapsed;
+        const bool got_edge = xSemaphoreTake(panel->busy_state, interval < remaining ? interval : remaining) == pdTRUE;
         int lvl = EPAPER_BUSY();
         if (lvl != 0) {
             saw_high = 1;
         } else {
             saw_low = 1;
-            /* Already idle: accept poll completion even if edge IRQ was missed. */
-            if (saw_high) {
-                ESP_LOGI(TAG, "BUSY poll ok after busy (pin=%d)", CONFIG_EPAPER_PIN_NUM_BUSY);
+            if (saw_high || got_edge) {
+                ESP_LOGI(TAG, "BUSY complete (pin=%d, IRQ=%d)", CONFIG_EPAPER_PIN_NUM_BUSY, got_edge);
                 return ESP_OK;
             }
         }
@@ -191,24 +192,6 @@ static esp_err_t wait_busy_sem(epaper_panel_t *panel)
     log_busy_diag("sem_wait", start_lvl, saw_high, saw_low, EPAPER_BUSY());
     ESP_LOGE(TAG, "Epaper BUSY semaphore timeout");
     return ESP_ERR_TIMEOUT;
-}
-
-static esp_err_t epaper_update(epaper_panel_t *panel)
-{
-    esp_err_t ret = epaper_write_command(panel->spi_handle, EPAPER_UPDATE_CTRL_CMD, false);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-    const uint8_t data = EPAPER_UPDATE_SEQUENCE_DATA;
-    ret = epaper_write_data(panel->spi_handle, &data, 1);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-    ret = epaper_write_command(panel->spi_handle, EPAPER_UPDATE_SEQUENCE_ACTIVATE_CMD, false);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-    return wait_busy_sem(panel);
 }
 
 static esp_err_t epaper_busy_intr_enable(epaper_panel_t *panel)
@@ -225,6 +208,29 @@ static esp_err_t epaper_busy_intr_enable(epaper_panel_t *panel)
         panel->busy_intr_enabled = true;
     }
     return ret;
+}
+
+static esp_err_t epaper_update(epaper_panel_t *panel)
+{
+    esp_err_t ret = epaper_write_command(panel->spi_handle, EPAPER_UPDATE_CTRL_CMD, false);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    const uint8_t data = EPAPER_UPDATE_SEQUENCE_DATA;
+    ret = epaper_write_data(panel->spi_handle, &data, 1);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    /* Only accept BUSY edges from the activation, after the frame upload. */
+    ret = epaper_busy_intr_enable(panel);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = epaper_write_command(panel->spi_handle, EPAPER_UPDATE_SEQUENCE_ACTIVATE_CMD, false);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    return wait_busy_sem(panel);
 }
 
 esp_err_t epaper_busy_intr_disable(epaper_handle_t epaper_handle)
@@ -247,21 +253,14 @@ static esp_err_t epaper_send_frame(epaper_panel_t *panel, const uint8_t *frame, 
         return ESP_ERR_INVALID_ARG;
     }
 
-    esp_err_t ret = epaper_busy_intr_enable(panel);
+    esp_err_t ret = epaper_write_command(panel->spi_handle, 0x24, false);
     if (ret != ESP_OK) {
-        return ret;
-    }
-
-    ret = epaper_write_command(panel->spi_handle, 0x24, false);
-    if (ret != ESP_OK) {
-        (void)epaper_busy_intr_disable((epaper_handle_t)panel);
         ESP_LOGE(TAG, "Failed to write command 0x24");
         return ret;
     }
 
     ret = epaper_write_data(panel->spi_handle, frame, (int)len);
     if (ret != ESP_OK) {
-        (void)epaper_busy_intr_disable((epaper_handle_t)panel);
         ESP_LOGE(TAG, "Failed to write framebuffer");
         return ret;
     }
@@ -755,6 +754,8 @@ esp_err_t epaper_create(spi_host_device_t spi_host_id, epaper_handle_t *out_hand
     panel->config.buscfg.quadwp_io_num = -1;
     panel->config.buscfg.quadhd_io_num = -1;
     panel->config.buscfg.max_transfer_sz = EPAPER_SCREEN_BUFFER_SIZE + 8;
+    /* Leave SPICOMMON_BUSFLAG_SLP_ALLOW_PD clear. The live SPI bus keeps the
+     * peripheral domain powered in light sleep so panel GPIOs keep driving. */
 
     panel->config.devcfg.clock_speed_hz = 10 * 1000 * 1000;
     panel->config.devcfg.mode = 0;

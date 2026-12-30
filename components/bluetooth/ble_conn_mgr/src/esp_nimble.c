@@ -45,8 +45,10 @@
 #define BLE_CONN_MGR_NIMBLE_USE_EXT_GAP 0
 #endif
 
-#if MYNEWT_VAL(BLE_SM_SC)
+#if MYNEWT_VAL(BLE_SM_SC) || defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
 #include "ble_hs_priv.h"
+#endif
+#if MYNEWT_VAL(BLE_SM_SC)
 #include "ble_sm_priv.h"
 #endif
 #include "os/os_mempool.h"
@@ -102,12 +104,14 @@ typedef struct {
     uint16_t conn_handle;
     uint8_t peer_addr[6];
     uint8_t peer_addr_type;
+    uint32_t attempt_id;
 } blecm_evt_connected_t;
 
 typedef struct {
     int status;
     uint8_t peer_addr[6];
     uint8_t peer_addr_type;
+    uint32_t attempt_id;
 } blecm_evt_connect_failed_t;
 
 typedef struct {
@@ -280,6 +284,7 @@ typedef struct esp_ble_conn_pending_t {
     SLIST_ENTRY(esp_ble_conn_pending_t) next;
     uint8_t peer_addr[6];
     uint8_t peer_addr_type;
+    uint32_t attempt_id;
     int64_t start_us;
 } esp_ble_conn_pending_t;
 SLIST_HEAD(esp_ble_conn_pending_list_t, esp_ble_conn_pending_t);
@@ -309,6 +314,9 @@ typedef struct {
     esp_ble_conn_scan_cb_t scan_cb;
     void *scan_cb_arg;
     SemaphoreHandle_t list_lock;
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    SemaphoreHandle_t connect_lock; /* Serializes GAP submissions with ID-scoped cancellation. */
+#endif
     struct esp_ble_conn_link_list_t link_list;
     struct esp_ble_conn_pending_list_t pending_list;
 } esp_ble_conn_mgr_ctx_t;
@@ -330,6 +338,7 @@ SLIST_HEAD(esp_ble_conn_l2cap_coc_cb_ctx_list, esp_ble_conn_l2cap_coc_cb_ctx_t);
 typedef struct esp_ble_conn_session_t {
     uint8_t                    *device_name;           /* Local name for peripheral (broadcast when advertising) */
     uint8_t                    *remote_name;           /* Remote name for central (target to connect when scan_cb is NULL) */
+    int32_t                     auto_connect_timeout_ms; /* GAP duration when a scan result triggers a connection */
 
     uint16_t                    adv_data_len;           /* Advertisement data length, it is also used by extended */
     uint16_t                    adv_rsp_data_len;       /* Scan responses data length, it is also used by extended */
@@ -375,7 +384,6 @@ typedef struct esp_ble_conn_session_t {
 
     QueueHandle_t               queue;
 
-    esp_ble_conn_nimble_cb_t    *connect_cb;            /* Client connect callback */
     esp_ble_conn_nimble_cb_t    *disconnect_cb;         /* Client disconnect callback */
     esp_ble_conn_nimble_cb_t    *set_mtu_cb;            /* MTU set callback */
 
@@ -431,14 +439,17 @@ static uint16_t s_last_disconnect_conn_handle = BLE_CONN_HANDLE_INVALID;
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
 static SemaphoreHandle_t s_connect_cancel_sem;
 static volatile bool s_connect_cancelling;
-static bool esp_ble_conn_on_outgoing_connect_failed(ble_addr_t *addr);
+static bool esp_ble_conn_on_outgoing_connect_failed(uint32_t attempt_id, ble_addr_t *addr);
+static bool esp_ble_conn_pending_take(uint32_t attempt_id, ble_addr_t *addr);
 #endif
 #define BLE_CONN_MGR_LIST_LOCK_TIMEOUT_MS 2000
 #define BLE_CONN_EVENT_WAIT_TIMEOUT_MS 5000
-/* Connect attempts use a 30 s NimBLE duration; anything older has no initiating procedure left. */
+#define BLE_CONN_MGR_AUTO_CONNECT_TIMEOUT_MS 30000
+/* Only reclaim old bookkeeping when NimBLE has no active initiating procedure. */
 #define BLE_CONN_MGR_CONNECT_PENDING_STALE_MS 35000
 
 static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg);
+static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg, uint32_t attempt_id);
 static void esp_ble_conn_gap_chr_changed(uint16_t uuid);
 static esp_err_t esp_ble_conn_refresh_adv_if_active(esp_ble_conn_session_t *conn_session);
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
@@ -750,7 +761,7 @@ static bool esp_ble_conn_pending_remove_stale(void)
     return true;
 }
 
-static esp_err_t esp_ble_conn_pending_add(const ble_addr_t *addr)
+static esp_err_t esp_ble_conn_pending_add(const ble_addr_t *addr, uint32_t attempt_id)
 {
     esp_ble_conn_pending_t *pending = NULL;
 
@@ -763,6 +774,7 @@ static esp_err_t esp_ble_conn_pending_add(const ble_addr_t *addr)
         return ESP_ERR_NO_MEM;
     }
     pending->peer_addr_type = addr->type;
+    pending->attempt_id = attempt_id;
     memcpy(pending->peer_addr, addr->val, sizeof(pending->peer_addr));
     pending->start_us = esp_timer_get_time();
     if (!esp_ble_conn_mgr_lock()) {
@@ -792,7 +804,7 @@ static bool esp_ble_conn_pending_remove(const ble_addr_t *addr)
     }
 
     SLIST_FOREACH(pending, &s_mgr_ctx.pending_list, next) {
-        if (pending->peer_addr_type == addr->type &&
+        if (!pending->attempt_id && pending->peer_addr_type == addr->type &&
                 memcmp(pending->peer_addr, addr->val, sizeof(pending->peer_addr)) == 0) {
             break;
         }
@@ -1684,7 +1696,7 @@ static esp_err_t esp_ble_conn_scan(esp_ble_conn_session_t *conn_session)
     return ESP_FAIL;
 }
 
-static void esp_ble_conn_post_connect_failed(const ble_addr_t *addr, int status)
+static void esp_ble_conn_post_connect_failed(const ble_addr_t *addr, int status, uint32_t attempt_id)
 {
     if (!addr) {
         return;
@@ -1693,13 +1705,64 @@ static void esp_ble_conn_post_connect_failed(const ble_addr_t *addr, int status)
     blecm_evt_connect_failed_t event = {
         .status = status,
         .peer_addr_type = addr->type,
+        .attempt_id = attempt_id,
     };
     memcpy(event.peer_addr, addr->val, sizeof(event.peer_addr));
     esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_CONNECT_FAILED,
                    &event, sizeof(event), portMAX_DELAY);
 }
 
-static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr)
+/* NimBLE saves cb_arg on the ACL, including across connection reattempts. Use
+ * the ID itself, never a pointer to pending storage that cancellation frees. */
+static int esp_ble_conn_tracked_gap_event(struct ble_gap_event *event, void *arg)
+{
+    uint32_t attempt_id = (uint32_t)(uintptr_t)arg;
+    ble_addr_t addr;
+
+    if (!event || !attempt_id || !s_conn_session) {
+        return 0;
+    }
+    if (event->type == BLE_GAP_EVENT_DISCONNECT ||
+            (event->type == BLE_GAP_EVENT_CONNECT && event->connect.status)) {
+        /* Some NimBLE reattempt failures arrive as DISCONNECT before CONNECT. */
+        if (esp_ble_conn_on_outgoing_connect_failed(attempt_id, &addr)) {
+            int status = event->type == BLE_GAP_EVENT_CONNECT ? event->connect.status : event->disconnect.reason;
+            esp_ble_conn_post_connect_failed(&addr, status, attempt_id);
+        }
+        return 0;
+    }
+    if (event->type != BLE_GAP_EVENT_CONNECT) {
+        return 0;
+    }
+
+    uint16_t handle = event->connect.conn_handle;
+    bool accepted = esp_ble_conn_pending_take(attempt_id, NULL);
+    /* A delayed callback can name a recycled handle, even for the same peer.
+     * Verify the live ACL's callback and token before acting on that handle. */
+    ble_hs_lock();
+    struct ble_hs_conn *conn = ble_hs_conn_find(handle);
+    bool owned = conn && conn->bhc_cb == esp_ble_conn_tracked_gap_event && conn->bhc_cb_arg == arg;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
+    if (owned && !accepted) {
+        (void)ble_gap_terminate_with_conn(conn, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    ble_hs_unlock();
+#else
+    ble_hs_unlock();
+    /* Older hosts only expose the locking API. GAP runs on the host task. */
+    if (owned && !accepted) {
+        (void)ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+#endif
+    /* Only accepted links switch to the session callback for MTU, security,
+     * data and disconnect. A retired ACL's disconnect stays isolated here. */
+    if (owned && accepted && ble_gap_set_event_cb(handle, esp_ble_conn_gap_event, s_conn_session) == 0) {
+        esp_ble_conn_connect_cb(event, s_conn_session, attempt_id);
+    }
+    return 0;
+}
+
+static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr, int32_t duration_ms, uint32_t attempt_id)
 {
     esp_ble_conn_link_t *exist_link = NULL;
     esp_err_t rc = ESP_OK;
@@ -1714,7 +1777,7 @@ static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr)
         .supervision_timeout = 200
     };
 
-    if (!addr || !s_conn_session) {
+    if (!addr || !s_conn_session || duration_ms <= 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -1754,27 +1817,34 @@ static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr)
         ESP_LOGW(TAG, "Failed to cancel scan; rc=%d", rc);
     }
 
-    rc = esp_ble_conn_pending_add(addr);
+    xSemaphoreTake(s_mgr_ctx.connect_lock, portMAX_DELAY);
+    rc = esp_ble_conn_pending_add(addr, attempt_id);
     if (rc != ESP_OK) {
+        xSemaphoreGive(s_mgr_ctx.connect_lock);
         ESP_LOGW(TAG, "Failed to add pending connect context");
-        esp_ble_conn_post_connect_failed(addr, rc);
+        esp_ble_conn_post_connect_failed(addr, rc, attempt_id);
         return rc;
     }
 
+    ble_gap_event_fn *cb = attempt_id ? esp_ble_conn_tracked_gap_event : esp_ble_conn_gap_event;
+    void *cb_arg = attempt_id ? (void *)(uintptr_t)attempt_id : s_conn_session;
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
     /* Default peripheral extended adv uses 1M primary + 2M AUX. A 1M-only
      * initiator never sends AUX_CONNECT_REQ on that secondary PHY. */
-    rc = ble_gap_ext_connect(s_conn_session->own_addr_type, addr, 30000,
+    rc = ble_gap_ext_connect(s_conn_session->own_addr_type, addr, duration_ms,
                              BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK,
                              &conn_params, &conn_params, NULL,
-                             esp_ble_conn_gap_event, s_conn_session);
+                             cb, cb_arg);
 #else
-    rc = ble_gap_connect(s_conn_session->own_addr_type, addr, 30000, &conn_params, esp_ble_conn_gap_event, s_conn_session);
+    rc = ble_gap_connect(s_conn_session->own_addr_type, addr, duration_ms, &conn_params, cb, cb_arg);
 #endif
     if (rc) {
-        esp_ble_conn_pending_remove(addr);
+        esp_ble_conn_pending_take(attempt_id, NULL);
+    }
+    xSemaphoreGive(s_mgr_ctx.connect_lock);
+    if (rc) {
         ESP_LOGE(TAG, "Error: Failed to connect to device; addr_type=%d, addr="MACSTR", rc=%d", addr->type, MAC2STR(addr->val), rc);
-        esp_ble_conn_post_connect_failed(addr, rc);
+        esp_ble_conn_post_connect_failed(addr, rc, attempt_id);
         return ESP_FAIL;
     }
 
@@ -1782,7 +1852,7 @@ static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr)
 }
 
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
-static void esp_ble_conn_should_connect(const struct ble_gap_ext_disc_desc *ed)
+static void esp_ble_conn_should_connect(const struct ble_gap_ext_disc_desc *ed, int32_t duration_ms)
 {
     bool connectable;
 
@@ -1798,10 +1868,10 @@ static void esp_ble_conn_should_connect(const struct ble_gap_ext_disc_desc *ed)
         return;
     }
 
-    (void)esp_ble_conn_do_connect(&ed->addr);
+    (void)esp_ble_conn_do_connect(&ed->addr, duration_ms, 0);
 }
 #else
-static void esp_ble_conn_should_connect_from_disc(const struct ble_gap_disc_desc *disc)
+static void esp_ble_conn_should_connect_from_disc(const struct ble_gap_disc_desc *disc, int32_t duration_ms)
 {
     if (disc->event_type != BLE_HCI_ADV_RPT_EVTYPE_ADV_IND &&
             disc->event_type != BLE_HCI_ADV_RPT_EVTYPE_DIR_IND) {
@@ -1809,7 +1879,7 @@ static void esp_ble_conn_should_connect_from_disc(const struct ble_gap_disc_desc
         return;
     }
 
-    (void)esp_ble_conn_do_connect(&disc->addr);
+    (void)esp_ble_conn_do_connect(&disc->addr, duration_ms, 0);
 }
 #endif
 
@@ -1952,35 +2022,31 @@ static esp_err_t esp_ble_conn_on_read(uint16_t conn_handle,
     return ESP_OK;
 }
 
-/* Remove the only pending entry (used when connect fails; NimBLE event has no peer_addr) */
-static bool esp_ble_conn_pending_remove_first(ble_addr_t *addr)
+/* Claim only this attempt. Zero is reserved for legacy, untracked callbacks. */
+static bool esp_ble_conn_pending_take(uint32_t attempt_id, ble_addr_t *addr)
 {
-    esp_ble_conn_pending_t *pending = NULL;
-    bool pending_removed = false;
-
     if (!esp_ble_conn_mgr_lock()) {
         return false;
     }
-    if (!SLIST_EMPTY(&s_mgr_ctx.pending_list)) {
-        pending = SLIST_FIRST(&s_mgr_ctx.pending_list);
-        SLIST_REMOVE_HEAD(&s_mgr_ctx.pending_list, next);
+    esp_ble_conn_pending_t *pending = SLIST_FIRST(&s_mgr_ctx.pending_list);
+    if (!pending || pending->attempt_id != attempt_id) {
+        esp_ble_conn_mgr_unlock();
+        return false;
     }
+    SLIST_REMOVE_HEAD(&s_mgr_ctx.pending_list, next);
     esp_ble_conn_mgr_unlock();
-    if (pending) {
-        pending_removed = true;
-        if (addr) {
-            addr->type = pending->peer_addr_type;
-            memcpy(addr->val, pending->peer_addr, sizeof(addr->val));
-        }
-        free(pending);
+    if (addr) {
+        addr->type = pending->peer_addr_type;
+        memcpy(addr->val, pending->peer_addr, sizeof(addr->val));
     }
-    return pending_removed;
+    free(pending);
+    return true;
 }
 
-static bool esp_ble_conn_on_outgoing_connect_failed(ble_addr_t *addr)
+static bool esp_ble_conn_on_outgoing_connect_failed(uint32_t attempt_id, ble_addr_t *addr)
 {
-    bool pending_removed = esp_ble_conn_pending_remove_first(addr);
-    if (s_connect_cancelling) {
+    bool pending_removed = esp_ble_conn_pending_take(attempt_id, addr);
+    if (pending_removed && s_connect_cancelling) {
         s_connect_cancelling = false;
         if (s_connect_cancel_sem) {
             xSemaphoreGive(s_connect_cancel_sem);
@@ -2263,10 +2329,8 @@ static esp_err_t esp_ble_conn_on_gatts_attr_value_get(uint16_t conn_handle, uint
     return ESP_OK;
 }
 
-/* PAwR lives on ext_adv_handle independently of ACL. The AP may pause the
- * train (stop ext adv) for an unassociated connect, but the instance stays
- * reserved: auto-restarting advertising on connect-fail races resume_pawr
- * and NimBLE logs ble_gap_* rc=15 (EBUSY). */
+/* PAwR owns the set even when the AP temporarily disables extended advertising
+ * for an ACL. Automatic advertising restarts would reconfigure the live train. */
 static bool esp_ble_conn_pawr_owns_instance(esp_ble_conn_session_t *conn_session)
 {
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP) && BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
@@ -2293,7 +2357,7 @@ static bool esp_ble_conn_periodic_sync_held(esp_ble_conn_session_t *conn_session
 }
 
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV) && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV)
-static void esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session)
+static esp_err_t esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session)
 {
     esp_err_t rc = ESP_OK;
 
@@ -2323,28 +2387,23 @@ static void esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session
 #endif
 
     rc = ble_gap_periodic_adv_configure(conn_session->ext_adv_handle, &adv_params);
-    if (rc == BLE_HS_EBUSY || rc == BLE_HS_EALREADY) {
-        ESP_LOGW(TAG, "Periodic advertising already configured on instance %u rc=%d, keep it",
-                 (unsigned)conn_session->ext_adv_handle, rc);
-        return;
-    }
     if (rc) {
         ESP_LOGE(TAG, "Configure periodic advertising error; rc=%d", rc);
-        return;
+        return ESP_FAIL;
     }
 
     if (conn_session->per_adv_data_buf) {
         data = os_msys_get_pkthdr(conn_session->per_adv_data_len, 0);
         if (!data) {
             ESP_LOGE(TAG, "Allocate memory for periodic adv data error!");
-            return;
+            return ESP_ERR_NO_MEM;
         }
 
         rc = os_mbuf_append(data, conn_session->per_adv_data_buf, conn_session->per_adv_data_len);
-        if (rc){
+        if (rc) {
             ESP_LOGE(TAG, "Append periodic adv data onto a mbuf error; rc=%d", rc);
             os_mbuf_free_chain(data);
-            return;
+            return ESP_FAIL;
         }
 
 #if MYNEWT_VAL(BLE_PERIODIC_ADV_ENH)
@@ -2354,7 +2413,7 @@ static void esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session
 #endif
         if (rc != 0) {
             ESP_LOGE(TAG, "Setting periodic adv data error; rc = %d", rc);
-            return;
+            return ESP_FAIL;
         }
     }
 
@@ -2369,15 +2428,16 @@ static void esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session
 #endif
     if (rc) {
         ESP_LOGE(TAG, "Start periodic advertising error; rc=%d", rc);
-        return;
+        return ESP_FAIL;
     }
 
     ESP_LOGD(TAG, "Instance %u started (periodic)", conn_session->ext_adv_handle);
+    return ESP_OK;
 }
 #endif
 
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
-static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session)
+static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session, bool start_periodic)
 {
     esp_err_t rc = ESP_OK;
 
@@ -2634,9 +2694,11 @@ static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session
     }
 
 #if defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV) && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV)
-    if (!adv_params.connectable && !adv_params.scannable && !adv_params.legacy_pdu) {
-        esp_ble_conn_periodic_advertise(conn_session);
+    if (start_periodic && !adv_params.connectable && !adv_params.scannable && !adv_params.legacy_pdu) {
+        return esp_ble_conn_periodic_advertise(conn_session);
     }
+#else
+    (void)start_periodic;
 #endif
 
     ESP_LOGD(TAG, "Instance %u started (extended)", conn_session->ext_adv_handle);
@@ -2662,7 +2724,7 @@ static esp_err_t esp_ble_conn_advertise(esp_ble_conn_session_t *conn_session)
     if (err != ESP_OK) {
         return err;
     }
-    return esp_ble_conn_ext_advertise(conn_session);
+    return esp_ble_conn_ext_advertise(conn_session, true);
 #else
     esp_err_t rc = ESP_OK;
 
@@ -2793,6 +2855,8 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             result->addr_type = ed->addr.type;
             memcpy(result->addr, ed->addr.val, sizeof(result->addr));
             result->rssi = ed->rssi;
+            result->is_connectable = (ed->props & BLE_HCI_ADV_CONN_MASK) &&
+                                     !(ed->props & BLE_HCI_ADV_SCAN_RSP_MASK);
             result->ext_data_status = ed->data_status;
             result->prim_phy = ed->prim_phy;
             result->sec_phy = ed->sec_phy;
@@ -2811,7 +2875,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             if (s_mgr_ctx.scan_cb) {
                 /* result is valid only for the duration of scan_cb; do not retain pointers after return. */
                 if (s_mgr_ctx.scan_cb(result, s_mgr_ctx.scan_cb_arg)) {
-                    esp_ble_conn_should_connect(ed);
+                    esp_ble_conn_should_connect(ed, conn_session->auto_connect_timeout_ms);
                 }
             } else if (conn_session->remote_name) {
                 struct ble_hs_adv_fields fields;
@@ -2828,7 +2892,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 if (fields.name != NULL && conn_session->remote_name != NULL &&
                     fields.name_len == strlen((const char *)conn_session->remote_name) &&
                     !memcmp(fields.name, conn_session->remote_name, fields.name_len)) {
-                    esp_ble_conn_should_connect(ed);
+                    esp_ble_conn_should_connect(ed, conn_session->auto_connect_timeout_ms);
                 }
             } else {
                 if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_SCAN_RESULT, result, sizeof(*result),
@@ -2850,6 +2914,8 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 result->addr_type = event->disc.addr.type;
                 memcpy(result->addr, event->disc.addr.val, sizeof(result->addr));
                 result->rssi = event->disc.rssi;
+                result->is_connectable = event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND ||
+                                         event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_DIR_IND;
                 result->ext_data_status = ESP_BLE_CONN_SCAN_EXT_STATUS_LEGACY;
                 result->prim_phy = 0;
                 result->sec_phy = 0;
@@ -2860,7 +2926,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 }
                 if (s_mgr_ctx.scan_cb) {
                     if (s_mgr_ctx.scan_cb(result, s_mgr_ctx.scan_cb_arg)) {
-                        esp_ble_conn_should_connect_from_disc(&event->disc);
+                        esp_ble_conn_should_connect_from_disc(&event->disc, conn_session->auto_connect_timeout_ms);
                     }
                 } else if (conn_session->remote_name) {
                     struct ble_hs_adv_fields fields;
@@ -2872,7 +2938,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                     if (fields.name != NULL && conn_session->remote_name != NULL &&
                         fields.name_len == strlen((const char *)conn_session->remote_name) &&
                         !memcmp(fields.name, conn_session->remote_name, fields.name_len)) {
-                        esp_ble_conn_should_connect_from_disc(&event->disc);
+                        esp_ble_conn_should_connect_from_disc(&event->disc, conn_session->auto_connect_timeout_ms);
                     }
                 } else {
                     if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_SCAN_RESULT, result, sizeof(*result),
@@ -3041,7 +3107,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
              * the peer stays Unsynchronized and invisible to ACL connect.
              * A PAwR advertiser owns this instance and must not be restarted. */
             if (!esp_ble_conn_pawr_owns_instance(conn_session)) {
-                ESP_LOGI(TAG, "Periodic sync lost; restart connectable advertising");
+                ESP_LOGW(TAG, "Periodic sync lost; restart connectable advertising");
                 (void)esp_ble_conn_advertise(conn_session);
             }
             break;
@@ -3179,22 +3245,16 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                     ESP_LOGI(TAG, "BLE_GAP_EVENT_CONNECT success; conn_handle=%u peer_addr_type=%u peer_addr=" MACSTR,
                              (unsigned)event->connect.conn_handle, (unsigned)desc.peer_ota_addr.type,
                              MAC2STR(desc.peer_ota_addr.val));
-                    conn_session->connect_cb(event, arg);
+                    esp_ble_conn_connect_cb(event, arg, 0);
                 }
             } else {
                 ESP_LOGD(TAG, "connect failed; status=%d", event->connect.status);
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
                 /* Remove pending for failed connection (NimBLE connect event has no peer_addr) */
                 ble_addr_t failed_addr = {0};
-                bool pending_removed = esp_ble_conn_on_outgoing_connect_failed(&failed_addr);
+                bool pending_removed = esp_ble_conn_on_outgoing_connect_failed(0, &failed_addr);
                 if (pending_removed) {
-                    blecm_evt_connect_failed_t cfe = {
-                        .status = event->connect.status,
-                        .peer_addr_type = failed_addr.type,
-                    };
-                    memcpy(cfe.peer_addr, failed_addr.val, sizeof(cfe.peer_addr));
-                    esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_CONNECT_FAILED,
-                                   &cfe, sizeof(cfe), portMAX_DELAY);
+                    esp_ble_conn_post_connect_failed(&failed_addr, event->connect.status, 0);
                     ESP_LOGW(TAG, "BLE_GAP_EVENT_CONNECT failed; status=%d hci_status=0x%02x conn_handle=%u pending_addr_type=%u pending_addr=" MACSTR,
                              event->connect.status,
                              (event->connect.status >= 0x200 && event->connect.status <= 0x2ff) ?
@@ -3208,7 +3268,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
 #endif
                 /* Outgoing connect retries (e.g. 0x3e) must not tear down PAwR,
                  * and a synced peripheral must stay quiet for AUX_CONNECT_REQ.
-                 * pawr_params_set remains true while the train is paused. */
+                 * pawr_params_set remains true while extended advertising is paused. */
                 if (esp_ble_conn_pawr_owns_instance(conn_session) ||
                         esp_ble_conn_periodic_sync_held(conn_session)) {
                     ESP_LOGD(TAG, "Skip adv restart after connect fail; PAwR/sync still active");
@@ -3226,14 +3286,14 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
              * reattempts exhausted with BLE_ERR_CONN_ESTABLISHMENT) is reported here instead of
              * through BLE_GAP_EVENT_CONNECT, so drop its pending entry to keep retries possible. */
             {
-                bool pending_removed = esp_ble_conn_pending_remove(&event->disconnect.conn.peer_ota_addr);
-                if (!pending_removed) {
-                    pending_removed = esp_ble_conn_pending_remove(&event->disconnect.conn.peer_id_addr);
-                }
-                /* Failure events can carry an empty, resolved, or otherwise different address.
-                 * With no initiating procedure, the singleton cannot belong to a live attempt. */
-                if (!pending_removed && !ble_gap_conn_active()) {
-                    esp_ble_conn_pending_remove_first(NULL);
+                esp_ble_conn_link_t *link = esp_ble_conn_link_find_by_handle(event->disconnect.conn.conn_handle);
+                if (link) {
+                    /* An established link cannot own a subsequent pending initiation. */
+                    esp_ble_conn_link_unref(link);
+                } else if (!esp_ble_conn_pending_remove(&event->disconnect.conn.peer_ota_addr) &&
+                           !esp_ble_conn_pending_remove(&event->disconnect.conn.peer_id_addr) &&
+                           !ble_gap_conn_active()) {
+                    esp_ble_conn_pending_take(0, NULL);
                 }
             }
 #endif
@@ -3294,7 +3354,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             }
 #endif
             /* A synced peripheral must stay quiet (see disconnect path).
-             * PAwR AP owns instance 0 even while the train is paused. */
+             * PAwR AP owns instance 0 even while extended advertising is paused. */
             if (esp_ble_conn_pawr_owns_instance(conn_session) ||
                     esp_ble_conn_periodic_sync_held(conn_session)) {
                 ESP_LOGD(TAG, "Skip adv restart after adv complete; PAwR/sync still active");
@@ -3980,7 +4040,7 @@ static void ble_gatt_svc_free(struct ble_gatt_svc_def *gatt_db_svcs, uint8_t nu_
     }
 }
 
-static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg)
+static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg, uint32_t attempt_id)
 {
     esp_ble_conn_session_t *conn_session = arg;
     struct ble_gap_conn_desc desc = {0};
@@ -3990,7 +4050,7 @@ static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg)
 
     if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0) {
         desc_found = true;
-        outgoing = esp_ble_conn_pending_remove(&desc.peer_ota_addr);
+        outgoing = attempt_id != 0 || esp_ble_conn_pending_remove(&desc.peer_ota_addr);
         if (!outgoing) {
             ESP_LOGD(TAG, "Connected peer not in pending list, may be incoming connect");
         }
@@ -4058,6 +4118,7 @@ static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg)
         blecm_evt_connected_t cev = {0};
         cev.conn_handle = event->connect.conn_handle;
         cev.peer_addr_type = desc.peer_ota_addr.type;
+        cev.attempt_id = attempt_id;
         memcpy(cev.peer_addr, desc.peer_ota_addr.val, sizeof(cev.peer_addr));
         esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_CONNECTED, &cev, sizeof(cev), portMAX_DELAY);
     }
@@ -4130,7 +4191,7 @@ static esp_err_t esp_ble_conn_rebuild_auto_scan_rsp_data(esp_ble_conn_session_t 
 
 esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
 {
-    if (!config || s_conn_session) {
+    if (!config || s_conn_session || config->auto_connect_timeout_ms < 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -4139,6 +4200,8 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
         return ESP_ERR_NO_MEM;
     }
     s_mgr_ctx_ptr = &conn_session->mgr_ctx;
+    conn_session->auto_connect_timeout_ms = config->auto_connect_timeout_ms ?
+                                            config->auto_connect_timeout_ms : BLE_CONN_MGR_AUTO_CONNECT_TIMEOUT_MS;
 
     s_mgr_ctx.scan_cb = NULL;
     s_mgr_ctx.scan_cb_arg = NULL;
@@ -4149,6 +4212,12 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
         goto ble_init_error;
     }
     s_conn_session = conn_session;
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    s_mgr_ctx.connect_lock = xSemaphoreCreateMutex();
+    if (!s_mgr_ctx.connect_lock) {
+        goto ble_init_error;
+    }
+#endif
     conn_session->gatt_lock = xSemaphoreCreateRecursiveMutex();
     if (!conn_session->gatt_lock) {
         ESP_LOGE(TAG, "Allocate GATT cache mutex failed");
@@ -4289,7 +4358,6 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
     SLIST_INIT(&conn_session->l2cap_coc_cb_list);
 #endif
 
-    conn_session->connect_cb = esp_ble_conn_connect_cb;
     conn_session->disconnect_cb = esp_ble_conn_disconnect_cb;
     conn_session->set_mtu_cb = esp_ble_conn_set_mtu_cb;
 
@@ -4405,6 +4473,12 @@ esp_err_t esp_ble_conn_deinit(void)
         vSemaphoreDelete(conn_session->gatt_lock);
         conn_session->gatt_lock = NULL;
     }
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    if (s_mgr_ctx.connect_lock) {
+        vSemaphoreDelete(s_mgr_ctx.connect_lock);
+        s_mgr_ctx.connect_lock = NULL;
+    }
+#endif
     if (s_mgr_ctx.list_lock) {
         vSemaphoreDelete(s_mgr_ctx.list_lock);
         s_mgr_ctx.list_lock = NULL;
@@ -4417,6 +4491,15 @@ esp_err_t esp_ble_conn_deinit(void)
 
     return ESP_OK;
 }
+
+#ifdef CONFIG_BLE_CONN_MGR_SM_REJECT_STORE_OVERFLOW
+static int reject_store_overflow(struct ble_store_status_event *event, void *arg)
+{
+    (void)arg;
+    ESP_LOGW(TAG, "NimBLE store full (event=%d); preserving existing peers", event->event_code);
+    return BLE_HS_ESTORE_CAP;
+}
+#endif
 
 esp_err_t esp_ble_conn_start(void)
 {
@@ -4442,7 +4525,11 @@ esp_err_t esp_ble_conn_start(void)
     ble_hs_cfg.reset_cb = esp_ble_conn_on_reset;
     ble_hs_cfg.sync_cb =  esp_ble_conn_on_sync;
     ble_hs_cfg.gatts_register_cb = esp_ble_conn_on_gatts_register;
+#ifdef CONFIG_BLE_CONN_MGR_SM_REJECT_STORE_OVERFLOW
+    ble_hs_cfg.store_status_cb = reject_store_overflow;
+#else
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+#endif
 
     /* Initialize security manager configuration in NimBLE host  */
 #ifdef CONFIG_BLE_CONN_MGR_SM
@@ -4976,6 +5063,13 @@ static esp_err_t esp_ble_conn_refresh_adv_if_active(esp_ble_conn_session_t *conn
         return ESP_FAIL;
     }
 
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV)
+    /* A data refresh disabled only the extended set, not its periodic train. */
+    if (conn_session->ext_adv_handle == conn_session->adv_params_cfg.adv_handle &&
+            !esp_ble_conn_periodic_sync_held(conn_session)) {
+        return esp_ble_conn_ext_advertise(conn_session, false);
+    }
+#endif
     return esp_ble_conn_advertise(conn_session);
 #else
     (void)conn_session;
@@ -5538,6 +5632,48 @@ esp_err_t esp_ble_conn_adv_stop(void)
 #endif
 }
 
+esp_err_t esp_ble_conn_ext_adv_resume(void)
+{
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV) && \
+    (defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH))
+    if (!s_conn_session || esp_ble_conn_periodic_sync_held(s_conn_session)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t handle = s_conn_session->ext_adv_handle;
+    if (ble_gap_ext_adv_active(handle)) {
+        return ESP_OK;
+    }
+    /* Only toggle LE Set Extended Advertising Enable. The periodic train and
+     * the advertising set's parameters, address and data remain intact. */
+    int rc = ble_gap_ext_adv_start(handle, 0, 0);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Failed to resume extended advertising; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t esp_ble_conn_periodic_adv_stop(void)
+{
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV) && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV) && \
+    (defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH))
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    int rc = ble_gap_periodic_adv_stop(s_conn_session->ext_adv_handle);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "Failed to stop periodic advertising; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
 esp_err_t esp_ble_conn_adv_is_active(bool *out_active)
 {
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
@@ -5672,16 +5808,19 @@ esp_err_t esp_ble_conn_register_scan_callback(esp_ble_conn_scan_cb_t cb, void *c
     return ESP_OK;
 }
 
-esp_err_t esp_ble_conn_connect(void)
+esp_err_t esp_ble_conn_connect(int32_t duration_ms)
 {
     esp_ble_conn_session_t  *conn_session = s_conn_session;
     esp_ble_conn_event_ctx_t event_ctx = {.event = ESP_BLE_CONN_EVENT_UNKNOWN};
-    TickType_t start = xTaskGetTickCount();
-    const TickType_t timeout = pdMS_TO_TICKS(BLE_CONN_EVENT_WAIT_TIMEOUT_MS);
 
-    if (!conn_session) {
+    if (!conn_session || duration_ms <= 0) {
         return ESP_ERR_INVALID_ARG;
     }
+
+    TickType_t start = xTaskGetTickCount();
+    const TickType_t duration_ticks = pdMS_TO_TICKS(duration_ms);
+    const TickType_t timeout = duration_ticks ? duration_ticks : 1;
+    const TickType_t poll_ticks = pdMS_TO_TICKS(10);
 
     while (1) {
         TickType_t now = xTaskGetTickCount();
@@ -5700,7 +5839,7 @@ esp_err_t esp_ble_conn_connect(void)
             }
             esp_ble_conn_link_unref(link);
         } else {
-            vTaskDelay(pdMS_TO_TICKS(10));
+            vTaskDelay(MIN(remain, poll_ticks ? poll_ticks : 1));
         }
     }
 
@@ -5748,7 +5887,7 @@ esp_err_t esp_ble_conn_disconnect(void)
 }
 
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
-esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type)
+esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type, int32_t duration_ms)
 {
     ble_addr_t addr = {0};
 
@@ -5758,23 +5897,35 @@ esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_
 
     addr.type = peer_addr_type;
     memcpy(addr.val, peer_addr, sizeof(addr.val));
-    return esp_ble_conn_do_connect(&addr);
+    return esp_ble_conn_do_connect(&addr, duration_ms, 0);
+}
+
+esp_err_t esp_ble_conn_connect_to_addr_tracked(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                              int32_t duration_ms, uint32_t attempt_id)
+{
+    if (!peer_addr || !attempt_id) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ble_addr_t addr = { .type = peer_addr_type };
+    memcpy(addr.val, peer_addr, sizeof(addr.val));
+    return esp_ble_conn_do_connect(&addr, duration_ms, attempt_id);
 }
 
 esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t peer_addr_type,
-                                           uint8_t subevent)
+                                           uint8_t subevent, int32_t duration_ms)
 {
 #if !MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
     (void)peer_addr;
     (void)peer_addr_type;
     (void)subevent;
+    (void)duration_ms;
     return ESP_ERR_NOT_SUPPORTED;
 #else
     ble_addr_t addr = {0};
     esp_ble_conn_link_t *exist_link = NULL;
     int rc;
 
-    if (!peer_addr || !s_conn_session) {
+    if (!peer_addr || !s_conn_session || duration_ms <= 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -5819,8 +5970,10 @@ esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t p
         ESP_LOGW(TAG, "Failed to cancel scan before PAwR connect; rc=%d", rc);
     }
 
-    rc = esp_ble_conn_pending_add(&addr);
+    xSemaphoreTake(s_mgr_ctx.connect_lock, portMAX_DELAY);
+    rc = esp_ble_conn_pending_add(&addr, 0);
     if (rc != ESP_OK) {
+        xSemaphoreGive(s_mgr_ctx.connect_lock);
         ESP_LOGW(TAG, "Failed to add pending PAwR connect context");
         return rc;
     }
@@ -5829,21 +5982,46 @@ esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t p
                                      s_conn_session->ext_adv_handle,
                                      subevent,
                                      &addr,
-                                     30000,
+                                     duration_ms,
                                      BLE_GAP_LE_PHY_1M_MASK,
                                      NULL, NULL, NULL,
                                      esp_ble_conn_gap_event, s_conn_session);
     if (rc) {
         esp_ble_conn_pending_remove(&addr);
+    }
+    xSemaphoreGive(s_mgr_ctx.connect_lock);
+    if (rc) {
         ESP_LOGE(TAG, "PAwR connect_with_synced failed; subevent=%u addr=" MACSTR " rc=%d",
                  (unsigned)subevent, MAC2STR(addr.val), rc);
         return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "PAwR connect_with_synced started handle=%u subevent=%u addr=" MACSTR,
-             (unsigned)s_conn_session->ext_adv_handle, (unsigned)subevent, MAC2STR(addr.val));
+    ESP_LOGI(TAG, "PAwR connect_with_synced started handle=%u subevent=%u dur_ms=%d addr=" MACSTR,
+             (unsigned)s_conn_session->ext_adv_handle, (unsigned)subevent,
+             (int)duration_ms, MAC2STR(addr.val));
     return ESP_OK;
 #endif
+}
+
+esp_err_t esp_ble_conn_connect_cancel_tracked(uint32_t attempt_id)
+{
+    if (!attempt_id) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* GAP cancellation is global. No new initiation may slip between retiring
+     * the matching pending entry and sending the controller command. */
+    xSemaphoreTake(s_mgr_ctx.connect_lock, portMAX_DELAY);
+    if (!esp_ble_conn_pending_take(attempt_id, NULL)) {
+        xSemaphoreGive(s_mgr_ctx.connect_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+    int rc = ble_gap_conn_active() ? ble_gap_conn_cancel() : 0;
+    xSemaphoreGive(s_mgr_ctx.connect_lock);
+    return rc == 0 || rc == BLE_HS_EALREADY ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t esp_ble_conn_connect_cancel(void)
@@ -5889,19 +6067,37 @@ esp_err_t esp_ble_conn_connect_cancel(void)
     return ESP_OK;
 }
 #else
-esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type)
+esp_err_t esp_ble_conn_connect_to_addr_tracked(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                              int32_t duration_ms, uint32_t attempt_id)
 {
     (void)peer_addr;
     (void)peer_addr_type;
+    (void)duration_ms;
+    (void)attempt_id;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t esp_ble_conn_connect_cancel_tracked(uint32_t attempt_id)
+{
+    (void)attempt_id;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type, int32_t duration_ms)
+{
+    (void)peer_addr;
+    (void)peer_addr_type;
+    (void)duration_ms;
     return ESP_ERR_NOT_SUPPORTED;
 }
 
 esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t peer_addr_type,
-                                           uint8_t subevent)
+                                           uint8_t subevent, int32_t duration_ms)
 {
     (void)peer_addr;
     (void)peer_addr_type;
     (void)subevent;
+    (void)duration_ms;
     return ESP_ERR_NOT_SUPPORTED;
 }
 

@@ -49,7 +49,10 @@ menu "ESL Tag HAL"
         default ESL_TAG_LED_BACKEND_NONE
 
         config ESL_TAG_LED_BACKEND_NONE
-            bool "Disabled (log only)"
+            bool "No physical LED"
+            help
+                Disable BLE_ESL_LED_INFO to omit the LED characteristic.
+                Enabling it with this backend simulates an RGB LED in the log.
 
         config ESL_TAG_LED_BACKEND_GPIO
             bool "Discrete GPIO LED"

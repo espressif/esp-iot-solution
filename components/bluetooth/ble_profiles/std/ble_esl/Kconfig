@@ -59,6 +59,15 @@ menu "BLE Profile: Electronic Shelf Label"
             Enable BLE_CONN_MGR_SM with Bond + Secure Connections.
             Enable BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP for PAwR.
 
+    config BLE_ESL_PROFILE_PAWR_DIAGNOSTICS
+        bool "Log PAwR response submissions and reports at INFO"
+        depends on (BLE_ESL_PROFILE || BLE_ESL_PROFILE_AP) && BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP
+        default n
+        help
+            Log Tag response_data_set results and AP response reports before
+            decryption. A successful submission does not confirm transmission.
+            Use INFO or higher verbosity. Extra UART traffic can affect timing.
+
     config BLE_ESL_PROFILE_AP_MAX_SUBEVENTS
         int "AP max PAwR subevents"
         depends on BLE_ESL_PROFILE_AP
@@ -70,7 +79,7 @@ menu "BLE Profile: Electronic Shelf Label"
     config BLE_ESL_PROFILE_AP_MAX_TAGS
         int "AP max tracked ESL Tags"
         depends on BLE_ESL_PROFILE_AP
-        range 1 64
+        range 1 128
         default 8
         help
             Maximum number of remote ESL Tags tracked for lifecycle timeouts.
