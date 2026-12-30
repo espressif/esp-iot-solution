@@ -133,6 +133,7 @@ typedef struct {
     uint8_t sid;                              /*!< Extended: Advertising Set ID; 0 if legacy */
     uint16_t adv_data_len;                    /*!< Octets valid in adv_data (this fragment; extended adv may span multiple events) */
     uint8_t adv_data[ESP_BLE_CONN_SCAN_RESULT_ADV_MAX_LEN]; /*!< Advertising data fragment */
+    bool is_connectable;                      /*!< Connectable advertising report, excluding scan responses */
 } esp_ble_conn_scan_result_t;
 
 typedef bool (*esp_ble_conn_scan_cb_t)(const esp_ble_conn_scan_result_t *result, void *arg);
@@ -522,6 +523,7 @@ typedef struct {
         uint16_t adv_uuid16;                        /*!< 16-bit UUID (when adv_uuid_type is BLE_CONN_UUID_TYPE_16) */
         uint8_t  adv_uuid128[BLE_UUID128_VAL_LEN];  /*!< 128-bit UUID (when adv_uuid_type is BLE_CONN_UUID_TYPE_128) */
     };                                              /*!< Service UUID for advertising */
+    int32_t auto_connect_timeout_ms;                /*!< Timeout for scan-triggered connections; 0 uses 30000 ms */
 } esp_ble_conn_config_t;
 
 /**
@@ -765,11 +767,13 @@ typedef struct {
             uint16_t conn_handle;                         /*!< Connection handle */
             uint8_t peer_addr[6];                         /*!< Peer address (big-endian) */
             uint8_t peer_addr_type;                      /*!< Peer address type: esp_ble_conn_addr_type_t */
+            uint32_t attempt_id;                          /*!< Tracked initiator ID, zero for all other connections */
         } connected;                                     /*!< ESP_BLE_CONN_EVENT_CONNECTED */
         struct {
             int status;                                   /*!< GAP status or synchronous host error for a failed outgoing connection */
             uint8_t peer_addr[6];                         /*!< Pending peer address */
             uint8_t peer_addr_type;                       /*!< Pending peer address type */
+            uint32_t attempt_id;                          /*!< Tracked initiator ID, zero for untracked attempts */
         } connect_failed;                                /*!< ESP_BLE_CONN_EVENT_CONNECT_FAILED */
         struct {
             uint16_t conn_handle;                         /*!< Connection handle whose GATT discovery finished */
@@ -902,15 +906,17 @@ esp_err_t esp_ble_conn_stop(void);
 esp_err_t esp_ble_conn_set_mtu(uint16_t mtu);
 
 /**
- * @brief This api is typically used to connect actively
+ * @brief Wait for a BLE connection event. This function does not initiate a connection.
+ *
+ * @param[in] duration_ms  Maximum time to wait in milliseconds (must be positive).
  *
  * @return
  *  - ESP_OK on success
- *  - ESP_ERR_INVALID_ARG if BLE connection manager is not initialized
+ *  - ESP_ERR_INVALID_ARG if BLE connection manager is not initialized or duration_ms is invalid
  *  - ESP_ERR_TIMEOUT if connect event is not received within wait timeout
  *  - ESP_FAIL on other error
  */
-esp_err_t esp_ble_conn_connect(void);
+esp_err_t esp_ble_conn_connect(int32_t duration_ms);
 
 /**
  * @brief This api is typically used to disconnect actively
@@ -929,6 +935,7 @@ esp_err_t esp_ble_conn_disconnect(void);
  *
  * @param[in] peer_addr      Peer BLE address (6 bytes)
  * @param[in] peer_addr_type  Peer address type: esp_ble_conn_addr_type_t
+ * @param[in] duration_ms     GAP connection initiation timeout in milliseconds (must be positive).
  *
  * @note Only one outgoing connection attempt is allowed at a time.
  *       Returns ESP_ERR_INVALID_STATE if a connection attempt is already in progress.
@@ -940,7 +947,19 @@ esp_err_t esp_ble_conn_disconnect(void);
  *  - ESP_ERR_NOT_SUPPORTED if Central role is not enabled
  *  - ESP_FAIL if connection initiation fails
  */
-esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type);
+esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type, int32_t duration_ms);
+
+/**
+ * @brief   Like esp_ble_conn_connect_to_addr(), with a caller-supplied attempt ID.
+ *
+ * Use a unique nonzero ID for each initiation, including retries to the same peer.
+ * CONNECTED and CONNECT_FAILED carry that ID. Do not reuse it while a late GAP
+ * callback is possible. Zero is reserved for untracked connections.
+ *
+ * @return Same as esp_ble_conn_connect_to_addr(); zero ID returns ESP_ERR_INVALID_ARG.
+ */
+esp_err_t esp_ble_conn_connect_to_addr_tracked(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                               int32_t duration_ms, uint32_t attempt_id);
 
 /**
  * @brief   Connect to a synchronized peer via PAwR AUX_CONNECT_REQ.
@@ -953,6 +972,9 @@ esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_
  * @param[in] peer_addr       Peer BLE address (6 bytes)
  * @param[in] peer_addr_type  Peer address type: esp_ble_conn_addr_type_t
  * @param[in] subevent        PAwR subevent index (ESL Group_ID)
+ * @param[in] duration_ms     How long the host waits for connection complete, in milliseconds.
+ *                            AUX_CONNECT_REQ is sent on the next subevent, so this
+ *                            must be longer than one periodic advertising interval.
  *
  * @return
  *  - ESP_OK on success (connection initiated; result via ESP_BLE_CONN_EVENT_CONNECTED/CONNECT_FAILED)
@@ -962,7 +984,7 @@ esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_
  *  - ESP_FAIL if connection initiation fails
  */
 esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t peer_addr_type,
-                                           uint8_t subevent);
+                                           uint8_t subevent, int32_t duration_ms);
 
 /**
  * @brief   Cancel an in-progress outgoing GAP connect.
@@ -983,6 +1005,22 @@ esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t p
  *  - ESP_FAIL if `ble_gap_conn_cancel()` fails (pending entry kept)
  */
 esp_err_t esp_ble_conn_connect_cancel(void);
+
+/**
+ * @brief   Retire only the pending outgoing attempt with this nonzero ID.
+ *
+ * Requests GAP cancellation without waiting for a controller event. Once retired,
+ * late results are suppressed and a late ACL is terminated even if GAP cancellation
+ * failed. If CONNECT already won, use esp_ble_conn_disconnect_by_handle() on the
+ * matching CONNECTED event instead.
+ *
+ * @return ESP_OK if retired and GAP was idle or cancellation was requested;
+ *         ESP_FAIL if retired but the GAP cancel request failed;
+ *         ESP_ERR_NOT_FOUND if this ID is no longer pending;
+ *         ESP_ERR_INVALID_ARG for zero, ESP_ERR_INVALID_STATE before initialization,
+ *         or ESP_ERR_NOT_SUPPORTED without Central role.
+ */
+esp_err_t esp_ble_conn_connect_cancel_tracked(uint32_t attempt_id);
 
 /**
  * @brief   Disconnect a BLE connection by handle.
@@ -1490,7 +1528,7 @@ esp_err_t esp_ble_conn_periodic_sync_receive(uint16_t conn_handle, const esp_ble
 esp_err_t esp_ble_conn_adv_start(void);
 
 /**
- * @brief   Stop advertising (peripheral role).
+ * @brief   Stop legacy or extended advertising without disabling periodic advertising.
  *
  * @return
  *  - ESP_OK on success
@@ -1500,7 +1538,27 @@ esp_err_t esp_ble_conn_adv_start(void);
 esp_err_t esp_ble_conn_adv_stop(void);
 
 /**
- * @brief   Whether the advertising instance is currently on air (peripheral role).
+ * @brief   Re-enable the existing extended advertising set after esp_ble_conn_adv_stop().
+ *
+ * This does not reconfigure the set, replace its data or restart a periodic train.
+ *
+ * @return ESP_OK on success or if already active, ESP_ERR_INVALID_STATE if not
+ *         initialized or holding a periodic sync, ESP_ERR_NOT_SUPPORTED if extended
+ *         advertising is unavailable, or ESP_FAIL on stack error.
+ */
+esp_err_t esp_ble_conn_ext_adv_resume(void);
+
+/**
+ * @brief   Stop periodic advertising on the current set without removing the set.
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not initialized,
+ *         ESP_ERR_NOT_SUPPORTED if periodic advertising is unavailable,
+ *         or ESP_FAIL on stack error.
+ */
+esp_err_t esp_ble_conn_periodic_adv_stop(void);
+
+/**
+ * @brief   Whether legacy or extended advertising is active, independent of periodic advertising.
  *
  * @note    This reports what the controller is doing, which is not always what
  *          was asked for: advertising also stops on its own when a connection

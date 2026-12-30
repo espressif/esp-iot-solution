@@ -1,5 +1,25 @@
 # ChangeLog
 
+## v2.0.0 - 2026.12.28
+
+### Breaking Changes:
+
+- `esp_ble_conn_connect()` and `esp_ble_conn_connect_to_addr()` now take a timeout in milliseconds. Pass `5000` to keep the previous event wait or `30000` to keep the previous GAP initiation timeout, respectively.
+- `esp_ble_conn_connect_with_synced()` now takes `duration_ms`. Use a timeout longer than the PAwR interval so the controller has time to send `AUX_CONNECT_REQ` on the next subevent.
+- `esp_ble_conn_adv_stop()` no longer stops periodic advertising. Use `esp_ble_conn_periodic_adv_stop()` to stop a periodic train explicitly.
+
+### Enhancements:
+
+- Track NimBLE connection attempts with `esp_ble_conn_connect_to_addr_tracked()` and `esp_ble_conn_connect_cancel_tracked()`. Connected and failed events carry the caller's `attempt_id`; late results for retired attempts are suppressed.
+- Report connectable advertisements in `esp_ble_conn_scan_result_t::is_connectable`, excluding scan responses.
+- Resume an existing extended advertising set with `esp_ble_conn_ext_adv_resume()` without reconfiguring its periodic train.
+- Configure the timeout for scan-triggered connections with `esp_ble_conn_config_t::auto_connect_timeout_ms`; the default remains 30 s.
+- Add `CONFIG_BLE_CONN_MGR_SM_REJECT_STORE_OVERFLOW` to fail on NimBLE store overflow instead of evicting existing bonds.
+
+### Bug Fixes:
+
+- Return periodic advertising setup failures to the caller and avoid reconfiguring the train when refreshing extended advertising data.
+
 ## v1.3.6 - 2026.11.16
 
 ### Bug Fixes:
