@@ -1,5 +1,19 @@
 # ChangeLog
 
+## v0.4.0 - 2026-12-30
+
+### Breaking Changes:
+
+- Remove the four current threshold fields (`taper_current`, `dsg_current_thresh`, `chg_current_thresh`, `quit_current`) added to `parameter_cedv_t` in `v0.3.0`. Configure them via `extra_dm_params` using `BQ_DM_TAPER_CURRENT`, `BQ_DM_DISCHARGE_DETECTION_THRESHOLD`, `BQ_DM_CHARGE_DETECTION_THRESHOLD`, and `BQ_DM_QUIT_CURRENT` instead.
+
+### Enhancements:
+
+- Add generic Data Memory override support via the public `bq27220_dm.h` (`BQ_DM_*` IDs), `bq27220_dm_param_t` (`{ id, value }`), `bq27220_config_t.extra_dm_params` / `extra_dm_param_count`, and `bq27220_update_profile_with_dm()`. Parameter addresses, byte widths, and type ranges are resolved automatically from the TRM table, and contiguous entries up to 32 bytes are coalesced into a single Data Memory block transfer in the same CONFIG UPDATE pass.
+
+### Bug Fixes:
+
+- Validate profile arguments and `extra_dm_params` upfront in `bq27220_create()` before allocating resources or probing the gauge.
+
 ## v0.3.0 - 2026-12-29
 
 ### Enhancements:

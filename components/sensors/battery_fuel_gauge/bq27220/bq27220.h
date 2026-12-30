@@ -5,7 +5,9 @@
  */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#include "bq27220_dm.h"
 #include "esp_assert.h"
 #include "esp_err.h"
 #include "i2c_bus.h"
@@ -111,19 +113,20 @@ typedef struct {
     uint16_t DOD80;             /* 80 % DOD */
     uint16_t DOD90;             /* 90 % DOD */
     uint16_t DOD100;            /* 100 % DOD (empty) */
-
-    /* Optional current thresholds (mA); set to 0 to keep the existing gauge setting */
-    uint16_t taper_current;     /* Charge termination taper current (mA, 0..32767) */
-    uint16_t dsg_current_thresh; /* Discharge detection current threshold (mA, 0..2000) */
-    uint16_t chg_current_thresh; /* Charge detection current threshold (mA, 0..2000) */
-    uint16_t quit_current;      /* Relaxation quit current threshold (mA, 0..1000; < dsg/chg when both set) */
 } parameter_cedv_t;
+
+typedef struct {
+    bq27220_data_memory_name_t id;  /* Data Memory parameter ID from bq27220_dm.h */
+    int32_t value;                  /* Signed/unsigned value or raw 32-bit F4 bits (cast raw uint32_t F4 bits to int32_t in C++) */
+} bq27220_dm_param_t;
 
 typedef struct {
     i2c_bus_handle_t i2c_bus;  // I2C bus handle
     const gauging_config_t *cfg;  // Pointer to the gauging_config_t structure
     const parameter_cedv_t *cedv;  // Pointer to the CEDV structure
     bool skip_profile_init;  // Skip profile verification and update during creation
+    const bq27220_dm_param_t *extra_dm_params;  // Optional extra Data Memory parameters to verify and write
+    size_t extra_dm_param_count;  // Number of entries in extra_dm_params
 } bq27220_config_t;
 
 typedef void *bq27220_handle_t;
@@ -156,6 +159,33 @@ bq27220_handle_t bq27220_create(const bq27220_config_t *config);
  *     - ESP_FAIL if a security transition fails
  */
 esp_err_t bq27220_update_profile(bq27220_handle_t bq_handle, const gauging_config_t *cfg, const parameter_cedv_t *cedv);
+
+/**
+ * @brief Verify the battery profile and optional extra Data Memory parameters, updating only on mismatch
+ *
+ * Behaves identically to bq27220_update_profile(), and additionally verifies and writes any entries in
+ * extra_dm_params during the same CONFIG UPDATE pass. Parameter addresses, byte widths, and type ranges are
+ * resolved automatically from the BQ_DM_* table. Consecutive entries with contiguous ascending addresses up to
+ * 32 bytes are coalesced into a single Data Memory block transfer. Entries must not duplicate or overlap each other
+ * or any base profile field.
+ *
+ * @param bq_handle[in] Handle to the BQ27220 device
+ * @param cfg[in] Gauging configuration to write
+ * @param cedv[in] CEDV profile to write
+ * @param extra_dm_params[in] Optional array of extra Data Memory parameters (may be NULL when count is 0)
+ * @param extra_dm_param_count[in] Number of entries in extra_dm_params
+ *
+ * @return
+ *     - ESP_OK if successful
+ *     - ESP_ERR_INVALID_ARG if an argument is invalid, or an extra_dm_params entry has an invalid ID,
+ *       out-of-range value, or overlaps another entry or base profile field
+ *     - ESP_ERR_TIMEOUT if a CONFIG UPDATE transition times out
+ *     - ESP_ERR_INVALID_STATE if profile verification fails
+ *     - ESP_FAIL if a security transition fails
+ */
+esp_err_t bq27220_update_profile_with_dm(bq27220_handle_t bq_handle, const gauging_config_t *cfg,
+                                         const parameter_cedv_t *cedv,
+                                         const bq27220_dm_param_t *extra_dm_params, size_t extra_dm_param_count);
 
 /**
  * @brief Delete a BQ27220 handle
