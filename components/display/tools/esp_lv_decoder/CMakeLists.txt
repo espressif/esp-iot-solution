@@ -1,6 +1,6 @@
 set(PRIV_REQUIRES_LIST esp_mm)
 if(IDF_TARGET STREQUAL "esp32p4" OR IDF_TARGET STREQUAL "esp32s31")
-    list(APPEND PRIV_REQUIRES_LIST esp_driver_jpeg)
+    list(APPEND PRIV_REQUIRES_LIST esp_driver_jpeg esp_driver_ppa)
 endif()
 
 idf_component_register(
@@ -36,6 +36,10 @@ if(lvgl_major EQUAL 8)
     set(DECODER_FOLDER "lvgl8")
 elseif(lvgl_major EQUAL 9)
     set(DECODER_FOLDER "lvgl9")
+    # lvgl_private.h includes driver/ppa.h when the native PPA renderer is enabled.
+    if(CONFIG_LV_USE_PPA)
+        list(APPEND ADD_LIBS idf::esp_driver_ppa)
+    endif()
 else()
     message(FATAL_ERROR "Unsupported LVGL major version: ${lvgl_major}")
 endif()
