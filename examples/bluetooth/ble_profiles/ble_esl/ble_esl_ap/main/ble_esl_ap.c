@@ -9,12 +9,17 @@
 #include "ble_esl_ap.h"
 
 #include <string.h>
+#include <inttypes.h>
+#include <stdatomic.h>
 
+#include "freertos/FreeRTOS.h"
+#include "esp_bt.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_esl.h"
 #include "host/ble_gap.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "ble_esl_ap_facade";
 
@@ -25,12 +30,27 @@ static const char *TAG = "ble_esl_ap_facade";
 /* ATT header (3) + ESL key material (24). Default MTU 23 cannot carry AP Sync Key. */
 #define FACADE_MIN_ATT_MTU  27
 #define FACADE_PREF_ATT_MTU 247
+/* Tag waits up to 1.5 s for a late SYNC_LOST before closing the image ACL. */
+#define FACADE_IMAGE_KEEP_SYNC_GRACE_US 2500000ULL
 #define FACADE_PAST_RETRY_INTERVAL_US 200000ULL
-#define FACADE_PAST_RETRY_MAX_ATTEMPTS 15
-#define FACADE_PAST_CONFIRM_GRACE_US 1600000ULL
+/* A few set_info cover the Update Complete race. Further repeats restart the
+ * controller's wait for the first subevent. */
+#define FACADE_PAST_RETRY_MAX_ATTEMPTS 3
+/* After the last set_info, wait two intervals plus 5 s for the Tag to drop ACL. */
+#define FACADE_PAI_US BLE_ESL_AP_PAI_US
+#define FACADE_PAST_CONFIRM_GRACE_US BLE_ESL_AP_PAST_CONFIRM_US
 /* Cap one-shot requeues when esp_event_post(ticks_to_wait=0) fails (queue full). */
 #define FACADE_PAST_POST_RETRY_MAX 30
 #define FACADE_INTERNAL_PAST_RETRY_EVENT 0x7f000001
+
+/* Low-power ACL parameters while waiting for the next AUX_SYNC_IND after PAST.
+ * 1.0 s interval with latency 7 gives an 8.0 s Tag idle wakeup while still
+ * allowing the Tag to send LL_TERMINATE_IND within 1 s after sync.
+ * Supervision timeout 30 s satisfies 30 s > 2 * (1 + 7) * 1 s = 16 s. */
+#define FACADE_PAST_WAIT_CONN_ITVL_MIN      800u    /* 1000 ms (1.25 ms units) */
+#define FACADE_PAST_WAIT_CONN_ITVL_MAX      800u    /* 1000 ms (1.25 ms units) */
+#define FACADE_PAST_WAIT_CONN_LATENCY       9u      /* 10 s effective idle period */
+#define FACADE_PAST_WAIT_SUPERVISION_TO     3000u   /* 30000 ms (10 ms units) */
 
 typedef struct {
     bool used;
@@ -38,7 +58,9 @@ typedef struct {
     bool disc_done;
     bool enc_done;
     bool mtu_done;
+    bool image_transferred;
     uint16_t conn_handle;
+    uint32_t attempt_id;
     uint8_t ble_addr[6];
     uint8_t ble_addr_type;
     ble_esl_address_t esl_addr;
@@ -53,16 +75,24 @@ static uint16_t s_sync_conn = BLE_CONN_HANDLE_INVALID;
 static bool s_sync_has_addr;
 static ble_esl_address_t s_sync_esl_addr;
 static esp_timer_handle_t s_sync_retry_timer;
+static _Atomic uint32_t s_sync_retry_epoch;
 static uint8_t s_sync_retry_attempts;
 static uint8_t s_sync_post_failures;
-static bool s_pending_connect;
-static bool s_pawr_paused_for_acl;
-static uint8_t s_pending_addr[6];
-static uint8_t s_pending_addr_type;
+static bool s_sync_lp_params_pending;
+static bool s_ext_adv_paused_for_acl;
+/* The AP task starts/aborts, the ESP event loop consumes GAP results.
+ * Keep ownership through link preparation, even after GAP has succeeded. */
+typedef struct {
+    ble_addr_t peer;
+    uint32_t id;
+    bool pending;
+    bool retiring;
+} acl_attempt_t;
+static portMUX_TYPE s_attempt_lock = portMUX_INITIALIZER_UNLOCKED;
+static acl_attempt_t s_attempt;
 static facade_tag_t s_tags[CONFIG_BLE_ESL_PROFILE_AP_MAX_TAGS];
 
-static void pause_pawr_for_acl_connect(void);
-static void resume_pawr_after_acl_connect(void);
+static void resume_ext_adv_after_acl_connect(void);
 static esp_err_t sync_retry_schedule(uint64_t delay_us);
 static void sync_wait_clear(void);
 static void emit_synchronized(uint16_t conn_handle, ble_esl_address_t esl_addr, esp_err_t status);
@@ -81,13 +111,17 @@ static void sync_fail_from_timer(esp_err_t status)
 static void sync_retry_timer_cb(void *arg)
 {
     (void)arg;
+    uint32_t epoch = s_sync_retry_epoch;
     if (!s_inited || !s_sync_in_progress) {
         return;
     }
 
     /* ticks_to_wait=0: never block ESP_TIMER_TASK on a full event queue. */
     esp_err_t ret = esp_event_post(BLE_ESLP_AP_EVENTS, FACADE_INTERNAL_PAST_RETRY_EVENT,
-                                   NULL, 0, 0);
+                                   &epoch, sizeof(epoch), 0);
+    if (epoch != s_sync_retry_epoch) {
+        return;
+    }
     if (ret == ESP_OK) {
         s_sync_post_failures = 0;
         return;
@@ -126,6 +160,7 @@ static esp_err_t sync_retry_schedule(uint64_t delay_us)
         }
     }
     (void)esp_timer_stop(s_sync_retry_timer);
+    ++s_sync_retry_epoch;
     return esp_timer_start_once(s_sync_retry_timer, delay_us);
 }
 
@@ -143,6 +178,7 @@ static void sync_wait_clear(void)
     }
     s_sync_retry_attempts = 0;
     s_sync_post_failures = 0;
+    s_sync_lp_params_pending = false;
     s_sync_in_progress = false;
     s_sync_conn = BLE_CONN_HANDLE_INVALID;
     s_sync_has_addr = false;
@@ -154,8 +190,10 @@ static void sync_wait_arm(uint16_t conn_handle, const facade_tag_t *tag)
     if (s_sync_retry_timer) {
         (void)esp_timer_stop(s_sync_retry_timer);
     }
+    ++s_sync_retry_epoch;
     s_sync_retry_attempts = 0;
     s_sync_post_failures = 0;
+    s_sync_lp_params_pending = false;
     s_sync_in_progress = true;
     s_sync_conn = conn_handle;
     if (tag && tag->has_esl_addr) {
@@ -187,6 +225,100 @@ static void emit_synchronized(uint16_t conn_handle, ble_esl_address_t esl_addr, 
 static bool addr_eq(const uint8_t a[6], const uint8_t b[6])
 {
     return memcmp(a, b, 6) == 0;
+}
+
+static bool begin_acl(const uint8_t addr[6], uint8_t type, uint32_t id)
+{
+    portENTER_CRITICAL(&s_attempt_lock);
+    bool available = !s_attempt.id && !s_attempt.pending && !s_attempt.retiring;
+    if (available) {
+        s_attempt = (acl_attempt_t) {
+            .id = id, .pending = true, .peer.type = type
+        };
+        memcpy(s_attempt.peer.val, addr, 6);
+    }
+    portEXIT_CRITICAL(&s_attempt_lock);
+    return available;
+}
+
+static acl_attempt_t current_acl(void)
+{
+    portENTER_CRITICAL(&s_attempt_lock);
+    acl_attempt_t attempt = s_attempt;
+    portEXIT_CRITICAL(&s_attempt_lock);
+    return attempt;
+}
+
+static bool take_gap_result(const uint8_t addr[6], uint8_t type, uint32_t id, bool success)
+{
+    portENTER_CRITICAL(&s_attempt_lock);
+    bool match = s_attempt.pending && s_attempt.id == id && s_attempt.peer.type == type &&
+                 addr_eq(addr, s_attempt.peer.val);
+    if (match) {
+        s_attempt.pending = false;
+        if (!success) {
+            s_attempt.id = 0;
+        }
+    }
+    portEXIT_CRITICAL(&s_attempt_lock);
+    return match;
+}
+
+static bool release_acl(uint32_t id)
+{
+    portENTER_CRITICAL(&s_attempt_lock);
+    bool owned = id && s_attempt.id == id;
+    if (owned) {
+        s_attempt = (acl_attempt_t) {
+            0
+        };
+    }
+    portEXIT_CRITICAL(&s_attempt_lock);
+    return owned;
+}
+
+static bool find_central_acl(const ble_addr_t *peer, uint16_t *handle)
+{
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find_by_addr(peer, &desc) != 0 || desc.role != BLE_GAP_ROLE_MASTER) {
+        return false;
+    }
+    *handle = desc.conn_handle;
+    return true;
+}
+
+bool ble_esl_ap_attempt_handle(uint32_t attempt_id, uint16_t *handle)
+{
+    acl_attempt_t attempt = current_acl();
+    return handle && attempt_id && attempt.id == attempt_id && find_central_acl(&attempt.peer, handle);
+}
+
+void ble_esl_ap_abort_attempt(uint32_t attempt_id)
+{
+    portENTER_CRITICAL(&s_attempt_lock);
+    acl_attempt_t attempt = s_attempt;
+    bool owned = attempt_id && attempt.id == attempt_id;
+    if (owned) {
+        /* Keep the initiator reserved across the unlocked GAP calls below. */
+        s_attempt = (acl_attempt_t) {
+            .retiring = true
+        };
+    }
+    portEXIT_CRITICAL(&s_attempt_lock);
+    if (!owned) {
+        return;
+    }
+    if (attempt.pending) {
+        (void)esp_ble_conn_connect_cancel_tracked(attempt_id);
+    }
+    uint16_t handle;
+    if (find_central_acl(&attempt.peer, &handle)) {
+        (void)ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    resume_ext_adv_after_acl_connect();
+    portENTER_CRITICAL(&s_attempt_lock);
+    s_attempt.retiring = false;
+    portEXIT_CRITICAL(&s_attempt_lock);
 }
 
 static facade_tag_t *tag_by_conn(uint16_t conn)
@@ -280,7 +412,7 @@ static void maybe_note_mtu(facade_tag_t *tag)
 
 static void maybe_emit_connected(facade_tag_t *tag)
 {
-    if (!tag || tag->announced) {
+    if (!tag || tag->announced || (tag->attempt_id && tag->attempt_id != current_acl().id)) {
         return;
     }
     maybe_note_mtu(tag);
@@ -295,10 +427,8 @@ static void maybe_emit_connected(facade_tag_t *tag)
     }
     ble_esl_ap_conn_info_t info = {
         .conn_handle = tag->conn_handle,
+        .attempt_id = tag->attempt_id,
         .addr_type = tag->ble_addr_type,
-        .has_display_info = true,
-        .has_led_info = true,
-        .has_sensor_info = true,
     };
     memcpy(info.addr, tag->ble_addr, 6);
     tag->announced = true;
@@ -333,7 +463,8 @@ static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id,
         scan.is_associated = !scan.advertises_esl_service;
         scan.data_complete = (res->ext_data_status == 0) ||
                              (res->ext_data_status == ESP_BLE_CONN_SCAN_EXT_STATUS_LEGACY);
-        scan.is_connectable = true;
+        scan.is_connectable = res->is_connectable;
+        scan.observed_us = esp_timer_get_time();
         if (scan.advertises_esl_service) {
             ESP_LOGI(TAG, "GAP scan ESL %02x:%02x:%02x:%02x:%02x:%02x rssi=%d len=%u",
                      scan.addr[5], scan.addr[4], scan.addr[3],
@@ -357,34 +488,49 @@ static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id,
         if (!ev) {
             break;
         }
-        bool expect_tag = s_pending_connect &&
-                          addr_eq(ev->connected.peer_addr, s_pending_addr);
+        uint32_t attempt_id = ev->connected.attempt_id;
+        bool expect_tag = take_gap_result(ev->connected.peer_addr, ev->connected.peer_addr_type, attempt_id, true);
         facade_tag_t *known = tag_by_ble(ev->connected.peer_addr, ev->connected.peer_addr_type);
-        ESP_LOGI(TAG, "GAP connected conn=%u type=%u %02x:%02x:%02x:%02x:%02x:%02x pending=%d expect=%d known=%d",
+        ESP_LOGI(TAG, "GAP connected conn=%u type=%u %02x:%02x:%02x:%02x:%02x:%02x attempt=%" PRIu32 " expect=%d known=%d",
                  ev->connected.conn_handle, ev->connected.peer_addr_type,
                  ev->connected.peer_addr[5], ev->connected.peer_addr[4],
                  ev->connected.peer_addr[3], ev->connected.peer_addr[2],
                  ev->connected.peer_addr[1], ev->connected.peer_addr[0],
-                 (int)s_pending_connect, (int)expect_tag, known ? 1 : 0);
-        if (!expect_tag && !known) {
-            ESP_LOGI(TAG, "Ignore non-Tag connection conn=%u", ev->connected.conn_handle);
+                 attempt_id, (int)expect_tag, known ? 1 : 0);
+        if (!expect_tag) {
+            /* Known address alone does not identify a particular attempt. */
             break;
         }
-        s_pending_connect = false;
-        resume_pawr_after_acl_connect();
+        resume_ext_adv_after_acl_connect();
         facade_tag_t *tag = known ? known : tag_alloc();
         if (!tag) {
             ESP_LOGW(TAG, "tag table full, drop conn=%u", ev->connected.conn_handle);
             (void)esp_ble_conn_disconnect_by_handle(ev->connected.conn_handle);
+            if (release_acl(attempt_id)) {
+                ble_esl_ap_connect_failed_t failed = {
+                    .attempt_id = attempt_id, .status = BLE_HS_ENOMEM, .addr_type = ev->connected.peer_addr_type,
+                };
+                memcpy(failed.addr, ev->connected.peer_addr, sizeof(failed.addr));
+                emit(BLE_ESL_AP_EVT_CONNECT_FAILED, &failed);
+            }
             break;
         }
         tag->conn_handle = ev->connected.conn_handle;
+        tag->attempt_id = attempt_id;
         memcpy(tag->ble_addr, ev->connected.peer_addr, 6);
         tag->ble_addr_type = ev->connected.peer_addr_type;
         tag->announced = false;
         tag->disc_done = false;
         tag->enc_done = false;
         tag->mtu_done = false;
+        tag->image_transferred = false;
+        if (attempt_id) {
+            ble_esl_ap_conn_info_t link = {
+                .conn_handle = tag->conn_handle, .addr_type = tag->ble_addr_type, .attempt_id = attempt_id,
+            };
+            memcpy(link.addr, tag->ble_addr, sizeof(link.addr));
+            emit(BLE_ESL_AP_EVT_ACL_ESTABLISHED, &link);
+        }
         (void)esp_ble_conn_mtu_update(tag->conn_handle, FACADE_PREF_ATT_MTU);
         break;
     }
@@ -393,27 +539,23 @@ static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id,
         if (!ev) {
             break;
         }
-        bool expect_tag = s_pending_connect &&
-                          s_pending_addr_type == ev->connect_failed.peer_addr_type &&
-                          addr_eq(ev->connect_failed.peer_addr, s_pending_addr);
-        facade_tag_t *known = tag_by_ble(ev->connect_failed.peer_addr,
-                                         ev->connect_failed.peer_addr_type);
-        ESP_LOGW(TAG, "GAP connect failed status=%d type=%u %02x:%02x:%02x:%02x:%02x:%02x pending=%d expect=%d known=%d",
+        uint32_t attempt_id = ev->connect_failed.attempt_id;
+        bool expect_tag = take_gap_result(ev->connect_failed.peer_addr, ev->connect_failed.peer_addr_type,
+                                          attempt_id, false);
+        ESP_LOGW(TAG, "GAP connect failed status=%d type=%u %02x:%02x:%02x:%02x:%02x:%02x attempt=%" PRIu32 " expect=%d",
                  ev->connect_failed.status, ev->connect_failed.peer_addr_type,
                  ev->connect_failed.peer_addr[5], ev->connect_failed.peer_addr[4],
                  ev->connect_failed.peer_addr[3], ev->connect_failed.peer_addr[2],
                  ev->connect_failed.peer_addr[1], ev->connect_failed.peer_addr[0],
-                 (int)s_pending_connect, (int)expect_tag, known ? 1 : 0);
-        if (!expect_tag && !known) {
+                 attempt_id, (int)expect_tag);
+        if (!expect_tag) {
             break;
         }
-        if (expect_tag) {
-            s_pending_connect = false;
-            resume_pawr_after_acl_connect();
-        }
+        resume_ext_adv_after_acl_connect();
         ble_esl_ap_connect_failed_t failed = {
             .status = ev->connect_failed.status,
             .addr_type = ev->connect_failed.peer_addr_type,
+            .attempt_id = attempt_id,
         };
         memcpy(failed.addr, ev->connect_failed.peer_addr, sizeof(failed.addr));
         emit(BLE_ESL_AP_EVT_CONNECT_FAILED, &failed);
@@ -440,17 +582,20 @@ static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id,
             conn = *(const uint16_t *)event_data;
         }
         ESP_LOGI(TAG, "GATT discovery complete conn=%u", conn);
-        if (conn != BLE_CONN_HANDLE_INVALID) {
+        if (event_data) {
+            if (conn == BLE_CONN_HANDLE_INVALID) {
+                break;
+            }
             facade_tag_t *tag = tag_by_conn(conn);
             if (tag) {
                 tag->disc_done = true;
                 maybe_emit_connected(tag);
-                break;
             }
+            break;
         }
         /* Older conn_mgr posted a NULL payload; mark unannounced Tag links. */
         for (int i = 0; i < CONFIG_BLE_ESL_PROFILE_AP_MAX_TAGS; i++) {
-            if (s_tags[i].used && s_tags[i].conn_handle != BLE_CONN_HANDLE_INVALID &&
+            if (s_tags[i].used && !s_tags[i].attempt_id && s_tags[i].conn_handle != BLE_CONN_HANDLE_INVALID &&
                     !s_tags[i].announced) {
                 s_tags[i].disc_done = true;
                 maybe_emit_connected(&s_tags[i]);
@@ -460,16 +605,37 @@ static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id,
     }
     case ESP_BLE_CONN_EVENT_ENC_CHANGE: {
         const esp_ble_conn_event_data_t *ev = event_data;
-        if (!ev || ev->enc_change.status != 0 || !ev->enc_change.encrypted) {
+        if (!ev) {
             break;
         }
         facade_tag_t *tag = tag_by_conn(ev->enc_change.conn_handle);
         if (!tag) {
             break;
         }
+        if (ev->enc_change.status != 0 || !ev->enc_change.encrypted) {
+            if (tag->attempt_id && !tag->announced && tag->attempt_id == current_acl().id) {
+                (void)ble_esl_ap_disconnect(tag->conn_handle);
+            }
+            break;
+        }
         tag->enc_done = true;
         ESP_LOGI(TAG, "Link encrypted conn=%u disc_done=%d", tag->conn_handle, (int)tag->disc_done);
         maybe_emit_connected(tag);
+        break;
+    }
+    case ESP_BLE_CONN_EVENT_CONN_PARAM_UPDATE: {
+        const esp_ble_conn_event_data_t *ev = event_data;
+        if (!ev || tag_by_conn(ev->conn_param_update.conn_handle) == NULL) {
+            break;
+        }
+        ESP_LOGI(TAG, "ACL params updated conn=%u status=%u itvl=%u (%u ms) latency=%u sup_to=%u (%u ms)",
+                 ev->conn_param_update.conn_handle,
+                 (unsigned)ev->conn_param_update.status,
+                 (unsigned)ev->conn_param_update.params.itvl_max,
+                 (unsigned)((ev->conn_param_update.params.itvl_max * 5u) / 4u),
+                 (unsigned)ev->conn_param_update.params.latency,
+                 (unsigned)ev->conn_param_update.params.supervision_timeout,
+                 (unsigned)(ev->conn_param_update.params.supervision_timeout * 10u));
         break;
     }
     case ESP_BLE_CONN_EVENT_DISCONNECTED: {
@@ -478,31 +644,55 @@ static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id,
             break;
         }
         facade_tag_t *tag = tag_by_conn(ev->disconnected.conn_handle);
-        if (!tag) {
+        if (!tag || tag->ble_addr_type != ev->disconnected.peer_addr_type ||
+                !addr_eq(tag->ble_addr, ev->disconnected.peer_addr)) {
             break;
+        }
+        const uint32_t attempt_id = tag->attempt_id;
+        const bool announced = tag->announced;
+        bool owned = release_acl(attempt_id);
+        /* A pre-configuration slot has no ESL address for forget_tag() to
+         * find. Release it before notifying the application, which may retry. */
+        if (!tag->has_esl_addr) {
+            tag_release(tag);
+        } else {
+            tag->conn_handle = BLE_CONN_HANDLE_INVALID;
+            tag->attempt_id = 0;
+            tag->announced = false;
+            tag->disc_done = false;
+            tag->enc_done = false;
+            tag->mtu_done = false;
+        }
+        /* Retry if the controller was busy at connect completion. */
+        if (!current_acl().pending) {
+            resume_ext_adv_after_acl_connect();
         }
         if (s_sync_in_progress && s_sync_conn == ev->disconnected.conn_handle) {
             /* Lifecycle normally posts TAG_STATE_CHANGED from this same GAP
              * event. Keep a short fallback so a missing lifecycle event cannot
              * leave the facade permanently busy; a normal state event clears it. */
+            s_sync_lp_params_pending = false;
             s_sync_retry_attempts = FACADE_PAST_RETRY_MAX_ATTEMPTS;
             (void)sync_retry_schedule(FACADE_PAST_RETRY_INTERVAL_US);
         }
         /* Do not clear s_sync_in_progress here: lifecycle decides Synchronized
          * vs Unsynchronized on this disconnect and posts TAG_STATE_CHANGED. */
-        if (tag->announced) {
+        if (announced) {
             ble_esl_ap_disconn_info_t info = {
                 .conn_handle = ev->disconnected.conn_handle,
                 .reason = ev->disconnected.reason,
+                .attempt_id = attempt_id,
             };
             memcpy(info.addr, ev->disconnected.peer_addr, 6);
             emit(BLE_ESL_AP_EVT_DISCONNECTED, &info);
+        } else if (owned) {
+            /* Discovery or encryption failed before the ready event. */
+            ble_esl_ap_connect_failed_t failed = {
+                .attempt_id = attempt_id, .status = BLE_HS_EAGAIN, .addr_type = ev->disconnected.peer_addr_type,
+            };
+            memcpy(failed.addr, ev->disconnected.peer_addr, sizeof(failed.addr));
+            emit(BLE_ESL_AP_EVT_CONNECT_FAILED, &failed);
         }
-        tag->conn_handle = BLE_CONN_HANDLE_INVALID;
-        tag->announced = false;
-        tag->disc_done = false;
-        tag->enc_done = false;
-        tag->mtu_done = false;
         break;
     }
     default:
@@ -511,7 +701,8 @@ static void on_conn_event(void *handler_args, esp_event_base_t base, int32_t id,
 }
 
 static void emit_response_from_tlvs(uint8_t group_id, const esp_ble_esl_address_t *addr,
-                                    const uint8_t *data, uint8_t data_len)
+                                    const uint8_t *data, uint8_t data_len,
+                                    uint32_t request_id, uint8_t response_slot)
 {
     if (!data || data_len == 0) {
         return;
@@ -520,6 +711,8 @@ static void emit_response_from_tlvs(uint8_t group_id, const esp_ble_esl_address_
         .esl_id = addr ? addr->esl_id : data[1],
         .group_id = group_id,
         .type = data[0],
+        .pawr_request_id = request_id,
+        .response_slot = response_slot,
     };
     emit(BLE_ESL_AP_EVT_RESPONSE, &resp);
 }
@@ -533,12 +726,47 @@ static void on_ap_event(void *handler_args, esp_event_base_t base, int32_t id, v
 
     switch (id) {
     case FACADE_INTERNAL_PAST_RETRY_EVENT: {
-        if (!s_sync_in_progress || s_sync_conn == BLE_CONN_HANDLE_INVALID) {
+        if (!s_sync_in_progress || s_sync_conn == BLE_CONN_HANDLE_INVALID ||
+                !event_data || *(const uint32_t *)event_data != s_sync_retry_epoch) {
+            /* A queued tick cannot bypass a newer grace or disconnect wait. */
             break;
         }
         uint16_t conn_handle = s_sync_conn;
         ble_esl_address_t esl_addr = s_sync_esl_addr;
         if (s_sync_retry_attempts >= FACADE_PAST_RETRY_MAX_ATTEMPTS) {
+            if (s_sync_lp_params_pending) {
+                s_sync_lp_params_pending = false;
+                const esp_ble_conn_params_t lp_params = {
+                    .itvl_min = FACADE_PAST_WAIT_CONN_ITVL_MIN,
+                    .itvl_max = FACADE_PAST_WAIT_CONN_ITVL_MAX,
+                    .latency = FACADE_PAST_WAIT_CONN_LATENCY,
+                    .supervision_timeout = FACADE_PAST_WAIT_SUPERVISION_TO,
+                    .min_ce_len = 0,
+                    .max_ce_len = 0,
+                };
+                esp_err_t upd_ret = esp_ble_conn_update_params(conn_handle, &lp_params);
+                if (upd_ret != ESP_OK) {
+                    ESP_LOGW(TAG, "Low-power ACL param update failed conn=%u: %s",
+                             (unsigned)conn_handle, esp_err_to_name(upd_ret));
+                } else {
+                    ESP_LOGI(TAG, "Requested low-power ACL params conn=%u (itvl=%u ms latency=%u sup_to=%u ms)",
+                             (unsigned)conn_handle,
+                             (unsigned)((FACADE_PAST_WAIT_CONN_ITVL_MAX * 5u) / 4u),
+                             (unsigned)FACADE_PAST_WAIT_CONN_LATENCY,
+                             (unsigned)(FACADE_PAST_WAIT_SUPERVISION_TO * 10u));
+                }
+                ESP_LOGW(TAG, "PAST set_info x%u done conn=%u; waiting %llu ms (PAI=%llu ms)",
+                         (unsigned)s_sync_retry_attempts, (unsigned)conn_handle,
+                         (unsigned long long)(FACADE_PAST_CONFIRM_GRACE_US / 1000ULL),
+                         (unsigned long long)(FACADE_PAI_US / 1000ULL));
+                if (sync_retry_schedule(FACADE_PAST_CONFIRM_GRACE_US) != ESP_OK) {
+                    ESP_LOGW(TAG, "Unable to schedule PAST confirmation timeout");
+                    sync_wait_clear();
+                    emit_synchronized(conn_handle, esl_addr, ESP_FAIL);
+                    (void)ble_esl_ap_disconnect(conn_handle);
+                }
+                break;
+            }
             ESP_LOGW(TAG, "PAST confirmation timeout conn=%u after %u attempts",
                      (unsigned)conn_handle, (unsigned)s_sync_retry_attempts);
             sync_wait_clear();
@@ -547,6 +775,10 @@ static void on_ap_event(void *handler_args, esp_event_base_t base, int32_t id, v
             break;
         }
 
+        if (!s_sync_retry_attempts) {
+            ESP_LOGW(TAG, "Image Update Complete: ACL still up conn=%u; fallback to PAST",
+                     (unsigned)conn_handle);
+        }
         s_sync_retry_attempts++;
         esp_err_t ret = esp_ble_eslp_ap_sync_transfer(conn_handle, 0);
         if (ret != ESP_OK) {
@@ -561,10 +793,11 @@ static void on_ap_event(void *handler_args, esp_event_base_t base, int32_t id, v
                      (unsigned)conn_handle);
         }
 
-        uint64_t delay_us = s_sync_retry_attempts >= FACADE_PAST_RETRY_MAX_ATTEMPTS
-                            ? FACADE_PAST_CONFIRM_GRACE_US
-                            : FACADE_PAST_RETRY_INTERVAL_US;
-        if (sync_retry_schedule(delay_us) != ESP_OK) {
+        if (s_sync_retry_attempts >= FACADE_PAST_RETRY_MAX_ATTEMPTS) {
+            /* Give the final PAST PDU one retry tick to clear LL before updating ACL params. */
+            s_sync_lp_params_pending = true;
+        }
+        if (sync_retry_schedule(FACADE_PAST_RETRY_INTERVAL_US) != ESP_OK) {
             ESP_LOGW(TAG, "Unable to schedule next PAST retry");
             sync_wait_clear();
             emit_synchronized(conn_handle, esl_addr, ESP_FAIL);
@@ -593,6 +826,10 @@ static void on_ap_event(void *handler_args, esp_event_base_t base, int32_t id, v
         const esp_ble_eslp_ap_image_transferred_t *ev = event_data;
         if (!ev) {
             break;
+        }
+        facade_tag_t *tag = tag_by_conn(ev->conn_handle);
+        if (tag) {
+            tag->image_transferred = ev->status == ESP_OK;
         }
         ble_esl_ap_image_transferred_t xfer = {
             .conn_handle = ev->conn_handle,
@@ -625,7 +862,7 @@ static void on_ap_event(void *handler_args, esp_event_base_t base, int32_t id, v
         if (tag && tag->has_esl_addr) {
             addr = tag->esl_addr;
         }
-        emit_response_from_tlvs(group, &addr, ev->data, ev->data_len);
+        emit_response_from_tlvs(group, &addr, ev->data, ev->data_len, 0, 0);
         break;
     }
     case BLE_ESLP_AP_EVENT_ECP_TIMEOUT: {
@@ -640,13 +877,17 @@ static void on_ap_event(void *handler_args, esp_event_base_t base, int32_t id, v
         emit(BLE_ESL_AP_EVT_CMD_TIMEOUT, &to);
         break;
     }
+    case BLE_ESLP_AP_EVENT_PAWR_SUBMITTED:
+        emit(BLE_ESL_AP_EVT_PAWR_SUBMITTED, event_data);
+        break;
     case BLE_ESLP_AP_EVENT_SUBEV_RESP: {
         const esp_ble_eslp_ap_subev_resp_t *ev = event_data;
-        if (!ev || !ev->address_valid || ev->data_len == 0) {
+        if (!ev || !ev->address_valid || ev->data_len == 0 ||
+                ev->subevent != BLE_ESL_ADDR_GROUP_ID(ev->address)) {
             break;
         }
         emit_response_from_tlvs(BLE_ESL_ADDR_GROUP_ID(ev->address), &ev->address,
-                                ev->data, ev->data_len);
+                                ev->data, ev->data_len, ev->request_id, ev->response_slot);
         break;
     }
     case BLE_ESLP_AP_EVENT_TAG_STATE_CHANGED: {
@@ -762,63 +1003,99 @@ esp_err_t ble_esl_ap_start_pawr(void)
         .num_response_slots = s_pawr.num_response_slots,
         .include_tx_power = false,
     };
-    return esp_ble_eslp_ap_pawr_start(&cfg);
-}
-
-esp_err_t ble_esl_ap_stop_pawr(void)
-{
-    return esp_ble_eslp_ap_pawr_stop();
-}
-
-static void pause_pawr_for_acl_connect(void)
-{
-    if (s_pawr_paused_for_acl) {
-        return;
-    }
-    ESP_LOGI(TAG, "Pause PAwR before ACL connect");
-    (void)ble_esl_ap_stop_pawr();
-    s_pawr_paused_for_acl = true;
-}
-
-static void resume_pawr_after_acl_connect(void)
-{
-    if (!s_pawr_paused_for_acl) {
-        return;
-    }
-    s_pawr_paused_for_acl = false;
-    ESP_LOGI(TAG, "Resume PAwR after ACL");
-    if (ble_esl_ap_start_pawr() != ESP_OK) {
-        ESP_LOGW(TAG, "Resume PAwR failed");
-    }
-}
-
-esp_err_t ble_esl_ap_connect(const uint8_t addr[6], uint8_t addr_type)
-{
-    if (addr == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    /* Unassociated connect uses AUX_CONNECT_REQ. Running PAwR on instance 0
-     * at the same time asserts the ESP32-C6 scheduler. */
-    pause_pawr_for_acl_connect();
-    s_pending_connect = true;
-    memcpy(s_pending_addr, addr, 6);
-    s_pending_addr_type = addr_type;
-    ESP_LOGI(TAG, "ACL connect type=%u %02x:%02x:%02x:%02x:%02x:%02x",
-             addr_type, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
-    esp_err_t ret = esp_ble_conn_connect_to_addr(addr, addr_type);
-    if (ret == ESP_ERR_INVALID_STATE) {
-        (void)esp_ble_conn_connect_cancel();
-        ret = esp_ble_conn_connect_to_addr(addr, addr_type);
-    }
-    if (ret != ESP_OK) {
-        s_pending_connect = false;
-        resume_pawr_after_acl_connect();
+    esp_err_t ret = esp_ble_eslp_ap_pawr_start(&cfg);
+    if (ret == ESP_OK) {
+        esp_err_t pwr_ret = esp_ble_tx_power_set_enhanced(ESP_BLE_ENHANCED_PWR_TYPE_ADV, 0, ESP_PWR_LVL_P20);
+        if (pwr_ret != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to set ADV TX power to +20 dBm: %s", esp_err_to_name(pwr_ret));
+        } else {
+            ESP_LOGI(TAG, "Set ADV TX power to +20 dBm");
+        }
     }
     return ret;
 }
 
-esp_err_t ble_esl_ap_connect_synced(ble_esl_address_t addr)
+esp_err_t ble_esl_ap_stop_pawr(void)
 {
+    esp_err_t ret = esp_ble_eslp_ap_pawr_stop();
+    if (ret == ESP_OK) {
+        /* A late connect completion must not re-enable a stopped set. */
+        s_ext_adv_paused_for_acl = false;
+    }
+    return ret;
+}
+
+static esp_err_t pause_ext_adv_for_acl_connect(void)
+{
+    bool active = false;
+    esp_err_t ret = esp_ble_conn_adv_is_active(&active);
+    if (ret != ESP_OK || !active) {
+        return ret;
+    }
+    /* Keep the C6 ACL workaround limited to extended advertising. The periodic
+     * train must keep serving all other Tags throughout the connection. */
+    ret = esp_ble_conn_adv_stop();
+    if (ret == ESP_OK) {
+        s_ext_adv_paused_for_acl = true;
+        ESP_LOGI(TAG, "Paused extended advertising for ACL; PAwR unchanged");
+    }
+    return ret;
+}
+
+static void resume_ext_adv_after_acl_connect(void)
+{
+    if (!s_ext_adv_paused_for_acl) {
+        return;
+    }
+    esp_err_t ret = esp_ble_conn_ext_adv_resume();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Resume extended advertising failed: %s", esp_err_to_name(ret));
+        return;
+    }
+    s_ext_adv_paused_for_acl = false;
+    ESP_LOGI(TAG, "Resumed extended advertising after ACL; PAwR unchanged");
+}
+
+esp_err_t ble_esl_ap_connect(const uint8_t addr[6], uint8_t addr_type, int32_t duration_ms)
+{
+    return ble_esl_ap_connect_tracked(addr, addr_type, duration_ms, 0);
+}
+
+esp_err_t ble_esl_ap_connect_tracked(const uint8_t addr[6], uint8_t addr_type, int32_t duration_ms,
+                                     uint32_t attempt_id)
+{
+    if (addr == NULL || duration_ms <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!begin_acl(addr, addr_type, attempt_id)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = pause_ext_adv_for_acl_connect();
+    if (ret != ESP_OK) {
+        (void)take_gap_result(addr, addr_type, attempt_id, false);
+        return ret;
+    }
+    ESP_LOGI(TAG, "ACL connect type=%u %02x:%02x:%02x:%02x:%02x:%02x",
+             addr_type, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+    ret = attempt_id ? esp_ble_conn_connect_to_addr_tracked(addr, addr_type, duration_ms, attempt_id) :
+          esp_ble_conn_connect_to_addr(addr, addr_type, duration_ms);
+    if (!attempt_id && ret == ESP_ERR_INVALID_STATE) {
+        (void)esp_ble_conn_connect_cancel();
+        ret = esp_ble_conn_connect_to_addr(addr, addr_type, duration_ms);
+    }
+    if (ret != ESP_OK) {
+        (void)take_gap_result(addr, addr_type, attempt_id, false);
+        resume_ext_adv_after_acl_connect();
+    }
+    return ret;
+}
+
+esp_err_t ble_esl_ap_connect_synced(ble_esl_address_t addr, int32_t pawr_duration_ms, int32_t acl_duration_ms)
+{
+    if (pawr_duration_ms <= 0 || acl_duration_ms <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     facade_tag_t *tag = tag_by_esl(addr);
     if (tag == NULL) {
         return ESP_ERR_NOT_FOUND;
@@ -826,34 +1103,34 @@ esp_err_t ble_esl_ap_connect_synced(ble_esl_address_t addr)
     if (tag->conn_handle != BLE_CONN_HANDLE_INVALID) {
         /* Provision ACL is still up (Tag waiting for PAST). Re-announce so
          * the app starts OTS on this link instead of waiting for a new CONNECTED. */
+        if (!tag->announced || (tag->attempt_id && !release_acl(tag->attempt_id))) {
+            return ESP_ERR_INVALID_STATE;
+        }
         ESP_LOGI(TAG, "connect_synced: reuse ACL conn=%u", tag->conn_handle);
+        tag->attempt_id = 0; /* Reused by an untracked OTS transaction. */
         tag->announced = false;
         maybe_emit_connected(tag);
         return ESP_OK;
     }
 
     uint8_t subevent = BLE_ESL_ADDR_GROUP_ID(addr);
-    s_pending_connect = true;
-    memcpy(s_pending_addr, tag->ble_addr, 6);
-    s_pending_addr_type = tag->ble_addr_type;
+    if (!begin_acl(tag->ble_addr, tag->ble_addr_type, 0)) {
+        return ESP_ERR_INVALID_STATE;
+    }
 
-    esp_err_t ret = esp_ble_conn_connect_with_synced(tag->ble_addr, tag->ble_addr_type, subevent);
+    esp_err_t ret = esp_ble_conn_connect_with_synced(tag->ble_addr, tag->ble_addr_type, subevent,
+                                                     pawr_duration_ms);
     if (ret == ESP_ERR_INVALID_STATE) {
-        /* Recovery's 10 s timer expires while NimBLE's GAP connect still runs (30 s). */
+        /* A previous initiator can still own the single GAP connect procedure. */
         ESP_LOGW(TAG, "PAwR connect_synced busy, cancel leftover GAP then retry");
         (void)esp_ble_conn_connect_cancel();
-        ret = esp_ble_conn_connect_with_synced(tag->ble_addr, tag->ble_addr_type, subevent);
+        ret = esp_ble_conn_connect_with_synced(tag->ble_addr, tag->ble_addr_type, subevent,
+                                               pawr_duration_ms);
     }
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "PAwR connect_synced failed (%s), fallback ACL", esp_err_to_name(ret));
-        ret = esp_ble_conn_connect_to_addr(tag->ble_addr, tag->ble_addr_type);
-        if (ret == ESP_ERR_INVALID_STATE) {
-            (void)esp_ble_conn_connect_cancel();
-            ret = esp_ble_conn_connect_to_addr(tag->ble_addr, tag->ble_addr_type);
-        }
-    }
-    if (ret != ESP_OK) {
-        s_pending_connect = false;
+        (void)take_gap_result(tag->ble_addr, tag->ble_addr_type, 0, false);
+        return ble_esl_ap_connect(tag->ble_addr, tag->ble_addr_type, acl_duration_ms);
     }
     return ret;
 }
@@ -865,24 +1142,22 @@ esp_err_t ble_esl_ap_disconnect(uint16_t conn_handle)
 
 void ble_esl_ap_abort_tag_connections(void)
 {
-    uint8_t pending_addr[6];
-    uint8_t pending_type = s_pending_addr_type;
-    bool had_pending = s_pending_connect;
-    memcpy(pending_addr, s_pending_addr, 6);
-
-    s_pending_connect = false;
+    acl_attempt_t attempt = current_acl();
+    if (attempt.id || attempt.retiring) {
+        /* The image watchdog does not own a tracked recovery/provision ACL. */
+        return;
+    }
+    (void)take_gap_result(attempt.peer.val, attempt.peer.type, 0, false);
     (void)esp_ble_conn_connect_cancel();
 
     /* Tag may already hold ACL while host still thinks connect is in progress
      * (missed AUX_CONNECT_RSP). Cancel does not drop that link. */
-    if (had_pending) {
+    if (attempt.pending) {
         struct ble_gap_conn_desc desc;
-        ble_addr_t a;
-        memcpy(a.val, pending_addr, 6);
+        ble_addr_t a = attempt.peer;
         static const uint8_t k_types[] = {
             BLE_ADDR_PUBLIC, BLE_ADDR_RANDOM, BLE_ADDR_PUBLIC_ID, BLE_ADDR_RANDOM_ID
         };
-        a.type = pending_type;
         bool found = (ble_gap_conn_find_by_addr(&a, &desc) == 0);
         for (size_t i = 0; !found && i < sizeof(k_types); i++) {
             a.type = k_types[i];
@@ -894,7 +1169,7 @@ void ble_esl_ap_abort_tag_connections(void)
         }
     }
 
-    resume_pawr_after_acl_connect();
+    resume_ext_adv_after_acl_connect();
     for (int i = 0; i < CONFIG_BLE_ESL_PROFILE_AP_MAX_TAGS; i++) {
         if (s_tags[i].used && s_tags[i].conn_handle != BLE_CONN_HANDLE_INVALID) {
             (void)esp_ble_conn_disconnect_by_handle(s_tags[i].conn_handle);
@@ -902,16 +1177,62 @@ void ble_esl_ap_abort_tag_connections(void)
     }
 }
 
+static esp_err_t lookup_esl_characteristic(uint16_t conn_handle, uint16_t uuid)
+{
+    uint16_t handle;
+    return esp_ble_conn_get_peer_chr_handle(conn_handle,
+    BLE_CONN_UUID_TYPE_16, (esp_ble_conn_uuid_t) {
+        .uuid16 = BLE_ESL_UUID16
+    },
+    BLE_CONN_UUID_TYPE_16, (esp_ble_conn_uuid_t) {
+        .uuid16 = uuid
+    },
+    &handle);
+}
+
 esp_err_t ble_esl_ap_read_info(uint16_t conn_handle)
 {
-    esp_ble_eslp_ap_tag_info_t info = {0};
-    esp_err_t ret = esp_ble_eslp_ap_read_info(conn_handle, &info);
+    facade_tag_t *tag = tag_by_conn(conn_handle);
+    if (!tag) {
+        return ESP_ERR_NOT_FOUND;
+    }
     ble_esl_ap_esl_info_t out = {
         .conn_handle = conn_handle,
-        .displays = NULL,
-        .sensors = NULL,
-        .leds = NULL,
+        .attempt_id = tag->attempt_id,
     };
+    memcpy(out.addr, tag->ble_addr, sizeof(out.addr));
+    esp_ble_eslp_ap_tag_info_t info = {0};
+    esp_err_t ret = esp_ble_eslp_ap_read_info(conn_handle, &info);
+    out.supported = (info.has_display_info ? ESL_PRODUCT_CAP_DISPLAY : 0) |
+                    (info.has_led_info ? ESL_PRODUCT_CAP_LED : 0) |
+                    (info.has_sensor_info ? ESL_PRODUCT_CAP_SENSOR : 0) |
+                    (info.has_image_info ? ESL_PRODUCT_CAP_IMAGE : 0);
+    out.num_displays = info.num_displays;
+    out.max_image_index = info.image_info.max_image_index;
+
+    /* The Profile also counts DIS PnP ID as a successful read. Only mark an
+     * unread optional characteristic absent if discovery confirms it. Check
+     * the mandatory control point last: disconnect also returns NOT_FOUND. */
+    static const struct {
+        uint8_t bit;
+        uint16_t uuid;
+    } optional[] = {
+        { ESL_PRODUCT_CAP_DISPLAY, BLE_ESL_CHR_UUID16_DISPLAY_INFO },
+        { ESL_PRODUCT_CAP_LED, BLE_ESL_CHR_UUID16_LED_INFO },
+        { ESL_PRODUCT_CAP_SENSOR, BLE_ESL_CHR_UUID16_SENSOR_INFO },
+        { ESL_PRODUCT_CAP_IMAGE, BLE_ESL_CHR_UUID16_IMAGE_INFO },
+    };
+    uint8_t absent = 0;
+    for (size_t i = 0; i < sizeof(optional) / sizeof(optional[0]); ++i) {
+        if (!(out.supported & optional[i].bit) &&
+                lookup_esl_characteristic(conn_handle, optional[i].uuid) == ESP_ERR_NOT_FOUND) {
+            absent |= optional[i].bit;
+        }
+    }
+    out.known = out.supported;
+    if (absent && lookup_esl_characteristic(conn_handle, BLE_ESL_CHR_UUID16_ECP) == ESP_OK) {
+        out.known |= absent;
+    }
     /* Always deliver ESL_INFO so provision can continue even if optional chars are missing. */
     emit(BLE_ESL_AP_EVT_ESL_INFO, &out);
     return ret == ESP_ERR_NOT_FOUND ? ESP_OK : ret;
@@ -959,7 +1280,10 @@ esp_err_t ble_esl_ap_synchronize(uint16_t conn_handle)
     facade_tag_t *tag = tag_by_conn(conn_handle);
     uint8_t esl_id = tag && tag->has_esl_addr ? tag->esl_addr.esl_id : 0;
     uint8_t group_id = tag && tag->has_esl_addr ? BLE_ESL_ADDR_GROUP_ID(tag->esl_addr) : 0;
-    const bool keep_sync = esp_ble_eslp_ap_keeps_sync_without_past(conn_handle);
+    const bool keep_sync = tag && tag->image_transferred && esp_ble_eslp_ap_keeps_sync_without_past(conn_handle);
+    if (tag) {
+        tag->image_transferred = false;
+    }
     ble_esl_address_t esl_addr = {0};
     if (tag && tag->has_esl_addr) {
         esl_addr = tag->esl_addr;
@@ -996,12 +1320,17 @@ esp_err_t ble_esl_ap_synchronize(uint16_t conn_handle)
         return ESP_OK;
     }
 
-    /* Always PAST while ACL remains. Skipping PAST when keep_sync=1 races a
-     * stale AP SYNCHRONIZED bit against a Tag that already lost PAwR (e.g.
-     * ONLINE advertising unsync → recovery). Tag waits forever for PAST. */
+    /* Only a successful image update from Synchronized gets a grace period.
+     * This is not a sync confirmation. A real loss (or an older Tag) keeps
+     * the ACL open; the timer then starts the normal PAST sequence at #1. */
     if (keep_sync) {
-        ESP_LOGI(TAG, "Update Complete conn=%u keep_sync=1; ACL up — send PAST",
-                 (unsigned)conn_handle);
+        ret = sync_retry_schedule(FACADE_IMAGE_KEEP_SYNC_GRACE_US);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Image Update Complete conn=%u; wait for Tag to drop ACL before PAST",
+                     (unsigned)conn_handle);
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "Image keep-sync timer failed: %s; send PAST now", esp_err_to_name(ret));
     }
 
     ret = esp_ble_eslp_ap_sync_transfer(conn_handle, 0);
@@ -1083,11 +1412,15 @@ esp_err_t ble_esl_ap_forget_tag(uint8_t esl_id, uint8_t group_id)
         sync_wait_clear();
     }
     if (tag != NULL) {
-        if (s_pending_connect && tag->ble_addr_type == s_pending_addr_type &&
-                addr_eq(tag->ble_addr, s_pending_addr)) {
-            s_pending_connect = false;
-            (void)esp_ble_conn_connect_cancel();
-            resume_pawr_after_acl_connect();
+        acl_attempt_t attempt = current_acl();
+        if ((attempt.pending || attempt.id) && tag->ble_addr_type == attempt.peer.type &&
+                addr_eq(tag->ble_addr, attempt.peer.val)) {
+            if (attempt.id) {
+                ble_esl_ap_abort_attempt(attempt.id);
+            } else if (take_gap_result(tag->ble_addr, tag->ble_addr_type, 0, false)) {
+                (void)esp_ble_conn_connect_cancel();
+                resume_ext_adv_after_acl_connect();
+            }
         }
         tag_release(tag);
         ESP_LOGI(TAG, "Released Tag slot esl_id=%u group=%u", esl_id, group_id);
@@ -1104,7 +1437,7 @@ esp_err_t ble_esl_ap_led_control(uint8_t esl_id, uint8_t group_id, uint8_t led_i
 }
 
 esp_err_t ble_esl_ap_pawr_command(uint8_t esl_id, uint8_t group_id, uint8_t opcode,
-                                  const uint8_t *params, uint8_t params_len)
+                                  const uint8_t *params, uint8_t params_len, uint32_t request_id)
 {
     if (params_len > 0 && params == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -1118,8 +1451,11 @@ esp_err_t ble_esl_ap_pawr_command(uint8_t esl_id, uint8_t group_id, uint8_t opco
         memcpy(&tlv[1], params, params_len);
     }
     uint8_t tlv_len = (uint8_t)(1 + params_len);
-    uint8_t count = (esl_id == BLE_ESL_BROADCAST_ADDRESS) ? 0 : 1;
-    return esp_ble_eslp_ap_queue_pawr_command(group_id, tlv, tlv_len, 0, count);
+    if (request_id == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t slots = esl_id == BLE_ESL_BROADCAST_ADDRESS ? 0 : 1;
+    return esp_ble_eslp_ap_queue_pawr_command_tracked(group_id, tlv, tlv_len, 0, slots, request_id);
 }
 
 ble_esl_state_t ble_esl_ap_get_esl_state(ble_esl_address_t addr)

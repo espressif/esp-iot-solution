@@ -11,6 +11,10 @@
 #include "esp_err.h"
 #include "ble_esl.h"
 
+/* Present Ambient Temperature, encoded as Temperature 8 in 0.5 °C units. */
+#define ESL_TAG_AMBIENT_TEMP_PROPERTY_ID  0x004FU
+#define ESL_TAG_TEMPERATURE8_BYTES        1U
+
 #ifdef __cplusplus
 extern "C" {
 #endif

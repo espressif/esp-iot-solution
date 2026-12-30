@@ -8,10 +8,10 @@ list(APPEND EXTRA_COMPONENT_DIRS
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
-set(BLE_ESL_SUPPORTED_TARGETS esp32h2 esp32h21 esp32h4 esp32c5 esp32c6 esp32c61 esp32s31)
+set(BLE_ESL_SUPPORTED_TARGETS esp32h2 esp32h21 esp32h4 esp32c6)
 if(NOT IDF_TARGET IN_LIST BLE_ESL_SUPPORTED_TARGETS)
-    message(FATAL_ERROR
-        "ble_esl_tag requires a PAwR-capable target (ESP32-H2/H21/H4, C5/C6/C61, S31); current: ${IDF_TARGET}")
+    list(JOIN BLE_ESL_SUPPORTED_TARGETS ", " supported_targets)
+    message(FATAL_ERROR "ble_esl_tag does not support ${IDF_TARGET}. Choose one of ${supported_targets}.")
 endif()
 
 project(ble_esl_tag)
@@ -27,14 +27,11 @@ if(NOT CONFIG_ESPTOOLPY_FLASHSIZE_4MB AND NOT CONFIG_ESPTOOLPY_FLASHSIZE_8MB
         AND NOT CONFIG_ESPTOOLPY_FLASHSIZE_64MB AND NOT CONFIG_ESPTOOLPY_FLASHSIZE_128MB)
     message(FATAL_ERROR "ble_esl_tag images partition needs at least 4MB flash")
 endif()
-if(CONFIG_BLE_ESL_MAX_IMAGES LESS 4)
-    message(FATAL_ERROR "ble_esl_tag requires CONFIG_BLE_ESL_MAX_IMAGES >= 4")
+if(NOT CONFIG_BLE_ESL_MAX_IMAGES EQUAL 4)
+    message(FATAL_ERROR "ble_esl_tag requires CONFIG_BLE_ESL_MAX_IMAGES=4 to match the images partition")
 endif()
 if(CONFIG_BLE_ESL_MAX_IMAGE_SIZE LESS 4736)
     message(FATAL_ERROR "ble_esl_tag requires CONFIG_BLE_ESL_MAX_IMAGE_SIZE >= 4736")
-endif()
-if(NOT CONFIG_ESL_TAG_MAX_IMAGES EQUAL CONFIG_BLE_ESL_MAX_IMAGES)
-    message(FATAL_ERROR "CONFIG_ESL_TAG_MAX_IMAGES must equal CONFIG_BLE_ESL_MAX_IMAGES")
 endif()
 if(NOT CONFIG_BT_NIMBLE_NVS_PERSIST)
     message(FATAL_ERROR "ble_esl_tag requires NimBLE bond persistence for reboot association restore")

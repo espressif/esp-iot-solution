@@ -15,17 +15,18 @@
 extern "C" {
 #endif
 
-#define ESL_PRODUCT_MAX_TAGS           8
+#define ESL_PRODUCT_MAX_TAGS           128
 #define ESL_PRODUCT_KEY_LEN            16
 #define ESL_PRODUCT_IV_LEN             8
 #define ESL_PRODUCT_ADDR_LEN           6
 
 #define ESL_INVENTORY_MAGIC            0x45534C31u    /* "ESL1" */
-#define ESL_INVENTORY_SCHEMA_VER       1
+#define ESL_INVENTORY_SCHEMA_VER       2
 
-#define ESL_PRODUCT_CAP_DISPLAY        (1u << 0)
-#define ESL_PRODUCT_CAP_LED            (1u << 1)
-#define ESL_PRODUCT_CAP_SENSOR         (1u << 2)
+/* Schema v2 uses the low nibble for supported features. The upper nibble
+ * records which features were checked. Older firmware hardcoded support. */
+#define ESL_PRODUCT_CAP_KNOWN_SHIFT    4
+_Static_assert(ESL_PRODUCT_CAP_ALL < (1u << ESL_PRODUCT_CAP_KNOWN_SHIFT), "Capability mask overflow");
 
 /** Persistent provision transaction progress */
 typedef enum {
@@ -127,7 +128,10 @@ typedef struct __attribute__((packed))
     uint8_t  provision_phase;        /*!< esl_product_provision_phase_t */
     uint8_t  quarantine_reason;      /*!< esl_product_quarantine_reason_t */
     uint32_t record_generation_le;   /*!< nonzero when valid */
-    uint16_t attempt_count;
+    /* These two bytes were the unused, zero-initialized v2 attempt counter.
+     * Keep the record size and all following offsets unchanged. */
+    uint8_t  reserved;
+    uint8_t  reprovision_pending;    /*!< New response material committed, awaiting sync */
     uint8_t  last_failure_reason;    /*!< esl_ap_failure_reason_t persistable subset */
 
     uint8_t  ap_sync_key[ESL_PRODUCT_KEY_LEN];
@@ -137,7 +141,7 @@ typedef struct __attribute__((packed))
 
     uint8_t  num_displays;
     uint8_t  max_image_index;
-    uint8_t  capability_flags;       /*!< bit0 display, bit1 LED, bit2 sensor */
+    uint8_t  capability_flags;       /*!< Low nibble supported, upper nibble known */
 
     uint8_t  image_known;
     uint8_t  current_image_index;
@@ -145,6 +149,18 @@ typedef struct __attribute__((packed))
     uint32_t image_length_le;
     uint32_t image_crc32_le;
 } esl_product_tag_wire_t;
+
+static inline uint8_t esl_product_known_capabilities(const esl_product_tag_wire_t *w)
+{
+    return w->capability_flags >> ESL_PRODUCT_CAP_KNOWN_SHIFT;
+}
+
+/* Legacy or incomplete inventory must still allow the first image transfer. */
+static inline bool esl_product_image_index_allowed(const esl_product_tag_wire_t *w, uint8_t index)
+{
+    return !(esl_product_known_capabilities(w) & ESL_PRODUCT_CAP_IMAGE) ||
+           ((w->capability_flags & ESL_PRODUCT_CAP_IMAGE) && index <= w->max_image_index);
+}
 
 /** Boot-local runtime; rebuilt by app_inventory_restore_runtime(), never persisted */
 typedef struct {
@@ -169,7 +185,8 @@ typedef struct __attribute__((packed))
     uint16_t record_length_le;
     uint16_t max_records_le;
     uint8_t  count;
-    uint8_t  reserved[3];
+    uint8_t  reserved;
+    uint16_t active_blocks_le;      /*!< Bit i selects bank 0/1 for block i */
     uint32_t generation_le;
     uint32_t checksum_le;
 } esl_inventory_header_t;
@@ -186,37 +203,6 @@ typedef struct {
     uint8_t addr_type;
     int64_t first_seen_uptime_us;
 } esl_ap_orphan_bond_t;
-
-/**
- * Legacy inventory layout (pre-schema). Kept only for NVS migration size/field
- * matching. New code must use wire + runtime.
- */
-typedef struct {
-    uint8_t addr[ESL_PRODUCT_ADDR_LEN];
-    uint8_t addr_type;
-    uint16_t conn_handle;
-    uint16_t esl_addr;
-    uint8_t esl_id;
-    uint8_t group_id;
-    ble_esl_state_t state;
-    uint8_t current_image_index;
-    uint8_t num_displays;
-    uint8_t max_image_index;
-    bool has_display;
-    bool has_led;
-    bool has_sensor;
-    uint8_t ap_sync_key[ESL_PRODUCT_KEY_LEN];
-    uint8_t ap_sync_iv[ESL_PRODUCT_IV_LEN];
-    uint8_t resp_key[ESL_PRODUCT_KEY_LEN];
-    uint8_t resp_iv[ESL_PRODUCT_IV_LEN];
-    bool valid;
-} esl_product_tag_record_legacy_t;
-
-typedef struct {
-    uint8_t selected_index;
-    uint8_t count;
-    esl_product_tag_record_legacy_t tags[ESL_PRODUCT_MAX_TAGS];
-} esl_product_inventory_legacy_t;
 
 /**
  * Transitional RAM-facing view combining wire + runtime pointers for a slot.

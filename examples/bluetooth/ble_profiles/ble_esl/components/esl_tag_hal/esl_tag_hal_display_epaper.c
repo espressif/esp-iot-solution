@@ -98,7 +98,28 @@ static esp_err_t power_gpio_init(void)
     }
     s_pwr_gpio_ready = true;
     power_set_active(false);
-    return ESP_OK;
+    /* Keep the rail enable driven while the display task is sleeping. */
+    return gpio_sleep_sel_dis((gpio_num_t)CONFIG_ESL_TAG_EPAPER_PWR_GPIO);
+}
+
+static void panel_configure_sleep_io(bool powered)
+{
+#if CONFIG_PM_SLP_DISABLE_GPIO || CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND
+    const gpio_num_t pins[] = {
+        CONFIG_EPAPER_PIN_NUM_CS, CONFIG_EPAPER_PIN_NUM_RST,
+        CONFIG_EPAPER_PIN_NUM_DC, CONFIG_EPAPER_PIN_NUM_SCLK,
+        CONFIG_EPAPER_PIN_NUM_MOSI, CONFIG_EPAPER_PIN_NUM_BUSY,
+    };
+    for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+        if (powered) {
+            (void)gpio_sleep_sel_dis(pins[i]);
+        } else {
+            (void)gpio_sleep_sel_en(pins[i]);
+        }
+    }
+#else
+    (void)powered;
+#endif
 }
 
 static void mark_degraded_locked(const char *reason)
@@ -154,6 +175,7 @@ static esp_err_t run_panel_session(uint8_t image_index)
         return ESP_ERR_INVALID_SIZE;
     }
 
+    panel_configure_sleep_io(true);
     power_set_active(true);
     vTaskDelay(pdMS_TO_TICKS(EPAPER_POWER_STABLE_MS));
     ESP_LOGI(TAG,
@@ -192,6 +214,7 @@ static esp_err_t run_panel_session(uint8_t image_index)
 
     (void)epaper_busy_intr_disable(s_epaper);
     power_set_active(false);
+    panel_configure_sleep_io(false);
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_consecutive_panel_failures = 0;
@@ -204,6 +227,7 @@ static esp_err_t run_panel_session(uint8_t image_index)
 panel_fail:
     (void)epaper_busy_intr_disable(s_epaper);
     power_set_active(false);
+    panel_configure_sleep_io(false);
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     if (s_state == DISP_STATE_READY) {

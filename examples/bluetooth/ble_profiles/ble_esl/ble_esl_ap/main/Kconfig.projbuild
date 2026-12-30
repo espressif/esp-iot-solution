@@ -31,41 +31,57 @@ menu "BLE ESL AP Product Example"
 
     config ESL_AP_DEFAULT_GROUP_ID
         hex "Default Group ID (PAwR subevent index)"
-        range 0x00 0x7F
+        range 0x00 0x07
         default 0x00
+        help
+            Used only when provisioning omits group_id. Must be less than
+            ESL_AP_PAWR_NUM_SUBEVENTS. Explicit groups are never remapped.
 
     config ESL_AP_DEFAULT_DISPLAY_INDEX
-        int "Default display index"
+        int "Default display index for gateway display commands"
         range 0 255
         default 0
+        depends on ESL_AP_MODE_WITH_APP
 
     config ESL_AP_DEFAULT_IMAGE_INDEX
-        int "Default image index for first OTS transfer"
+        int "Default image slot for gateway uploads and display commands"
         range 0 3
         default 0
+        depends on ESL_AP_MODE_WITH_APP
+        help
+            Used when upload_image_end or display_image omits image_index.
+            Provisioning does not transfer an image.
 
     config ESL_AP_DEFAULT_IMAGE_ID
-        int "Default image manager image ID"
-        range 1 999
+        int "Default built-in image ID for app_esl_ap_request_image_update"
+        range 1 4
         default 1
 
     config ESL_AP_PAWR_INTERVAL_MIN
         int "PAwR interval min (1.25 ms units)"
         range 6 65535
-        default 320
+        default 48000
+        help
+            Units of 1.25 ms. Default 48000 = 60.000 s. Must match
+            INTERVAL_MAX for a fixed train.
 
     config ESL_AP_PAWR_INTERVAL_MAX
         int "PAwR interval max (1.25 ms units)"
         range 6 65535
-        default 320
+        default 48000
+        help
+            Units of 1.25 ms. Default 48000 = 60.000 s. Must match
+            INTERVAL_MIN for a fixed train.
 
     config ESL_AP_PAWR_NUM_SUBEVENTS
         int "PAwR subevents"
-        range 1 128
+        range 1 8
         default 4
         help
             Number of PAwR subevents per interval. ESL group_id maps 1:1 to
             the subevent index, so this must be > max group_id in use.
+            The AP arbiter supports up to eight groups. The default four
+            subevents allow group IDs 0 through 3.
 
     config ESL_AP_PAWR_SUBEVENT_INTERVAL
         hex "PAwR subevent interval (1.25 ms units)"
@@ -84,15 +100,14 @@ menu "BLE ESL AP Product Example"
         range 1 255
         default 3
 
-    config ESL_AP_AUTO_PING_INTERVAL_SEC
-        int "Auto PAwR ping interval (seconds, 0=disable)"
-        range 0 3600
-        default 15
-
-    config ESL_AP_RECOVERY_PROBE_DELAY_MS
-        int "OBSOLETE: recovery probe delay (unused)"
-        range 500 10000
-        default 2000
+    config ESL_AP_AUTO_PING
+        bool "Auto PAwR ping"
+        default y
+        help
+            Start a health sweep every three PAwR intervals. Each group
+            uses up to three response slots per batch, limited by the
+            configured slot count. A busy group resumes its current sweep
+            instead of restarting it when the timer fires again.
 
     config ESL_AP_LED_COLOR_RED
         int "Default LED red level (0-3)"

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "esp_ble_conn_mgr.h"
 #include "esp_err.h"
 #include "esl_product_types.h"
 
@@ -16,6 +17,12 @@ extern "C" {
 #ifndef ESL_AP_MAX_ORPHAN_BONDS
 #define ESL_AP_MAX_ORPHAN_BONDS  8
 #endif
+
+/** Only public and random device addresses can be stored for provisioning. */
+static inline bool app_inventory_addr_type_valid(int addr_type)
+{
+    return addr_type == ESP_BLE_CONN_ADDR_PUBLIC || addr_type == ESP_BLE_CONN_ADDR_RANDOM;
+}
 
 esp_err_t app_inventory_init(void);
 
@@ -38,30 +45,33 @@ esl_product_tag_wire_t *app_inventory_selected_wire(void);
 esl_product_tag_record_t *app_inventory_selected_tag(void);
 
 /**
- * Persist a PREPARED provisioning transaction before opening the ACL.
+ * Persist a PREPARED transaction with per-Tag response key material before opening the ACL.
  * Re-entering with the same peer and ESL address resumes an incomplete
  * PREPARED/BONDED/CONFIGURED transaction.
  */
 esp_err_t app_inventory_prepare_provision(const uint8_t addr[6], uint8_t addr_type,
                                           uint8_t esl_id, uint8_t group_id);
 
-esp_err_t app_inventory_upsert_from_connection(uint16_t conn_handle, const uint8_t addr[6],
-                                               uint8_t addr_type, bool has_display,
-                                               bool has_led, bool has_sensor);
+/** Reset a confirmed lost association in place, or resume its saved transaction. */
+esp_err_t app_inventory_prepare_reprovision(const uint8_t addr[6], uint8_t addr_type,
+                                            uint8_t esl_id, uint8_t group_id);
+
+esp_err_t app_inventory_upsert_from_connection(uint16_t conn_handle, const uint8_t addr[6], uint8_t addr_type);
+esp_err_t app_inventory_update_capabilities(const ble_esl_ap_esl_info_t *info);
 esp_err_t app_inventory_release_conn(uint16_t conn_handle);
 esl_product_tag_wire_t *app_inventory_find_wire_for_conn(uint16_t conn_handle, const uint8_t addr[6]);
 esl_product_tag_record_t *app_inventory_find_for_conn(uint16_t conn_handle, const uint8_t addr[6]);
 
+/** Provisioning material is bound to both the peer and its current ACL. */
+const esl_product_tag_wire_t *app_inventory_provision_target(uint16_t conn_handle, const uint8_t addr[6]);
 esp_err_t app_inventory_set_configured(uint16_t conn_handle, const uint8_t addr[6],
-                                       uint8_t esl_id, uint8_t group_id,
-                                       const uint8_t ap_sync_key[16], const uint8_t ap_sync_iv[8],
-                                       const uint8_t resp_key[16], const uint8_t resp_iv[8]);
+                                       const uint8_t ap_sync_key[16], const uint8_t ap_sync_iv[8]);
 
 /**
  * Mark first sync confirmation: provision_phase ACTIVE, associated=1.
  * Does NOT claim product ONLINE from NVS alone — runtime stays for coordinator.
  */
-esp_err_t app_inventory_set_synchronized(uint16_t esl_addr, uint8_t current_image_index);
+esp_err_t app_inventory_set_synchronized(uint16_t esl_addr);
 
 esp_err_t app_inventory_select_next(void);
 

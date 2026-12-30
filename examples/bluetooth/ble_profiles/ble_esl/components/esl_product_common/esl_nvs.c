@@ -6,7 +6,10 @@
 
 #include "esl_nvs.h"
 
+#include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
+#include "sdkconfig.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
@@ -16,6 +19,13 @@ static const char *TAG = "esl_nvs";
 
 #define ESL_NVS_NAMESPACE       "esl_prod"
 #define ESL_NVS_KEY_INVENTORY   "inventory"
+
+#define TAGS_PER_BLOCK 8
+#define BLOCK_COUNT (ESL_PRODUCT_MAX_TAGS / TAGS_PER_BLOCK)
+typedef esl_product_tag_wire_t inventory_block_t[TAGS_PER_BLOCK];
+_Static_assert(ESL_PRODUCT_MAX_TAGS % TAGS_PER_BLOCK == 0 && BLOCK_COUNT <= 16,
+               "Inventory blocks must fit the manifest bitmap");
+static atomic_flag s_saving = ATOMIC_FLAG_INIT;
 
 uint32_t esl_nvs_crc32(const void *buf, size_t len)
 {
@@ -28,11 +38,10 @@ uint32_t esl_nvs_crc32(const void *buf, size_t len)
 
 static uint32_t blob_compute_checksum(const esl_inventory_blob_t *blob)
 {
-    esl_inventory_blob_t tmp;
-
-    memcpy(&tmp, blob, sizeof(tmp));
-    tmp.header.checksum_le = 0;
-    return esl_nvs_crc32(&tmp, sizeof(tmp));
+    esl_inventory_header_t header = blob->header;
+    header.checksum_le = 0;
+    return esp_rom_crc32_le(esl_nvs_crc32(&header, sizeof(header)),
+                            (const uint8_t *)blob->tags, sizeof(blob->tags));
 }
 
 void esl_nvs_blob_prepare_header(esl_inventory_blob_t *blob, uint32_t generation)
@@ -55,7 +64,8 @@ void esl_nvs_blob_prepare_header(esl_inventory_blob_t *blob, uint32_t generation
     blob->header.record_length_le = esl_product_wr_le16((uint16_t)sizeof(esl_product_tag_wire_t));
     blob->header.max_records_le = esl_product_wr_le16(ESL_PRODUCT_MAX_TAGS);
     blob->header.count = count;
-    memset(blob->header.reserved, 0, sizeof(blob->header.reserved));
+    blob->header.reserved = 0;
+    blob->header.active_blocks_le = 0;
     blob->header.generation_le = esl_product_wr_le32(generation);
     blob->header.checksum_le = 0;
     blob->header.checksum_le = esl_product_wr_le32(blob_compute_checksum(blob));
@@ -131,71 +141,65 @@ esp_err_t esl_nvs_blob_validate(const esl_inventory_blob_t *blob)
     return ESP_OK;
 }
 
-static void migrate_legacy_record(const esl_product_tag_record_legacy_t *legacy,
-                                  esl_product_tag_wire_t *wire,
-                                  uint32_t record_generation)
+static void block_key(char key[16], unsigned index, uint16_t banks)
 {
-    memset(wire, 0, sizeof(*wire));
-    if (!legacy->valid) {
-        return;
-    }
-
-    wire->valid = 1;
-    memcpy(wire->addr, legacy->addr, ESL_PRODUCT_ADDR_LEN);
-    wire->addr_type = legacy->addr_type;
-    wire->esl_id = legacy->esl_id;
-    wire->group_id = legacy->group_id;
-    wire->record_generation_le = esl_product_wr_le32(record_generation);
-    wire->current_image_index = legacy->current_image_index;
-    wire->num_displays = legacy->num_displays;
-    wire->max_image_index = legacy->max_image_index;
-    wire->capability_flags = 0;
-    if (legacy->has_display) {
-        wire->capability_flags |= ESL_PRODUCT_CAP_DISPLAY;
-    }
-    if (legacy->has_led) {
-        wire->capability_flags |= ESL_PRODUCT_CAP_LED;
-    }
-    if (legacy->has_sensor) {
-        wire->capability_flags |= ESL_PRODUCT_CAP_SENSOR;
-    }
-    memcpy(wire->ap_sync_key, legacy->ap_sync_key, ESL_PRODUCT_KEY_LEN);
-    memcpy(wire->ap_sync_iv, legacy->ap_sync_iv, ESL_PRODUCT_IV_LEN);
-    memcpy(wire->resp_key, legacy->resp_key, ESL_PRODUCT_KEY_LEN);
-    memcpy(wire->resp_iv, legacy->resp_iv, ESL_PRODUCT_IV_LEN);
-    wire->quarantine_reason = ESL_PRODUCT_QUARANTINE_NONE;
-    wire->desired_state = ESL_PRODUCT_DESIRED_ACTIVE;
-    wire->last_failure_reason = ESL_AP_FAIL_NONE;
-
-    if (legacy->state == BLE_ESL_STATE_SYNCHRONIZED) {
-        wire->associated = 1;
-        wire->provision_phase = ESL_PRODUCT_PHASE_ACTIVE;
-    } else if (legacy->state == BLE_ESL_STATE_CONFIGURING) {
-        wire->associated = 0;
-        wire->provision_phase = ESL_PRODUCT_PHASE_CONFIGURED;
-    } else {
-        wire->associated = 0;
-        wire->provision_phase = ESL_PRODUCT_PHASE_PREPARED;
-    }
+    snprintf(key, 16, "inv%02u%c", index, (banks & (1u << index)) ? 'b' : 'a');
 }
 
-static esp_err_t migrate_legacy_inventory(const esl_product_inventory_legacy_t *legacy,
-                                          esl_inventory_blob_t *out)
+static esp_err_t read_block(nvs_handle_t handle, const char *key, void *data)
 {
-    memset(out, 0, sizeof(*out));
-    uint32_t gen = 1;
+    size_t len = sizeof(inventory_block_t);
+    esp_err_t ret = nvs_get_blob(handle, key, data, &len);
+    if (ret == ESP_ERR_NVS_NOT_FOUND || (ret == ESP_OK && len != sizeof(inventory_block_t))) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ret;
+}
 
-    for (uint8_t i = 0; i < ESL_PRODUCT_MAX_TAGS; i++) {
-        if (i < legacy->count && legacy->tags[i].valid) {
-            migrate_legacy_record(&legacy->tags[i], &out->tags[i], gen++);
+/* The old manifest stays readable until all changed blocks are durable.
+ * Never overwrite the active bank, even when retrying an interrupted save. */
+static esp_err_t stage_blocks(nvs_handle_t handle, esl_inventory_blob_t *blob,
+                              const esl_inventory_header_t *old)
+{
+    inventory_block_t block;
+    uint16_t banks = old ? esl_product_rd_le16(old->active_blocks_le) : 0;
+    uint32_t staged_crc = 0;
+    for (unsigned i = 0; i < BLOCK_COUNT; ++i) {
+        const void *src = &blob->tags[i * TAGS_PER_BLOCK];
+        char key[16];
+        block_key(key, i, banks);
+        if (old) {
+            esp_err_t ret = read_block(handle, key, block);
+            if (ret != ESP_OK) {
+                return ret;
+            }
         }
+        if (!old || memcmp(block, src, sizeof(block)) != 0) {
+            memcpy(block, src, sizeof(block));
+            banks ^= 1u << i;
+            block_key(key, i, banks);
+            esp_err_t ret = nvs_set_blob(handle, key, block, sizeof(block));
+            if (ret != ESP_OK) {
+                return ret;
+            }
+        }
+        staged_crc = esp_rom_crc32_le(staged_crc, (const uint8_t *)block, sizeof(block));
     }
-
-    esl_nvs_blob_prepare_header(out, 1);
-    return esl_nvs_blob_validate(out);
+    esp_err_t ret = nvs_commit(handle);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    blob->header.active_blocks_le = esl_product_wr_le16(banks);
+    blob->header.checksum_le = esl_product_wr_le32(blob_compute_checksum(blob));
+    if (staged_crc != esl_nvs_crc32(blob->tags, sizeof(blob->tags)) ||
+            esl_nvs_blob_validate(blob) != ESP_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    ret = nvs_set_blob(handle, ESL_NVS_KEY_INVENTORY, &blob->header, sizeof(blob->header));
+    return ret == ESP_OK ? nvs_commit(handle) : ret;
 }
 
-static esp_err_t commit_blob(const esl_inventory_blob_t *blob)
+static esp_err_t commit_blob(esl_inventory_blob_t *blob, const esl_inventory_header_t *old)
 {
     nvs_handle_t handle;
     esp_err_t ret = nvs_open(ESL_NVS_NAMESPACE, NVS_READWRITE, &handle);
@@ -203,9 +207,22 @@ static esp_err_t commit_blob(const esl_inventory_blob_t *blob)
         return ret;
     }
 
-    ret = nvs_set_blob(handle, ESL_NVS_KEY_INVENTORY, blob, sizeof(*blob));
+    /* A failed commit may already have published the new header. Require a
+     * reload in that case rather than staging into the wrong bank. */
+    esl_inventory_header_t current;
+    size_t len = sizeof(current);
+    ret = nvs_get_blob(handle, ESL_NVS_KEY_INVENTORY, &current, &len);
+    if (ret == ESP_ERR_NVS_NOT_FOUND && !old->generation_le) {
+        old = NULL;
+        ret = ESP_OK;
+    } else if (ret == ESP_OK && (len != sizeof(current) ||
+                                 current.generation_le != old->generation_le ||
+                                 current.active_blocks_le != old->active_blocks_le ||
+                                 current.checksum_le != old->checksum_le)) {
+        ret = ESP_ERR_INVALID_STATE;
+    }
     if (ret == ESP_OK) {
-        ret = nvs_commit(handle);
+        ret = stage_blocks(handle, blob, old);
     }
     nvs_close(handle);
     return ret;
@@ -214,10 +231,12 @@ static esp_err_t commit_blob(const esl_inventory_blob_t *blob)
 esp_err_t esl_nvs_init(void)
 {
     esp_err_t ret = nvs_flash_init();
+#if !CONFIG_BLE_ESL_PROFILE_AP
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
     }
+#endif
     return ret;
 }
 
@@ -252,9 +271,15 @@ esp_err_t esl_nvs_load_inventory(esl_inventory_blob_t *blob)
         return ret;
     }
 
-    if (required == sizeof(esl_inventory_blob_t)) {
-        size_t len = sizeof(*blob);
-        ret = nvs_get_blob(handle, ESL_NVS_KEY_INVENTORY, blob, &len);
+    if (required == sizeof(blob->header)) {
+        size_t len = sizeof(blob->header);
+        ret = nvs_get_blob(handle, ESL_NVS_KEY_INVENTORY, &blob->header, &len);
+        uint16_t banks = esl_product_rd_le16(blob->header.active_blocks_le);
+        for (unsigned i = 0; ret == ESP_OK && i < BLOCK_COUNT; ++i) {
+            char key[16];
+            block_key(key, i, banks);
+            ret = read_block(handle, key, &blob->tags[i * TAGS_PER_BLOCK]);
+        }
         nvs_close(handle);
         if (ret != ESP_OK) {
             memset(blob, 0, sizeof(*blob));
@@ -269,39 +294,7 @@ esp_err_t esl_nvs_load_inventory(esl_inventory_blob_t *blob)
         return ret;
     }
 
-    if (required == sizeof(esl_product_inventory_legacy_t)) {
-        esl_product_inventory_legacy_t legacy;
-        size_t len = sizeof(legacy);
-        ret = nvs_get_blob(handle, ESL_NVS_KEY_INVENTORY, &legacy, &len);
-        nvs_close(handle);
-        if (ret != ESP_OK) {
-            return ret;
-        }
-
-        uint32_t maybe_magic = 0;
-        memcpy(&maybe_magic, &legacy, sizeof(maybe_magic));
-        if (esl_product_rd_le32(maybe_magic) == ESL_INVENTORY_MAGIC) {
-            ESP_LOGE(TAG, "Legacy-sized blob has ESL1 magic; treating unreadable");
-            return ESP_ERR_INVALID_STATE;
-        }
-
-        ret = migrate_legacy_inventory(&legacy, blob);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Legacy migration produced invalid blob: %s", esp_err_to_name(ret));
-            memset(blob, 0, sizeof(*blob));
-            return ret;
-        }
-
-        ret = commit_blob(blob);
-        if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Legacy migration commit failed: %s", esp_err_to_name(ret));
-            return ret;
-        }
-        ESP_LOGI(TAG, "Migrated legacy inventory -> schema v%u (count=%u)",
-                 ESL_INVENTORY_SCHEMA_VER, blob->header.count);
-        return ESP_OK;
-    }
-
+    /* Prior inventories belong to the previous partition and bonding policy. */
     nvs_close(handle);
     ESP_LOGE(TAG, "Unexpected inventory blob size %u (NVS not wiped)", (unsigned)required);
     return ESP_ERR_INVALID_SIZE;
@@ -313,12 +306,20 @@ esp_err_t esl_nvs_save_inventory(esl_inventory_blob_t *blob)
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint32_t generation = esl_product_rd_le32(blob->header.generation_le) + 1;
+    if (atomic_flag_test_and_set(&s_saving)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esl_inventory_header_t old = blob->header;
+    uint32_t generation = esl_product_rd_le32(old.generation_le) + 1;
     esl_nvs_blob_prepare_header(blob, generation);
 
     esp_err_t ret = esl_nvs_blob_validate(blob);
-    if (ret != ESP_OK) {
-        return ret;
+    if (ret == ESP_OK) {
+        ret = commit_blob(blob, &old);
     }
-    return commit_blob(blob);
+    if (ret != ESP_OK) {
+        blob->header = old;
+    }
+    atomic_flag_clear(&s_saving);
+    return ret;
 }

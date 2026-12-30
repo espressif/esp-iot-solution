@@ -11,9 +11,33 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "sdkconfig.h"
 #include "ble_esl_common.h"
 #include "esp_eslp_ap.h"
 #include "esp_ble_conn_mgr.h"
+
+#ifndef CONFIG_ESL_AP_PAWR_INTERVAL_MAX
+#define CONFIG_ESL_AP_PAWR_INTERVAL_MAX 48000
+#endif
+/* Kconfig interval is in 1.25 ms units. 48000 = 60.000 s. */
+#define BLE_ESL_AP_PAI_US ((uint64_t)CONFIG_ESL_AP_PAWR_INTERVAL_MAX * 1250ULL)
+/* Round up for millisecond deadlines. */
+#define BLE_ESL_AP_PAI_MS ((uint32_t)((BLE_ESL_AP_PAI_US + 999ULL) / 1000ULL))
+
+/* Allow two intervals after the last PAST, then an outer guard for retries. */
+#define BLE_ESL_AP_PAST_CONFIRM_US (2ULL * BLE_ESL_AP_PAI_US + 5000000ULL)
+#define BLE_ESL_AP_SYNC_BUDGET_US (BLE_ESL_AP_PAST_CONFIRM_US + 10000000ULL)
+
+/* Dispatch to controller acceptance, then acceptance to response. */
+#define BLE_ESL_AP_SUBMIT_MS (2u * BLE_ESL_AP_PAI_MS + 5000u)
+#define BLE_ESL_AP_RESPONSE_MS (BLE_ESL_AP_PAI_MS + 5000u)
+
+/* AUX_CONNECT_REQ is sent on the next subevent. One full interval, then slack
+ * for AUX_CONNECT_RSP and the connection complete event. */
+#define BLE_ESL_AP_PAWR_CONNECT_SLACK_MS 10000u
+#define BLE_ESL_AP_PAWR_CONNECT_TIMEOUT_MS \
+    (BLE_ESL_AP_PAI_MS + BLE_ESL_AP_PAWR_CONNECT_SLACK_MS)
+#define BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS 50000
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +57,8 @@ typedef enum {
     BLE_ESL_AP_EVT_ABS_TIME_WRITTEN,
     BLE_ESL_AP_EVT_STATE_CHANGED,
     BLE_ESL_AP_EVT_CONNECT_FAILED,
+    BLE_ESL_AP_EVT_PAWR_SUBMITTED,
+    BLE_ESL_AP_EVT_ACL_ESTABLISHED, /* GAP only; not ready for GATT writes. */
 } ble_esl_ap_evt_t;
 
 typedef void (*ble_esl_ap_callback_t)(ble_esl_ap_evt_t event, void *param);
@@ -60,6 +86,7 @@ typedef struct {
     bool data_complete;
     bool is_connectable;
     bool advertises_esl_service;
+    int64_t observed_us; /* Before queueing on the AP event task. */
     const uint8_t *adv_data;
     uint16_t adv_data_len;
     uint8_t adv_data_storage[ESP_BLE_CONN_SCAN_RESULT_ADV_MAX_LEN];
@@ -69,28 +96,40 @@ typedef struct {
     uint16_t conn_handle;
     uint8_t addr[6];
     uint8_t addr_type;
-    bool has_display_info;
-    bool has_led_info;
-    bool has_sensor_info;
+    uint32_t attempt_id;
 } ble_esl_ap_conn_info_t;
 
 typedef struct {
     uint16_t conn_handle;
     uint16_t reason;
     uint8_t addr[6];
+    uint32_t attempt_id;
 } ble_esl_ap_disconn_info_t;
 
 typedef struct {
     int status;
     uint8_t addr[6];
     uint8_t addr_type;
+    uint32_t attempt_id; /* Recovery/Provision attempt; zero for untracked or unsolicited failures. */
 } ble_esl_ap_connect_failed_t;
 
+#define ESL_PRODUCT_CAP_DISPLAY  (1u << 0)
+#define ESL_PRODUCT_CAP_LED      (1u << 1)
+#define ESL_PRODUCT_CAP_SENSOR   (1u << 2)
+#define ESL_PRODUCT_CAP_IMAGE    (1u << 3)
+#define ESL_PRODUCT_CAP_ALL      (ESL_PRODUCT_CAP_DISPLAY | ESL_PRODUCT_CAP_LED | \
+                                  ESL_PRODUCT_CAP_SENSOR | ESL_PRODUCT_CAP_IMAGE)
+
+/* Value-only snapshot for the AP task queue. A failed read of a discovered
+ * characteristic leaves its bit unknown, so a retry preserves prior data. */
 typedef struct {
     uint16_t conn_handle;
-    void *displays;
-    void *sensors;
-    void *leds;
+    uint8_t addr[6];
+    uint32_t attempt_id;
+    uint8_t known;
+    uint8_t supported;
+    uint8_t num_displays;
+    uint8_t max_image_index;
 } ble_esl_ap_esl_info_t;
 
 typedef struct {
@@ -125,6 +164,8 @@ typedef struct {
     uint8_t esl_id;
     uint8_t group_id;
     int type;
+    uint32_t pawr_request_id;
+    uint8_t response_slot;
     struct {
         const uint8_t *data;
         uint8_t data_len;
@@ -176,8 +217,21 @@ esp_err_t ble_esl_ap_start_scan(void);
 esp_err_t ble_esl_ap_stop_scan(void);
 esp_err_t ble_esl_ap_start_pawr(void);
 esp_err_t ble_esl_ap_stop_pawr(void);
-esp_err_t ble_esl_ap_connect(const uint8_t addr[6], uint8_t addr_type);
-esp_err_t ble_esl_ap_connect_synced(ble_esl_address_t addr);
+/** Initiate an ACL connection with a positive GAP timeout in milliseconds. */
+esp_err_t ble_esl_ap_connect(const uint8_t addr[6], uint8_t addr_type, int32_t duration_ms);
+/** Preserve the attempt identity across the facade-to-application event queue. */
+esp_err_t ble_esl_ap_connect_tracked(const uint8_t addr[6], uint8_t addr_type, int32_t duration_ms,
+                                     uint32_t attempt_id);
+/** Check for a central ACL even while the GAP completion callback is pending. */
+bool ble_esl_ap_attempt_handle(uint32_t attempt_id, uint16_t *handle);
+/** Cancel just this outgoing attempt, never a successor or a phone connection. */
+void ble_esl_ap_abort_attempt(uint32_t attempt_id);
+/**
+ * Reuse an existing ACL or initiate a PAwR connection. Both timeouts are positive
+ * and in milliseconds. Allow more than one PAI for PAwR; acl_duration_ms applies
+ * only if PAwR initiation fails and the facade falls back to ordinary ACL.
+ */
+esp_err_t ble_esl_ap_connect_synced(ble_esl_address_t addr, int32_t pawr_duration_ms, int32_t acl_duration_ms);
 esp_err_t ble_esl_ap_disconnect(uint16_t conn_handle);
 void ble_esl_ap_abort_tag_connections(void);
 esp_err_t ble_esl_ap_read_info(uint16_t conn_handle);
@@ -192,7 +246,7 @@ esp_err_t ble_esl_ap_forget_tag(uint8_t esl_id, uint8_t group_id);
 esp_err_t ble_esl_ap_led_control(uint8_t esl_id, uint8_t group_id, uint8_t led_index,
                                  const esl_ap_led_settings_t *led);
 esp_err_t ble_esl_ap_pawr_command(uint8_t esl_id, uint8_t group_id, uint8_t opcode,
-                                  const uint8_t *params, uint8_t params_len);
+                                  const uint8_t *params, uint8_t params_len, uint32_t request_id);
 ble_esl_state_t ble_esl_ap_get_esl_state(ble_esl_address_t addr);
 esp_err_t ble_esl_ap_restore_persisted_esl(const ble_esl_ap_persisted_esl_t *info);
 

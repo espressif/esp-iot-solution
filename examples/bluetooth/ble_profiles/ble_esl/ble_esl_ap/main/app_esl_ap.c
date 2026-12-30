@@ -7,6 +7,7 @@
 #include "app_esl_ap.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -19,8 +20,10 @@
 #include "ble_esl_common.h"
 #include "app_inventory.h"
 #include "app_recovery.h"
+#include "esl_ap_arbiter.h"
 #include "esl_ap_led_preset.h"
 #include "esl_image_manager.h"
+#include "esl_nvs.h"
 #include "app_gateway.h"
 #include "sdkconfig.h"
 
@@ -35,21 +38,72 @@ static const char *TAG = "app_esl_ap";
 #define APP_ESL_AP_EVT_QUEUE_DEPTH   64
 #define APP_ESL_AP_TASK_STACK_SIZE   4096
 #define APP_ESL_AP_TASK_PRIORITY     5
-#define APP_ESL_AP_EVT_CRITICAL_RESERVE 8
-#define APP_UNASSOC_TOTAL_TIMEOUT_US    (35ULL * 1000000ULL)
+/* Reserve room for live ACL / PAwR events, independently of stored TAG count. */
+#define APP_ESL_AP_EVT_CRITICAL_RESERVE 16
+_Static_assert(APP_ESL_AP_EVT_CRITICAL_RESERVE < APP_ESL_AP_EVT_QUEUE_DEPTH,
+               "Scan reports must fit in the event queue");
+/* PAwR initiation can immediately fall back to regular ACL initiation. */
+#define APP_CONNECT_MAX_US \
+    (1000ULL * (BLE_ESL_AP_PAWR_CONNECT_TIMEOUT_MS > BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS ? \
+                BLE_ESL_AP_PAWR_CONNECT_TIMEOUT_MS : BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS))
+#define APP_UNASSOC_TOTAL_TIMEOUT_US (APP_CONNECT_MAX_US + 15000000ULL)
 #define APP_UNASSOC_CONFIRM_TIMEOUT_US  (5ULL * 1000000ULL)
-#define APP_PROVISION_TOTAL_TIMEOUT_US  (45ULL * 1000000ULL)
-#define APP_IMAGE_UPDATE_TOTAL_TIMEOUT_US (60ULL * 1000000ULL)
+#define APP_PROVISION_CONNECT_MAX_RETRIES 2u
+#define APP_PROVISION_RETRY_DELAY_US      5000000LL
+/* CONNECTED is delivered only after encryption, MTU and service discovery. */
+#define APP_PROVISION_CONNECT_GUARD_US \
+    ((int64_t)BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS * 1000LL + 30000000LL)
+#define APP_PROVISION_CONFIG_TIMEOUT_US \
+    ((int64_t)BLE_ESL_AP_SYNC_BUDGET_US + 10000000LL)
+#define APP_PROVISION_TOTAL_TIMEOUT_US \
+    ((1 + APP_PROVISION_CONNECT_MAX_RETRIES) * APP_PROVISION_CONNECT_GUARD_US + \
+     APP_PROVISION_CONNECT_MAX_RETRIES * APP_PROVISION_RETRY_DELAY_US + APP_PROVISION_CONFIG_TIMEOUT_US)
 #define APP_IMAGE_CONNECT_RETRY_DELAY_US (10ULL * 1000000ULL)
 #define APP_IMAGE_CONNECT_MAX_RETRIES    3
+#define APP_IMAGE_CONNECT_ATTEMPTS       (1u + APP_IMAGE_CONNECT_MAX_RETRIES)
+/* OTS after the link is up. Runtime images are at most 4736 bytes. */
+#define APP_IMAGE_OTS_BUDGET_US          (30ULL * 1000000ULL)
+/* The watchdog stays armed after OTS until the image ACL drops.
+ * Reserve a complete sync window in case the Tag needs fresh PAST. */
+#define APP_IMAGE_UPDATE_TOTAL_TIMEOUT_US \
+    (APP_IMAGE_CONNECT_ATTEMPTS * APP_CONNECT_MAX_US + \
+     APP_IMAGE_CONNECT_MAX_RETRIES * APP_IMAGE_CONNECT_RETRY_DELAY_US + \
+     APP_IMAGE_OTS_BUDGET_US + BLE_ESL_AP_SYNC_BUDGET_US)
+
+_Static_assert(CONFIG_ESL_AP_PAWR_INTERVAL_MIN <= CONFIG_ESL_AP_PAWR_INTERVAL_MAX, "Invalid PAI range");
+/* A single subevent uses the periodic interval for slot constraints.
+ * Slot spacing is in 0.125 ms units, delay and interval are in 1.25 ms. */
+#if CONFIG_ESL_AP_PAWR_NUM_SUBEVENTS > 1
+_Static_assert(CONFIG_ESL_AP_PAWR_NUM_SUBEVENTS * CONFIG_ESL_AP_PAWR_SUBEVENT_INTERVAL <=
+               CONFIG_ESL_AP_PAWR_INTERVAL_MIN, "Subevents exceed PAI");
+#define APP_RSP_WINDOW CONFIG_ESL_AP_PAWR_SUBEVENT_INTERVAL
+#else
+#define APP_RSP_WINDOW CONFIG_ESL_AP_PAWR_INTERVAL_MAX
+#endif
+_Static_assert(CONFIG_ESL_AP_PAWR_RESPONSE_SLOT_DELAY < APP_RSP_WINDOW, "Invalid delay");
+#if CONFIG_ESL_AP_PAWR_NUM_RESPONSE_SLOTS > 1
+_Static_assert(CONFIG_ESL_AP_PAWR_NUM_RESPONSE_SLOTS * CONFIG_ESL_AP_PAWR_RESPONSE_SLOT_SPACING <=
+               10 * (APP_RSP_WINDOW - CONFIG_ESL_AP_PAWR_RESPONSE_SLOT_DELAY), "Invalid slots");
+#endif
+_Static_assert(BLE_ESL_AP_PAWR_CONNECT_TIMEOUT_MS > BLE_ESL_AP_PAI_MS,
+               "PAwR connect timeout must cover a full periodic interval");
+_Static_assert(APP_UNASSOC_TOTAL_TIMEOUT_US > APP_CONNECT_MAX_US,
+               "Unassociate must cover either connect procedure");
+_Static_assert(APP_IMAGE_UPDATE_TOTAL_TIMEOUT_US >=
+               APP_CONNECT_MAX_US + APP_IMAGE_OTS_BUDGET_US + BLE_ESL_AP_SYNC_BUDGET_US,
+               "Image watchdog must cover connect, OTS and sync");
 #define APP_ESL_AP_EVT_UNASSOC_TIMEOUT  0x100
 #define APP_ESL_AP_EVT_AUTO_PING        0x101
+/* One health-ping round every three PAwR intervals, so it does not outrun the air. */
+#define APP_AUTO_PING_PAI_MULTIPLIER    3u
 #define APP_ESL_AP_EVT_PROVISION_TIMEOUT 0x102
 #define APP_ESL_AP_EVT_IMAGE_TIMEOUT    0x103
 #define APP_ESL_AP_EVT_START_UNASSOCIATE 0x104
 #define APP_ESL_AP_EVT_RECOVERY_CONNECT_TIMEOUT 0x105
 #define APP_ESL_AP_EVT_RECOVERY_TICK    0x106
 #define APP_ESL_AP_EVT_IMAGE_CONNECT_RETRY 0x108
+#define APP_ESL_AP_EVT_CANCEL_PROVISION 0x109
+#define APP_ESL_AP_EVT_IMAGE_REQUEST    0x10a
 
 typedef enum {
     APP_UNASSOC_IDLE = 0,
@@ -64,6 +118,21 @@ typedef struct {
 } app_esl_ap_start_unassociate_t;
 
 typedef struct {
+    uint8_t esl_id;
+    uint8_t group_id;
+    QueueHandle_t reply;
+} app_cancel_provision_t;
+
+typedef struct {
+    uint8_t esl_id;
+    uint8_t group_id;
+    uint32_t image_id;
+    void (*accepted)(void *);
+    void *arg;
+    QueueHandle_t reply;
+} app_image_request_t;
+
+typedef struct {
     int event;
     union {
         ble_esl_ap_scan_result_t       scan_result;
@@ -75,21 +144,32 @@ typedef struct {
         ble_esl_ap_abs_time_written_t  abs_time_written;
         ble_esl_ap_image_transferred_t image_transferred;
         ble_esl_ap_synchronized_t      synchronized;
+        esp_ble_eslp_ap_pawr_submitted_t pawr_submitted;
         esl_ap_response_t              response;
         esl_ap_cmd_timeout_t           cmd_timeout;
         esl_ap_cmd_failed_t            cmd_failed;
         ble_esl_ap_state_changed_t     state_changed;
         app_esl_ap_start_unassociate_t start_unassociate;
+        app_cancel_provision_t         cancel_provision;
+        app_image_request_t            image_req;
     } data;
 } app_esl_ap_evt_msg_t;
 
 typedef struct {
     uint16_t conn_handle;
+    uint32_t active_attempt_id;
     uint8_t active_peer_addr[6];
     bool connecting;
-    bool initial_transfer_done;
     bool provision_active;
+    bool provision_image_open;
+    bool reprovision;
+    const char *provision_stage;
     bool provision_expect_disc;
+    bool provision_retry_pending;
+    uint8_t provision_connect_retries;
+    uint32_t provision_attempt_id;
+    int64_t provision_deadline_us;
+    int64_t provision_end_us;
     uint8_t provision_addr[6];
     uint8_t provision_addr_type;
     uint8_t provision_esl_id;
@@ -97,6 +177,10 @@ typedef struct {
     bool pending_image_update;
     bool image_hold_recovery; /* recovery paused for image ACL until sync/fail */
     uint32_t pending_image_id;
+    uint8_t transfer_index;
+    uint32_t transfer_version;
+    uint32_t transfer_length;
+    uint32_t transfer_crc32;
     uint8_t pending_image_esl_id;
     uint8_t pending_image_group_id;
     uint8_t pending_image_target_addr[6];
@@ -110,6 +194,9 @@ typedef struct {
 } app_esl_ap_ctx_t;
 
 static QueueHandle_t s_evt_queue;
+static TaskHandle_t s_ap_task;
+/* Reject cancellation immediately even if the AP task is blocked in ATT. */
+static atomic_int s_cancel_protected_addr = -1;
 static app_esl_ap_ctx_t s_ctx;
 static esp_timer_handle_t s_auto_ping_timer;
 static esp_timer_handle_t s_unassociate_timer;
@@ -127,13 +214,6 @@ static const uint8_t s_default_ap_sync_key[16] = {
 };
 static const uint8_t s_default_ap_sync_iv[8] = {
     0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
-};
-static const uint8_t s_default_resp_key[16] = {
-    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
-    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
-};
-static const uint8_t s_default_resp_iv[8] = {
-    0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44,
 };
 
 static void app_esl_ap_event_cb(ble_esl_ap_evt_t event, void *param)
@@ -168,6 +248,7 @@ static void app_esl_ap_event_cb(ble_esl_ap_evt_t event, void *param)
             msg.data.scan_result.adv_data_len = 0;
         }
         break;
+    case BLE_ESL_AP_EVT_ACL_ESTABLISHED:
     case BLE_ESL_AP_EVT_CONNECTED:
         if (param) {
             memcpy(&msg.data.conn_info, param, sizeof(msg.data.conn_info));
@@ -181,9 +262,6 @@ static void app_esl_ap_event_cb(ble_esl_ap_evt_t event, void *param)
     case BLE_ESL_AP_EVT_ESL_INFO:
         if (param) {
             memcpy(&msg.data.esl_info, param, sizeof(msg.data.esl_info));
-            msg.data.esl_info.displays = NULL;
-            msg.data.esl_info.sensors = NULL;
-            msg.data.esl_info.leds = NULL;
         }
         break;
     case BLE_ESL_AP_EVT_CONFIGURED:
@@ -205,6 +283,12 @@ static void app_esl_ap_event_cb(ble_esl_ap_evt_t event, void *param)
         if (param) {
             memcpy(&msg.data.synchronized, param, sizeof(msg.data.synchronized));
         }
+        break;
+    case BLE_ESL_AP_EVT_PAWR_SUBMITTED:
+        if (!param) {
+            return;
+        }
+        memcpy(&msg.data.pawr_submitted, param, sizeof(msg.data.pawr_submitted));
         break;
     case BLE_ESL_AP_EVT_RESPONSE:
         if (param) {
@@ -232,7 +316,17 @@ static void app_esl_ap_event_cb(ble_esl_ap_evt_t event, void *param)
         break;
     case BLE_ESL_AP_EVT_STATE_CHANGED:
         if (param) {
-            memcpy(&msg.data.state_changed, param, sizeof(msg.data.state_changed));
+            const ble_esl_ap_state_changed_t *change = param;
+            /* The consumer is not running during restore. Inventory already
+             * seeds these transitions; do not queue two notifications per TAG. */
+            if (!s_esl_ap_started &&
+                    ((change->old_state == BLE_ESL_STATE_UNASSOCIATED &&
+                      change->new_state == BLE_ESL_STATE_CONFIGURING) ||
+                     (change->old_state == BLE_ESL_STATE_CONFIGURING &&
+                      change->new_state == BLE_ESL_STATE_UNSYNCHRONIZED))) {
+                return;
+            }
+            msg.data.state_changed = *change;
         }
         break;
     default:
@@ -241,15 +335,14 @@ static void app_esl_ap_event_cb(ble_esl_ap_evt_t event, void *param)
 
     TickType_t wait = (event == BLE_ESL_AP_EVT_SCAN_RESULT && !critical_scan)
                       ? 0 : pdMS_TO_TICKS(10);
-    if (event == BLE_ESL_AP_EVT_DISCONNECTED || event == BLE_ESL_AP_EVT_CONFIGURED ||
-            event == BLE_ESL_AP_EVT_CONNECT_FAILED) {
+    if (event == BLE_ESL_AP_EVT_ACL_ESTABLISHED || event == BLE_ESL_AP_EVT_CONNECTED ||
+            event == BLE_ESL_AP_EVT_DISCONNECTED || event == BLE_ESL_AP_EVT_CONFIGURED ||
+            event == BLE_ESL_AP_EVT_ABS_TIME_WRITTEN || event == BLE_ESL_AP_EVT_SYNCHRONIZED ||
+            event == BLE_ESL_AP_EVT_CONNECT_FAILED || event == BLE_ESL_AP_EVT_PAWR_SUBMITTED) {
         wait = pdMS_TO_TICKS(100);
     }
     if (xQueueSend(s_evt_queue, &msg, wait) != pdTRUE) {
         ESP_LOGW(TAG, "Event queue full, dropped event %d", event);
-        if (event == BLE_ESL_AP_EVT_ABS_TIME_WRITTEN) {
-            (void)app_esl_ap_post_recovery_connect_timeout();
-        }
     }
 }
 
@@ -275,6 +368,7 @@ static void clear_pending_image_update(void)
     }
     s_ctx.pending_image_update = false;
     s_ctx.pending_image_id = 0;
+    s_ctx.transfer_length = 0;
     s_ctx.pending_image_esl_id = 0;
     s_ctx.pending_image_group_id = 0;
     s_ctx.pending_image_connect_retries = 0;
@@ -333,28 +427,25 @@ static void release_image_hold(void)
     }
 }
 
-static void transfer_image_by_id(uint16_t conn_handle, uint32_t image_id,
-                                 uint8_t image_index)
+static void transfer_image(uint16_t conn_handle, const esl_image_desc_t *image)
 {
-    esl_image_desc_t image = {0};
-    if (esl_image_manager_get(image_id, &image) != ESP_OK) {
-        ESP_LOGE(TAG, "image_id=%" PRIu32 " not found", image_id);
-        fail_pending_image_update("image missing");
-        return;
-    }
-
+    /* Snapshot the object actually submitted. The cache can change after OTS. */
+    s_ctx.transfer_index = image->image_index;
+    s_ctx.transfer_version = image->version;
+    s_ctx.transfer_length = image->data_len;
+    s_ctx.transfer_crc32 = esl_nvs_crc32(image->data, image->data_len);
     ble_esl_ap_image_transfer_params_t params = {
         .conn_handle = conn_handle,
-        .image_index = image_index,
-        .data = image.data,
-        .data_len = image.data_len,
+        .image_index = image->image_index,
+        .data = image->data,
+        .data_len = image->data_len,
         /* Full-slot rewrite: Truncate required. Without it the server treats
          * same-size overwrite as Patch and rejects (OACP 0x08). */
         .truncate = true,
     };
 
     ESP_LOGI(TAG, "Transferring image_id=%" PRIu32 " index=%u size=%" PRIu32,
-             image_id, image_index, image.data_len);
+             image->image_id, image->image_index, image->data_len);
     esp_err_t ret = ble_esl_ap_transfer_image(&params);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "transfer_image failed: %s", esp_err_to_name(ret));
@@ -370,8 +461,9 @@ static void finish_unassociate(bool ok, const char *reason);
 static void finish_provision(bool ok, const char *reason);
 static void abort_provision_local(void);
 static void start_unassociate_on_task(uint8_t esl_id, uint8_t group_id);
+static void handle_image_request(const app_image_request_t *req);
 
-static bool pipeline_busy(void)
+bool app_esl_ap_acl_busy(void)
 {
     return s_ctx.connecting || s_ctx.provision_active ||
            s_ctx.pending_image_update || s_ctx.image_hold_recovery ||
@@ -379,41 +471,14 @@ static bool pipeline_busy(void)
            app_recovery_tx_busy() || ble_esl_ap_synchronize_in_progress();
 }
 
+static bool pipeline_busy(void)
+{
+    return app_esl_ap_acl_busy() || app_recovery_radio_busy();
+}
+
 bool app_esl_ap_pipeline_busy(void)
 {
     return pipeline_busy();
-}
-
-static void handle_auto_ping(void)
-{
-    if (pipeline_busy()) {
-        return;
-    }
-
-    esl_product_inventory_t *inv = app_inventory_get();
-    esl_product_tag_record_t view;
-    for (uint8_t i = 0; inv && i < ESL_PRODUCT_MAX_TAGS; i++) {
-        if (!inventory_slot_view(inv, i, &view)) {
-            continue;
-        }
-        if (view.rt->product_state != ESL_PRODUCT_STATE_ONLINE || !view.rt->time_synced) {
-            continue;
-        }
-
-        uint16_t esl_addr = app_inventory_esl_addr(&view);
-        if (ble_esl_ap_get_esl_state(esl_product_pack_esl_addr_u16(esl_addr)) !=
-                BLE_ESL_STATE_SYNCHRONIZED) {
-            continue;
-        }
-
-        esp_err_t ret = app_recovery_submit_health_ping(
-                            view.wire->esl_id, view.wire->group_id, i,
-                            esl_product_rd_le32(view.wire->record_generation_le));
-        if (ret != ESP_OK) {
-            ESP_LOGD(TAG, "Health ping submit esl_id=%u failed: %s",
-                     view.wire->esl_id, esp_err_to_name(ret));
-        }
-    }
 }
 
 static void auto_ping_timer_cb(void *arg)
@@ -498,16 +563,64 @@ static void start_unassociate_timer(uint64_t timeout_us)
     }
 }
 
-static void start_provision_timer(void)
+/* The same one-shot timer covers GAP, retry backoff and configuration.
+ * The event task checks the current deadline in case an old expiry was queued. */
+static esp_err_t start_provision_timer(int64_t delay_us)
 {
     if (s_provision_timer == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    int64_t now = esp_timer_get_time();
+    if (now >= s_ctx.provision_end_us) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (delay_us > s_ctx.provision_end_us - now) {
+        delay_us = s_ctx.provision_end_us - now;
+    }
+    s_ctx.provision_deadline_us = now + delay_us;
+    (void)esp_timer_stop(s_provision_timer);
+    esp_err_t ret = esp_timer_start_once(s_provision_timer, delay_us);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Provision timer start failed: %s", esp_err_to_name(ret));
+    }
+    return ret;
+}
+
+static void report_provision_stage(const char *stage)
+{
+    if (!s_ctx.provision_active) {
         return;
     }
-    (void)esp_timer_stop(s_provision_timer);
-    esp_err_t ret = esp_timer_start_once(s_provision_timer, APP_PROVISION_TOTAL_TIMEOUT_US);
+    s_ctx.provision_stage = stage;
+#if APP_ESL_AP_HAS_GATEWAY
+    const uint8_t *addr = s_ctx.provision_addr;
+    char line[192];
+    snprintf(line, sizeof(line),
+             "{\"event\":\"provision_progress\",\"cmd\":\"%s\","
+             "\"ble_addr\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"esl_id\":%u,\"group_id\":%u,\"stage\":\"%s\"}",
+             s_ctx.reprovision ? "reprovision_tag" : "provision_tag",
+             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+             s_ctx.provision_esl_id, s_ctx.provision_group_id, stage);
+    app_gateway_emit_event_line(line);
+#endif
+}
+
+static esp_err_t start_provision_connect(void)
+{
+    s_ctx.provision_retry_pending = false;
+    s_ctx.provision_attempt_id = esl_ap_arbiter_next_id();
+    s_ctx.connecting = true;
+    esp_err_t ret = start_provision_timer(APP_PROVISION_CONNECT_GUARD_US);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Provision watchdog start failed: %s", esp_err_to_name(ret));
+        return ret;
     }
+    const uint8_t *addr = s_ctx.provision_addr;
+    ESP_LOGI(TAG, "Provision connect %02x:%02x:%02x:%02x:%02x:%02x type=%u esl_id=%u group=%u "
+             "attempt=%u/%u id=%" PRIu32, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0],
+             s_ctx.provision_addr_type, s_ctx.provision_esl_id, s_ctx.provision_group_id,
+             1u + s_ctx.provision_connect_retries, 1u + APP_PROVISION_CONNECT_MAX_RETRIES, s_ctx.provision_attempt_id);
+    return ble_esl_ap_connect_tracked(addr, s_ctx.provision_addr_type, BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS,
+                                      s_ctx.provision_attempt_id);
 }
 
 static void start_image_timer(void)
@@ -543,7 +656,11 @@ static void abort_provision_local(void)
     if (s_provision_timer != NULL) {
         (void)esp_timer_stop(s_provision_timer);
     }
+    s_cancel_protected_addr = -1;
+    s_ctx.provision_image_open = false;
     s_ctx.provision_active = false;
+    s_ctx.provision_attempt_id = 0;
+    s_ctx.provision_retry_pending = false;
     s_ctx.provision_expect_disc = false;
     s_ctx.connecting = false;
     s_ctx.conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -552,24 +669,6 @@ static void abort_provision_local(void)
         fail_pending_image_update("provision aborted");
     }
     app_recovery_set_paused(false);
-}
-
-/* Terminate a link to the provisioning peer that the app never adopted, i.e.
- * one for which BLE_ESL_AP_EVT_CONNECTED never arrived. Without this the ACL
- * slot stays occupied until reboot and further connects fail with ENOMEM. */
-static void provision_disconnect_peer(const uint8_t addr[6], uint8_t addr_type)
-{
-    ble_addr_t peer;
-    peer.type = addr_type;
-    memcpy(peer.val, addr, sizeof(peer.val));
-
-    struct ble_gap_conn_desc desc;
-    if (ble_gap_conn_find_by_addr(&peer, &desc) != 0) {
-        return;
-    }
-
-    ESP_LOGW(TAG, "Provision: tearing down stalled link conn=%u", desc.conn_handle);
-    ble_esl_ap_disconnect(desc.conn_handle);
 }
 
 static void finish_provision(bool ok, const char *reason)
@@ -581,6 +680,9 @@ static void finish_provision(bool ok, const char *reason)
     uint8_t addr[6];
     uint8_t esl_id = s_ctx.provision_esl_id;
     uint8_t group_id = s_ctx.provision_group_id;
+#if APP_ESL_AP_HAS_GATEWAY
+    const char *cmd = s_ctx.reprovision ? "reprovision_tag" : "provision_tag";
+#endif
     memcpy(addr, s_ctx.provision_addr, sizeof(addr));
 
     if (s_provision_timer != NULL) {
@@ -591,7 +693,11 @@ static void finish_provision(bool ok, const char *reason)
         fail_pending_image_update(reason ? reason : "provision failed");
     }
 
+    s_cancel_protected_addr = -1;
+    s_ctx.provision_image_open = false;
     s_ctx.provision_active = false;
+    s_ctx.provision_attempt_id = 0;
+    s_ctx.provision_retry_pending = false;
     s_ctx.provision_expect_disc = false;
     s_ctx.connecting = false;
     app_recovery_set_paused(false);
@@ -600,16 +706,17 @@ static void finish_provision(bool ok, const char *reason)
     char addr_str[18];
     snprintf(addr_str, sizeof(addr_str), "%02x:%02x:%02x:%02x:%02x:%02x",
              addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
-    char line[200];
+    char line[224];
     if (ok) {
         snprintf(line, sizeof(line),
-                 "{\"event\":\"provision_complete\",\"ble_addr\":\"%s\","
+                 "{\"event\":\"provision_complete\",\"cmd\":\"%s\",\"ble_addr\":\"%s\","
                  "\"esl_id\":%u,\"group_id\":%u}",
-                 addr_str, esl_id, group_id);
+                 cmd, addr_str, esl_id, group_id);
     } else {
         snprintf(line, sizeof(line),
-                 "{\"event\":\"provision_failed\",\"ble_addr\":\"%s\",\"reason\":\"%s\"}",
-                 addr_str, reason ? reason : "error");
+                 "{\"event\":\"provision_failed\",\"cmd\":\"%s\",\"ble_addr\":\"%s\","
+                 "\"esl_id\":%u,\"group_id\":%u,\"reason\":\"%.60s\"}",
+                 cmd, addr_str, esl_id, group_id, reason ? reason : "error");
     }
     app_gateway_emit_event_line(line);
 #else
@@ -625,6 +732,135 @@ static void finish_provision(bool ok, const char *reason)
     }
 }
 
+/* Serialize decisions with CONNECTED and CONFIGURED. Once posted, the reply
+ * queue and any callback argument must stay live until the AP has replied. */
+static esp_err_t post_request_and_wait(app_esl_ap_evt_msg_t *msg, QueueHandle_t *reply)
+{
+    *reply = xQueueCreate(1, sizeof(esp_err_t));
+    if (!*reply) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t result = ESP_ERR_NO_MEM;
+    if (xQueueSend(s_evt_queue, msg, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        while (xQueueReceive(*reply, &result, portMAX_DELAY) != pdTRUE) {
+            /* An interrupted wait does not withdraw the queued request. */
+        }
+    }
+    vQueueDelete(*reply);
+    return result;
+}
+
+static esp_err_t cancel_provision_on_task(uint8_t esl_id, uint8_t group_id)
+{
+    if (!s_ctx.provision_active || s_ctx.provision_esl_id != esl_id || s_ctx.provision_group_id != group_id) {
+        return app_inventory_cancel_provision(esl_id, group_id);
+    }
+
+    /* A resumed CONFIGURED record may be connecting again, even though the
+     * Tag already has the keys. Only abort an actual pre-write reservation. */
+    const esl_product_tag_wire_t *target = app_inventory_find_wire_by_addr(s_ctx.provision_addr);
+    if ((!s_ctx.provision_attempt_id && !s_ctx.provision_retry_pending) ||
+            !target || target->addr_type != s_ctx.provision_addr_type ||
+            target->esl_id != esl_id || target->group_id != group_id ||
+            (target->provision_phase != ESL_PRODUCT_PHASE_PREPARED &&
+             target->provision_phase != ESL_PRODUCT_PHASE_BONDED)) {
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    (void)esp_timer_stop(s_provision_timer);
+    if (s_ctx.provision_attempt_id) {
+        ble_esl_ap_abort_attempt(s_ctx.provision_attempt_id);
+    }
+    esp_err_t ret = app_inventory_cancel_provision(esl_id, group_id);
+    finish_provision(false, ret == ESP_OK ? "provision cancelled" : "cancel cleanup failed");
+    return ret;
+}
+
+static void handle_cancel_provision(const app_cancel_provision_t *req)
+{
+    esp_err_t result = cancel_provision_on_task(req->esl_id, req->group_id);
+    xQueueSend(req->reply, &result, 0);
+}
+
+esp_err_t app_esl_ap_cancel_provision(uint8_t esl_id, uint8_t group_id)
+{
+    if (!s_esl_ap_started || !s_evt_queue || !s_ap_task ||
+            s_cancel_protected_addr == (esl_id | (group_id << 8))) {
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    if (xTaskGetCurrentTaskHandle() == s_ap_task) {
+        return cancel_provision_on_task(esl_id, group_id);
+    }
+    app_esl_ap_evt_msg_t msg = {
+        .event = APP_ESL_AP_EVT_CANCEL_PROVISION,
+        .data.cancel_provision = { .esl_id = esl_id, .group_id = group_id },
+    };
+    return post_request_and_wait(&msg, &msg.data.cancel_provision.reply);
+}
+
+static void handle_provision_timer(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (!s_ctx.provision_active || now < s_ctx.provision_deadline_us) {
+        return;
+    }
+    if (s_ctx.provision_retry_pending && now < s_ctx.provision_end_us) {
+        /* Never retry a stale reservation. */
+        const esl_product_tag_wire_t *target = app_inventory_find_wire_by_addr(s_ctx.provision_addr);
+        if (!target || target->addr_type != s_ctx.provision_addr_type ||
+                target->esl_id != s_ctx.provision_esl_id || target->group_id != s_ctx.provision_group_id) {
+            finish_provision(false, "provision cancelled");
+            return;
+        }
+        esp_err_t ret = start_provision_connect();
+        if (ret != ESP_OK) {
+            finish_provision(false, esp_err_to_name(ret));
+        } else {
+            report_provision_stage("connecting");
+        }
+        return;
+    }
+
+    /* Clear a stalled initiator before unpausing Recovery and restarting scan.
+     * A link can already exist before CONNECTED reaches the application. */
+    if (s_ctx.conn_handle != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(s_ctx.conn_handle, NULL) == 0) {
+        ble_esl_ap_disconnect(s_ctx.conn_handle);
+    } else if (s_ctx.provision_attempt_id && !s_ctx.provision_retry_pending) {
+        ble_esl_ap_abort_attempt(s_ctx.provision_attempt_id);
+    }
+    finish_provision(false, "transaction timeout");
+}
+
+/* Remote confirmation and a Tag already advertising as unassociated both
+ * release the same AP resources. Keep the inventory until cleanup succeeds. */
+static esp_err_t remove_unassociated_tag(uint8_t esl_id, uint8_t group_id)
+{
+    esp_err_t ret = ble_esl_ap_forget_tag(esl_id, group_id);
+    /* Quarantined Tags are not restored into the Profile after AP reboot. */
+    if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND) {
+        ESP_LOGE(TAG, "Unassociate: facade Tag release failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ble_addr_t peer = { .type = s_ctx.unassociate_target_addr_type };
+    memcpy(peer.val, s_ctx.unassociate_target_addr, sizeof(peer.val));
+    struct ble_gap_conn_desc desc;
+    if (s_ctx.unassociate_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+            ble_gap_conn_find(s_ctx.unassociate_conn_handle, &desc) == 0) {
+        peer = desc.peer_id_addr;
+    }
+    int rc = ble_store_util_delete_peer(&peer);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Unassociate: AP bond delete failed rc=%d", rc);
+        return ESP_FAIL;
+    }
+
+    ret = app_inventory_remove(esl_id, group_id);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Unassociate: inventory remove/save failed: %s", esp_err_to_name(ret));
+    }
+    return ret;
+}
+
 static void finish_unassociate(bool ok, const char *reason)
 {
     if (s_ctx.unassociate_phase == APP_UNASSOC_IDLE) {
@@ -635,11 +871,7 @@ static void finish_unassociate(bool ok, const char *reason)
 
     uint8_t esl_id = s_ctx.unassociate_esl_id;
     uint8_t group_id = s_ctx.unassociate_group_id;
-    uint16_t esl_addr = (uint16_t)(esl_id | ((uint16_t)group_id << 8));
-    uint8_t addr[6];
-    uint8_t addr_type = s_ctx.unassociate_target_addr_type;
     uint16_t conn_handle = s_ctx.unassociate_conn_handle;
-    memcpy(addr, s_ctx.unassociate_target_addr, sizeof(addr));
 
     ESP_LOGI(TAG, "Unassociate: finish phase=%d ok=%d reason=%s esl_id=%u group=%u",
              (int)s_ctx.unassociate_phase, (int)ok, reason ? reason : "(none)",
@@ -649,44 +881,23 @@ static void finish_unassociate(bool ok, const char *reason)
         (void)esp_timer_stop(s_unassociate_timer);
     }
 
+    if (ok && remove_unassociated_tag(esl_id, group_id) != ESP_OK) {
+        ok = false;
+        reason = "AP cleanup failed";
+    }
+
     s_ctx.unassociate_phase = APP_UNASSOC_IDLE;
     s_ctx.unassociate_esl_id = 0;
     s_ctx.unassociate_group_id = 0;
     s_ctx.unassociate_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     s_ctx.connecting = false;
 
-    if (ok) {
-        esp_err_t forget_ret = ble_esl_ap_forget_tag(esl_id, group_id);
-        if (forget_ret != ESP_OK && forget_ret != ESP_ERR_NOT_FOUND) {
-            ESP_LOGE(TAG, "Unassociate: facade Tag release failed: %s",
-                     esp_err_to_name(forget_ret));
-        }
-
-        ble_addr_t peer = {
-            .type = addr_type,
-        };
-        memcpy(peer.val, addr, sizeof(peer.val));
-        struct ble_gap_conn_desc desc;
-        if (conn_handle != BLE_HS_CONN_HANDLE_NONE &&
-                ble_gap_conn_find(conn_handle, &desc) == 0) {
-            peer = desc.peer_id_addr;
-        }
-        int bond_rc = ble_store_util_delete_peer(&peer);
-        if (bond_rc != 0) {
-            ESP_LOGW(TAG, "Unassociate: AP bond delete failed rc=%d", bond_rc);
-        }
 #if APP_ESL_AP_HAS_GATEWAY
+    if (ok) {
+        uint16_t esl_addr = (uint16_t)(esl_id | ((uint16_t)group_id << 8));
         app_gateway_on_esl_state_changed(esl_addr, (int)BLE_ESL_STATE_SYNCHRONIZED,
                                          (int)BLE_ESL_STATE_UNASSOCIATED);
-#endif
-        esp_err_t inv_ret = app_inventory_remove(esl_id, group_id);
-        if (inv_ret != ESP_OK) {
-            ESP_LOGE(TAG, "Unassociate: inventory remove/save failed: %s",
-                     esp_err_to_name(inv_ret));
-        }
     }
-
-#if APP_ESL_AP_HAS_GATEWAY
     app_gateway_finish_command("unassociate", esl_id, group_id, ok ? "ok" : "error");
 #endif
 
@@ -738,7 +949,7 @@ static void handle_scan_result(const ble_esl_ap_scan_result_t *scan)
         return;
     }
 
-    if (scan->is_associated || s_ctx.connecting || app_recovery_tx_busy()) {
+    if (scan->is_associated || s_ctx.connecting || app_recovery_radio_busy()) {
         return;
     }
 
@@ -767,7 +978,7 @@ static void handle_scan_result(const ble_esl_ap_scan_result_t *scan)
     ESP_LOGI(TAG, "Connecting to unassociated tag...");
     ble_gap_disc_cancel();
     s_ctx.connecting = true;
-    esp_err_t rc = ble_esl_ap_connect(scan->addr, scan->addr_type);
+    esp_err_t rc = ble_esl_ap_connect(scan->addr, scan->addr_type, BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS);
     if (rc != ESP_OK) {
         ESP_LOGE(TAG, "Connect failed: %s", esp_err_to_name(rc));
         s_ctx.connecting = false;
@@ -780,6 +991,7 @@ static void start_synchronize(uint16_t conn_handle)
     if (ret == ESP_OK) {
         if (s_ctx.provision_active) {
             s_ctx.provision_expect_disc = true;
+            report_provision_stage("synchronizing");
         }
     } else {
         ESP_LOGW(TAG, "synchronize failed: %s", esp_err_to_name(ret));
@@ -797,9 +1009,27 @@ static void start_synchronize(uint16_t conn_handle)
 
 static void handle_connected(const ble_esl_ap_conn_info_t *info)
 {
+    if (s_ctx.provision_active) {
+        if (!s_ctx.provision_attempt_id || info->attempt_id != s_ctx.provision_attempt_id ||
+                info->addr_type != s_ctx.provision_addr_type ||
+                memcmp(info->addr, s_ctx.provision_addr, sizeof(info->addr)) != 0) {
+            ESP_LOGW(TAG, "Provision: ignoring unexpected CONNECTED conn=%u", info->conn_handle);
+            return;
+        }
+        s_cancel_protected_addr = s_ctx.provision_esl_id | (s_ctx.provision_group_id << 8);
+        s_ctx.provision_attempt_id = 0;
+        if (start_provision_timer(APP_PROVISION_CONFIG_TIMEOUT_US) != ESP_OK) {
+            ble_esl_ap_disconnect(info->conn_handle);
+            finish_provision(false, "configuration watchdog failed");
+            return;
+        }
+    } else if ((info->attempt_id || app_recovery_tx_busy()) && !app_recovery_matches_connection(info)) {
+        ESP_LOGW(TAG, "Ignoring stale CONNECTED attempt=%" PRIu32, info->attempt_id);
+        return;
+    }
     s_ctx.connecting = false;
     s_ctx.conn_handle = info->conn_handle;
-    s_ctx.initial_transfer_done = false;
+    s_ctx.active_attempt_id = info->attempt_id;
     s_ctx.provision_expect_disc = false;
     memcpy(s_ctx.active_peer_addr, info->addr, sizeof(s_ctx.active_peer_addr));
 
@@ -832,9 +1062,7 @@ static void handle_connected(const ble_esl_ap_conn_info_t *info)
     }
 
     esp_err_t upsert_ret =
-        app_inventory_upsert_from_connection(info->conn_handle, info->addr, info->addr_type,
-                                             info->has_display_info, info->has_led_info,
-                                             info->has_sensor_info);
+        app_inventory_upsert_from_connection(info->conn_handle, info->addr, info->addr_type);
     if (upsert_ret != ESP_OK) {
         ESP_LOGE(TAG, "Inventory upsert failed: %s", esp_err_to_name(upsert_ret));
         if (s_ctx.provision_active &&
@@ -851,6 +1079,7 @@ static void handle_connected(const ble_esl_ap_conn_info_t *info)
             memcmp(info->addr, s_ctx.provision_addr, 6) == 0) {
         ESP_LOGI(TAG, "Provision: read info conn=%u esl_id=%u group=%u",
                  info->conn_handle, s_ctx.provision_esl_id, s_ctx.provision_group_id);
+        report_provision_stage("configuring");
         ble_esl_ap_read_info(info->conn_handle);
         return;
     }
@@ -858,6 +1087,12 @@ static void handle_connected(const ble_esl_ap_conn_info_t *info)
     /* Image update on an ACL that is already up (Tag still Configuring / waiting
      * for PAST). Skip a second configure; OTS can start immediately. */
     if (s_ctx.pending_image_update) {
+        /* Refresh legacy or incomplete capabilities on an image ACL, outside
+         * the time-sensitive recovery/PAST path. */
+        const esl_product_tag_wire_t *w = app_inventory_find_wire_by_addr(info->addr);
+        if (w && esl_product_known_capabilities(w) != ESL_PRODUCT_CAP_ALL) {
+            (void)ble_esl_ap_read_info(info->conn_handle);
+        }
         esl_image_desc_t image = {0};
         if (esl_image_manager_get(s_ctx.pending_image_id, &image) != ESP_OK) {
             ESP_LOGE(TAG, "Pending image_id=%" PRIu32 " missing on reconnect",
@@ -867,7 +1102,7 @@ static void handle_connected(const ble_esl_ap_conn_info_t *info)
         }
         ESP_LOGI(TAG, "CONNECTED: transfer pending image on existing ACL conn=%u",
                  info->conn_handle);
-        transfer_image_by_id(info->conn_handle, s_ctx.pending_image_id, image.image_index);
+        transfer_image(info->conn_handle, &image);
         return;
     }
 
@@ -883,6 +1118,11 @@ static void handle_connected(const ble_esl_ap_conn_info_t *info)
 
 static void handle_disconnected(const ble_esl_ap_disconn_info_t *info)
 {
+    if ((info->attempt_id || s_ctx.active_attempt_id) &&
+            (info->attempt_id != s_ctx.active_attempt_id || info->conn_handle != s_ctx.conn_handle)) {
+        return;
+    }
+    s_ctx.active_attempt_id = 0;
     ESP_LOGI(TAG, "Disconnected conn=%u reason=0x%02x unassoc_phase=%d",
              info->conn_handle, info->reason,
              (int)s_ctx.unassociate_phase);
@@ -956,7 +1196,8 @@ static void retry_pending_image_connect(const char *trigger)
              trigger ? trigger : "(none)", esl_product_unpack_esl_addr(profile_addr));
 
     s_ctx.connecting = true;
-    esp_err_t ret = ble_esl_ap_connect_synced(profile_addr);
+    esp_err_t ret = ble_esl_ap_connect_synced(profile_addr, BLE_ESL_AP_PAWR_CONNECT_TIMEOUT_MS,
+                                              BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS);
     if (ret != ESP_OK) {
         s_ctx.connecting = false;
         ESP_LOGE(TAG, "image connect retry start failed: %s", esp_err_to_name(ret));
@@ -974,6 +1215,42 @@ static void handle_connect_failed(const ble_esl_ap_connect_failed_t *info)
              info->status, info->addr_type,
              info->addr[5], info->addr[4], info->addr[3],
              info->addr[2], info->addr[1], info->addr[0]);
+
+    if (s_ctx.provision_active) {
+        /* An image can be queued behind Provision. Never dispatch its ACL
+         * failure (or a late failure from a previous attempt) to that image. */
+        if (!info->attempt_id || info->attempt_id != s_ctx.provision_attempt_id ||
+                info->addr_type != s_ctx.provision_addr_type ||
+                memcmp(info->addr, s_ctx.provision_addr, sizeof(info->addr)) != 0) {
+            return;
+        }
+        s_ctx.provision_attempt_id = 0;
+        s_ctx.connecting = false;
+        bool transient = info->status == BLE_HS_ETIMEOUT || info->status == BLE_HS_EAGAIN ||
+                         info->status == BLE_HS_EBUSY ||
+                         info->status == BLE_HS_HCI_ERR(BLE_ERR_CONN_ESTABLISHMENT) ||
+                         info->status == BLE_HS_HCI_ERR(BLE_ERR_CONN_SPVN_TMO);
+        if (!transient || s_ctx.provision_connect_retries >= APP_PROVISION_CONNECT_MAX_RETRIES) {
+            finish_provision(false, info->status == BLE_HS_ETIMEOUT ? "connect timeout" : "connect failed");
+            return;
+        }
+        s_ctx.provision_connect_retries++;
+        s_ctx.provision_retry_pending = true;
+        if (start_provision_timer(APP_PROVISION_RETRY_DELAY_US) != ESP_OK) {
+            finish_provision(false, "retry timer failed");
+            return;
+        }
+        report_provision_stage("retrying");
+        ESP_LOGW(TAG, "Provision ACL failed status=%d; retry %u/%u in %u ms", info->status,
+                 (unsigned)s_ctx.provision_connect_retries, APP_PROVISION_CONNECT_MAX_RETRIES,
+                 (unsigned)(APP_PROVISION_RETRY_DELAY_US / 1000));
+        return;
+    }
+    if (info->attempt_id) {
+        /* A delayed tracked failure must not cancel a new image transfer. */
+        (void)app_recovery_on_connect_failed(info);
+        return;
+    }
 
     if (s_ctx.pending_image_update &&
             memcmp(info->addr, s_ctx.pending_image_target_addr,
@@ -993,26 +1270,29 @@ static void handle_connect_failed(const ble_esl_ap_connect_failed_t *info)
 
 static void handle_esl_info(const ble_esl_ap_esl_info_t *info)
 {
-    uint8_t esl_id = CONFIG_ESL_AP_DEFAULT_ESL_ID;
-    uint8_t group_id = CONFIG_ESL_AP_DEFAULT_GROUP_ID;
-
-    if (s_ctx.provision_active) {
-        esl_id = s_ctx.provision_esl_id;
-        group_id = s_ctx.provision_group_id;
-    } else if (s_ctx.pending_image_update) {
-        esl_id = s_ctx.pending_image_esl_id;
-        group_id = s_ctx.pending_image_group_id;
+    if (info->conn_handle != s_ctx.conn_handle || info->attempt_id != s_ctx.active_attempt_id ||
+            memcmp(info->addr, s_ctx.active_peer_addr, sizeof(info->addr)) != 0) {
+        return;
+    }
+    esp_err_t ret = app_inventory_update_capabilities(info);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to update capabilities: %s", esp_err_to_name(ret));
+    }
+    const esl_product_tag_wire_t *tag = app_inventory_provision_target(info->conn_handle, s_ctx.active_peer_addr);
+    if (!tag) {
+        /* Already provisioned, e.g. a metadata refresh before an OTS write. */
+        return;
     }
 
     ble_esl_ap_esl_config_t config = {0};
-    config.esl_id = esl_id;
-    config.group_id = group_id;
+    config.esl_id = tag->esl_id;
+    config.group_id = tag->group_id;
     memcpy(config.ap_sync_key.session_key, s_default_ap_sync_key, sizeof(config.ap_sync_key.session_key));
     memcpy(config.ap_sync_key.iv, s_default_ap_sync_iv, sizeof(config.ap_sync_key.iv));
-    memcpy(config.resp_key.session_key, s_default_resp_key, sizeof(config.resp_key.session_key));
-    memcpy(config.resp_key.iv, s_default_resp_iv, sizeof(config.resp_key.iv));
+    memcpy(config.resp_key.session_key, tag->resp_key, sizeof(config.resp_key.session_key));
+    memcpy(config.resp_key.iv, tag->resp_iv, sizeof(config.resp_key.iv));
 
-    ESP_LOGI(TAG, "Configuring tag esl_id=%u group_id=%u", esl_id, group_id);
+    ESP_LOGI(TAG, "Configuring tag esl_id=%u group_id=%u", config.esl_id, config.group_id);
     /* Blocking ATT writes share the controller with GAP scan. */
     (void)ble_esl_ap_stop_scan();
     esp_err_t cret = ble_esl_ap_configure(info->conn_handle, &config);
@@ -1027,34 +1307,23 @@ static void handle_esl_info(const ble_esl_ap_esl_info_t *info)
     }
 }
 
-static void persist_inventory_configured(uint16_t conn_handle)
-{
-    uint8_t esl_id = CONFIG_ESL_AP_DEFAULT_ESL_ID;
-    uint8_t group_id = CONFIG_ESL_AP_DEFAULT_GROUP_ID;
-
-    if (s_ctx.provision_active) {
-        esl_id = s_ctx.provision_esl_id;
-        group_id = s_ctx.provision_group_id;
-    } else if (s_ctx.pending_image_update) {
-        esl_id = s_ctx.pending_image_esl_id;
-        group_id = s_ctx.pending_image_group_id;
-    }
-
-    esp_err_t cfg_ret =
-        app_inventory_set_configured(conn_handle, s_ctx.active_peer_addr, esl_id, group_id,
-                                     s_default_ap_sync_key, s_default_ap_sync_iv,
-                                     s_default_resp_key, s_default_resp_iv);
-    if (cfg_ret != ESP_OK) {
-        ESP_LOGW(TAG, "set_configured after GATT ok failed: %s", esp_err_to_name(cfg_ret));
-    }
-}
-
 static void handle_configured(const ble_esl_ap_configured_t *info)
 {
+    if (s_ctx.provision_active &&
+            (info->conn_handle != s_ctx.conn_handle || !s_ctx.active_attempt_id)) {
+        return;
+    }
+    /* This event is the only consumer of images queued during provision. */
+    s_ctx.provision_image_open = false;
     ESP_LOGI(TAG, "Configured conn=%u status=0x%x", info->conn_handle, info->status);
 
-    if (info->status != 0) {
-        ESP_LOGE(TAG, "Configure failed status=0x%x", info->status);
+    esp_err_t ret = info->status;
+    if (ret == ESP_OK) {
+        ret = app_inventory_set_configured(info->conn_handle, s_ctx.active_peer_addr,
+                                           s_default_ap_sync_key, s_default_ap_sync_iv);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Configure or inventory save failed status=0x%x", ret);
         if (s_ctx.provision_active) {
             finish_provision(false, "configure failed");
         } else {
@@ -1063,8 +1332,6 @@ static void handle_configured(const ble_esl_ap_configured_t *info)
         ble_esl_ap_disconnect(info->conn_handle);
         return;
     }
-
-    persist_inventory_configured(info->conn_handle);
 
     /* Custom / gateway-requested update: transfer after configure when OTS is usable. */
     if (s_ctx.pending_image_update) {
@@ -1076,7 +1343,7 @@ static void handle_configured(const ble_esl_ap_configured_t *info)
             start_synchronize(info->conn_handle);
             return;
         }
-        transfer_image_by_id(info->conn_handle, s_ctx.pending_image_id, image.image_index);
+        transfer_image(info->conn_handle, &image);
         return;
     }
 
@@ -1088,42 +1355,47 @@ static void handle_configured(const ble_esl_ap_configured_t *info)
 
 static void handle_image_transferred(const ble_esl_ap_image_transferred_t *info)
 {
+    if (!s_ctx.pending_image_update || !s_ctx.transfer_length || info->conn_handle != s_ctx.conn_handle ||
+            info->image_index != s_ctx.transfer_index ||
+            memcmp(s_ctx.pending_image_target_addr, s_ctx.active_peer_addr, ESL_PRODUCT_ADDR_LEN) != 0) {
+        ESP_LOGW(TAG, "Ignoring stale OTS completion conn=%u index=%u", info->conn_handle, info->image_index);
+        return;
+    }
     ESP_LOGI(TAG, "Image transferred conn=%u index=%u status=0x%x",
              info->conn_handle, info->image_index, info->status);
 
     if (info->status != 0) {
         ESP_LOGE(TAG, "Image transfer failed status=0x%x", info->status);
-        if (s_ctx.pending_image_update) {
-            /* Single command_result via finish_image_pipeline; skip gateway double-emit. */
-            fail_pending_image_update("transfer failed");
-        } else {
-            clear_pending_image_update();
-            release_image_hold();
-        }
+        fail_pending_image_update("transfer failed");
         start_synchronize(info->conn_handle);
         return;
+    }
+
+    esl_product_tag_record_t *rec =
+        app_inventory_find_for_conn(info->conn_handle, s_ctx.active_peer_addr);
+    if (rec != NULL && rec->rt->conn_handle == info->conn_handle) {
+        uint16_t esl_addr = app_inventory_esl_addr(rec);
+        esp_err_t ret = esl_image_manager_mark_transferred(esl_addr, s_ctx.pending_image_id, info->image_index);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Image tracking failed: %s", esp_err_to_name(ret));
+        }
+        rec->wire->image_known = 1;
+        rec->wire->current_image_index = info->image_index;
+        rec->wire->image_version_le = esl_product_wr_le32(s_ctx.transfer_version);
+        rec->wire->image_length_le = esl_product_wr_le32(s_ctx.transfer_length);
+        rec->wire->image_crc32_le = esl_product_wr_le32(s_ctx.transfer_crc32);
+        ret = app_inventory_save();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Saving image metadata failed: %s", esp_err_to_name(ret));
+        }
     }
 
 #if APP_ESL_AP_HAS_GATEWAY
     app_gateway_on_image_transferred(info->conn_handle, info->image_index, (int)info->status);
 #endif
 
-    uint32_t image_id = s_ctx.pending_image_update
-                        ? s_ctx.pending_image_id
-                        : CONFIG_ESL_AP_DEFAULT_IMAGE_ID;
-
-    esl_product_tag_record_t *rec =
-        app_inventory_find_for_conn(info->conn_handle, s_ctx.active_peer_addr);
-    if (rec != NULL) {
-        uint16_t esl_addr = app_inventory_esl_addr(rec);
-        esl_image_manager_mark_transferred(esl_addr, image_id, info->image_index);
-        rec->wire->current_image_index = info->image_index;
-        app_inventory_save();
-    }
-
     /* Keep recovery paused until synchronize completes (H1). Gateway already got ok. */
     clear_pending_image_update();
-    s_ctx.initial_transfer_done = true;
     start_synchronize(info->conn_handle);
 }
 
@@ -1137,6 +1409,14 @@ static void handle_synchronized(const ble_esl_ap_synchronized_t *info)
         return;
     }
 
+    if (s_ctx.provision_active &&
+            (info->esl_addr.esl_id != s_ctx.provision_esl_id ||
+             BLE_ESL_ADDR_GROUP_ID(info->esl_addr) != s_ctx.provision_group_id ||
+             (info->status == ESP_OK && info->conn_handle != s_ctx.conn_handle))) {
+        ESP_LOGW(TAG, "Ignoring stale provision synchronization");
+        return;
+    }
+
     if (info->status != ESP_OK) {
         if (s_ctx.provision_active) {
             finish_provision(false, "synchronize failed");
@@ -1145,21 +1425,8 @@ static void handle_synchronized(const ble_esl_ap_synchronized_t *info)
         return;
     }
 
-    /* Prefer the index already persisted by handle_image_transferred. */
-    uint8_t image_index = CONFIG_ESL_AP_DEFAULT_IMAGE_INDEX;
-    esl_product_inventory_t *inv = app_inventory_get();
-    esl_product_tag_record_t view;
-    for (uint8_t i = 0; inv && i < ESL_PRODUCT_MAX_TAGS; i++) {
-        if (inventory_slot_view(inv, i, &view) &&
-                app_inventory_esl_addr(&view) == esl_product_unpack_esl_addr(info->esl_addr)) {
-            image_index = view.wire->current_image_index;
-            break;
-        }
-    }
-
-    /* First-config provision: CONFIGURED → ACTIVE + ONLINE. */
-    esp_err_t ret = app_inventory_set_synchronized(esl_product_unpack_esl_addr(info->esl_addr),
-                                                   image_index);
+    /* Synchronization alone tells us nothing about the Tag's stored images. */
+    esp_err_t ret = app_inventory_set_synchronized(esl_product_unpack_esl_addr(info->esl_addr));
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "inventory sync update failed for esl_addr=0x%04x: %s",
                  esl_product_unpack_esl_addr(info->esl_addr), esp_err_to_name(ret));
@@ -1185,6 +1452,7 @@ static void handle_synchronized(const ble_esl_ap_synchronized_t *info)
 
     esl_product_tag_record_t *tag = app_inventory_selected_tag();
     if (tag != NULL && tag->wire->valid == 1 &&
+            (tag->wire->capability_flags & ESL_PRODUCT_CAP_LED) &&
             tag->rt->product_state == ESL_PRODUCT_STATE_ONLINE && tag->rt->time_synced) {
         esl_ap_led_settings_t led;
         esl_ap_led_fill_default_settings(&led);
@@ -1196,8 +1464,8 @@ static void handle_synchronized(const ble_esl_ap_synchronized_t *info)
 
 static void handle_response(const esl_ap_response_t *resp)
 {
-    ESP_LOGI(TAG, "Response esl_id=%u group=%u type=%d",
-             resp->esl_id, resp->group_id, resp->type);
+    ESP_LOGI(TAG, "Response esl_id=%u group=%u type=%d request=%" PRIu32 " rsp_slot=%u",
+             resp->esl_id, resp->group_id, resp->type, resp->pawr_request_id, resp->response_slot);
 
     if (s_ctx.unassociate_phase >= APP_UNASSOC_ECP_SENT &&
             resp->esl_id == s_ctx.unassociate_esl_id &&
@@ -1231,6 +1499,8 @@ static void app_esl_ap_task(void *arg)
     (void)arg;
     app_esl_ap_evt_msg_t msg;
 
+    /* conn_mgr can scan before host sync. Buffer reports until recovery is ready. */
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     while (1) {
         if (xQueueReceive(s_evt_queue, &msg, portMAX_DELAY) != pdTRUE) {
             continue;
@@ -1239,6 +1509,9 @@ static void app_esl_ap_task(void *arg)
         switch (msg.event) {
         case BLE_ESL_AP_EVT_SCAN_RESULT:
             handle_scan_result(&msg.data.scan_result);
+            break;
+        case BLE_ESL_AP_EVT_ACL_ESTABLISHED:
+            app_recovery_on_acl_established(&msg.data.conn_info);
             break;
         case BLE_ESL_AP_EVT_CONNECTED:
             handle_connected(&msg.data.conn_info);
@@ -1260,6 +1533,9 @@ static void app_esl_ap_task(void *arg)
             break;
         case BLE_ESL_AP_EVT_SYNCHRONIZED:
             handle_synchronized(&msg.data.synchronized);
+            break;
+        case BLE_ESL_AP_EVT_PAWR_SUBMITTED:
+            app_recovery_on_pawr_submitted(&msg.data.pawr_submitted);
             break;
         case BLE_ESL_AP_EVT_RESPONSE:
             handle_response(&msg.data.response);
@@ -1321,7 +1597,7 @@ static void app_esl_ap_task(void *arg)
 #endif
             break;
         case APP_ESL_AP_EVT_AUTO_PING:
-            handle_auto_ping();
+            app_recovery_start_health_round();
             break;
         case APP_ESL_AP_EVT_UNASSOC_TIMEOUT:
             if (s_ctx.unassociate_phase != APP_UNASSOC_IDLE) {
@@ -1331,39 +1607,30 @@ static void app_esl_ap_task(void *arg)
             }
             break;
         case APP_ESL_AP_EVT_PROVISION_TIMEOUT:
-            if (s_ctx.provision_active) {
-                uint16_t conn = s_ctx.conn_handle;
-                uint8_t peer[6];
-                uint8_t peer_type = s_ctx.provision_addr_type;
-                memcpy(peer, s_ctx.provision_addr, sizeof(peer));
-                finish_provision(false, "transaction timeout");
-                if (conn != BLE_HS_CONN_HANDLE_NONE &&
-                        ble_gap_conn_find(conn, NULL) == 0) {
-                    ble_esl_ap_disconnect(conn);
-                } else {
-                    /* s_ctx.conn_handle is only set once CONNECTED arrives, i.e.
-                     * after encryption and service discovery. A link that stalls
-                     * before that would leak an ACL slot forever, so look it up
-                     * by peer address instead. */
-                    provision_disconnect_peer(peer, peer_type);
-                    ble_esl_ap_abort_tag_connections();
-                    (void)ble_esl_ap_start_scan();
-                }
-            }
+            handle_provision_timer();
+            break;
+        case APP_ESL_AP_EVT_CANCEL_PROVISION:
+            handle_cancel_provision(&msg.data.cancel_provision);
+            break;
+        case APP_ESL_AP_EVT_IMAGE_REQUEST:
+            handle_image_request(&msg.data.image_req);
             break;
         case APP_ESL_AP_EVT_IMAGE_TIMEOUT:
             if (s_ctx.pending_image_update || s_ctx.image_hold_recovery) {
                 uint16_t conn = s_ctx.conn_handle;
-                if (s_ctx.pending_image_update) {
-                    fail_pending_image_update("transaction timeout");
-                } else {
-                    release_image_hold();
-                }
+                /* Drop the initiator before recovery restarts discovery.
+                 * finish_image_pipeline() unpauses recovery, and scan start
+                 * returns BLE_HS_EBUSY while a GAP connect is still active. */
                 if (conn != BLE_HS_CONN_HANDLE_NONE &&
                         ble_gap_conn_find(conn, NULL) == 0) {
                     ble_esl_ap_disconnect(conn);
                 } else {
                     ble_esl_ap_abort_tag_connections();
+                }
+                if (s_ctx.pending_image_update) {
+                    fail_pending_image_update("transaction timeout");
+                } else {
+                    release_image_hold();
                 }
             }
             break;
@@ -1494,9 +1761,7 @@ esp_err_t app_esl_ap_init(void)
 
 esp_err_t app_esl_ap_start(void)
 {
-    static TaskHandle_t task_handle;
-
-    if (s_esl_ap_started || task_handle != NULL) {
+    if (s_esl_ap_started || s_ap_task != NULL) {
         ESP_LOGI(TAG, "app_esl_ap_start: already running");
         s_esl_ap_started = true;
         return ESP_OK;
@@ -1509,6 +1774,14 @@ esp_err_t app_esl_ap_start(void)
     if (ret != ESP_OK) {
         return ret;
     }
+    ret = app_inventory_restore_runtime();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot reconcile inventory with bonds: %s", esp_err_to_name(ret));
+        app_recovery_set_key_store_unavailable();
+        ble_esl_ap_stop_pawr();
+        return ret;
+    }
+
     ret = ble_esl_ap_start_scan();
     if (ret != ESP_OK) {
         ble_esl_ap_stop_pawr();
@@ -1516,23 +1789,23 @@ esp_err_t app_esl_ap_start(void)
     }
 
     if (xTaskCreate(app_esl_ap_task, "app_esl_ap", APP_ESL_AP_TASK_STACK_SIZE,
-                    NULL, APP_ESL_AP_TASK_PRIORITY, &task_handle) != pdPASS) {
+                    NULL, APP_ESL_AP_TASK_PRIORITY, &s_ap_task) != pdPASS) {
         ble_esl_ap_stop_scan();
         ble_esl_ap_stop_pawr();
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_ERROR_CHECK(app_inventory_restore_runtime());
-
-#if CONFIG_ESL_AP_AUTO_PING_INTERVAL_SEC > 0
+#if CONFIG_ESL_AP_AUTO_PING
     esp_timer_create_args_t ping_args = {
         .callback = auto_ping_timer_cb,
         .name = "esl_auto_ping",
     };
     if (esp_timer_create(&ping_args, &s_auto_ping_timer) == ESP_OK) {
-        uint64_t ping_us = (uint64_t)CONFIG_ESL_AP_AUTO_PING_INTERVAL_SEC * 1000000ULL;
+        uint32_t ping_ms = APP_AUTO_PING_PAI_MULTIPLIER * BLE_ESL_AP_PAI_MS;
+        uint64_t ping_us = (uint64_t)ping_ms * 1000ULL;
         esp_timer_start_periodic(s_auto_ping_timer, ping_us);
-        ESP_LOGI(TAG, "Auto ping enabled (%d s)", CONFIG_ESL_AP_AUTO_PING_INTERVAL_SEC);
+        ESP_LOGI(TAG, "Auto ping enabled (%u x PAI = %" PRIu32 " ms)",
+                 (unsigned)APP_AUTO_PING_PAI_MULTIPLIER, ping_ms);
     } else {
         ESP_LOGW(TAG, "Failed to create auto ping timer");
     }
@@ -1552,6 +1825,7 @@ esp_err_t app_esl_ap_start(void)
     s_esl_ap_started = true;
     app_inventory_dump("esl_ap_start_done");
     ESP_LOGI(TAG, "app_esl_ap_start: done");
+    xTaskNotifyGive(s_ap_task);
     return ESP_OK;
 }
 
@@ -1565,9 +1839,21 @@ bool app_esl_ap_is_provisioning(void)
     return s_ctx.provision_active || s_ctx.connecting;
 }
 
+bool app_esl_ap_is_reprovisioning(uint8_t esl_id, uint8_t group_id)
+{
+    return s_ctx.provision_active && s_ctx.reprovision &&
+           s_ctx.provision_esl_id == esl_id && s_ctx.provision_group_id == group_id;
+}
+
+const char *app_esl_ap_provision_stage(uint8_t esl_id, uint8_t group_id)
+{
+    return s_ctx.provision_active && s_ctx.provision_esl_id == esl_id &&
+           s_ctx.provision_group_id == group_id ? s_ctx.provision_stage : NULL;
+}
+
 bool app_esl_ap_can_queue_image_update(uint8_t esl_id, uint8_t group_id)
 {
-    return s_ctx.provision_active &&
+    return s_ctx.provision_active && s_ctx.provision_image_open &&
            !s_ctx.pending_image_update &&
            s_ctx.unassociate_phase == APP_UNASSOC_IDLE &&
            s_ctx.provision_esl_id == esl_id &&
@@ -1578,7 +1864,7 @@ esp_err_t app_esl_ap_start_scan(void)
 {
     /* Restarting discovery cancels an in-flight GAP connect. Provision,
      * PAwR sync, and recovery writes can keep scanning. */
-    if (s_ctx.connecting || s_ctx.provision_active || app_recovery_tx_busy()) {
+    if (s_ctx.connecting || s_ctx.provision_active || app_recovery_radio_busy()) {
         ESP_LOGW(TAG, "scan start skipped: connecting");
         return ESP_ERR_INVALID_STATE;
     }
@@ -1659,6 +1945,17 @@ static void start_unassociate_on_task(uint8_t esl_id, uint8_t group_id)
     memcpy(s_ctx.unassociate_target_addr, rec->wire->addr, 6);
     s_ctx.unassociate_target_addr_type = rec->wire->addr_type;
 
+    /* Only a user request for a confirmed lost association may bypass ECP.
+     * Offline or unsynchronized Tags still need remote confirmation. */
+    if (rec->wire->provision_phase == ESL_PRODUCT_PHASE_ACTIVE &&
+            rec->rt->product_state == ESL_PRODUCT_STATE_QUARANTINED &&
+            rec->wire->quarantine_reason == ESL_PRODUCT_QUARANTINE_TAG_UNASSOCIATED &&
+            app_inventory_runtime_generation_valid(rec->slot)) {
+        ESP_LOGI(TAG, "Unassociate: path=local tag_unassociated esl_id=%u group=%u", esl_id, group_id);
+        finish_unassociate(true, "Tag already unassociated");
+        return;
+    }
+
     start_unassociate_timer(APP_UNASSOC_TOTAL_TIMEOUT_US);
 
     uint16_t esl_addr = app_inventory_esl_addr(rec);
@@ -1674,7 +1971,8 @@ static void start_unassociate_on_task(uint8_t esl_id, uint8_t group_id)
             rt_state == BLE_ESL_STATE_UNSYNCHRONIZED) {
         ESP_LOGI(TAG, "Unassociate: path=connect_synced esl_addr=0x%04x", esl_addr);
         s_ctx.connecting = true;
-        esp_err_t ret = ble_esl_ap_connect_synced(profile_addr);
+        esp_err_t ret = ble_esl_ap_connect_synced(profile_addr, BLE_ESL_AP_PAWR_CONNECT_TIMEOUT_MS,
+                                                  BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS);
         ESP_LOGI(TAG, "Unassociate: connect_synced ret=%s", esp_err_to_name(ret));
         if (ret != ESP_OK) {
             finish_unassociate(false, esp_err_to_name(ret));
@@ -1702,17 +2000,17 @@ static void start_unassociate_on_task(uint8_t esl_id, uint8_t group_id)
 
     ESP_LOGI(TAG, "Unassociate: path=connect_addr");
     s_ctx.connecting = true;
-    esp_err_t ret = ble_esl_ap_connect(rec->wire->addr, rec->wire->addr_type);
+    esp_err_t ret = ble_esl_ap_connect(rec->wire->addr, rec->wire->addr_type, BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS);
     ESP_LOGI(TAG, "Unassociate: connect_addr ret=%s", esp_err_to_name(ret));
     if (ret != ESP_OK) {
         finish_unassociate(false, esp_err_to_name(ret));
     }
 }
 
-esp_err_t app_esl_ap_provision_tag(const uint8_t addr[6], uint8_t addr_type,
-                                   uint8_t esl_id, uint8_t group_id)
+static esp_err_t start_provision(const uint8_t addr[6], uint8_t addr_type,
+                                 uint8_t esl_id, uint8_t group_id, bool reprovision)
 {
-    if (addr == NULL) {
+    if (addr == NULL || !app_inventory_addr_type_valid(addr_type) || group_id >= CONFIG_ESL_AP_PAWR_NUM_SUBEVENTS) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -1724,7 +2022,7 @@ esp_err_t app_esl_ap_provision_tag(const uint8_t addr[6], uint8_t addr_type,
     /* Pause recovery immediately after busy check to close TOCTOU with tick. */
     app_recovery_set_paused(true);
 
-    if (s_last_esl_scan_valid && memcmp(addr, s_last_esl_scan_addr, 6) == 0 &&
+    if (!reprovision && s_last_esl_scan_valid && memcmp(addr, s_last_esl_scan_addr, 6) == 0 &&
             addr_type != s_last_esl_scan_addr_type) {
         ESP_LOGW(TAG, "provision: addr_type App=%u scan=%u, using scan",
                  addr_type, s_last_esl_scan_addr_type);
@@ -1739,8 +2037,9 @@ esp_err_t app_esl_ap_provision_tag(const uint8_t addr[6], uint8_t addr_type,
         return ESP_ERR_INVALID_ARG;
     }
 
-    esp_err_t prep_ret =
-        app_inventory_prepare_provision(addr, addr_type, esl_id, group_id);
+    esp_err_t prep_ret = reprovision ?
+                         app_inventory_prepare_reprovision(addr, addr_type, esl_id, group_id) :
+                         app_inventory_prepare_provision(addr, addr_type, esl_id, group_id);
     if (prep_ret != ESP_OK) {
         ESP_LOGW(TAG, "provision: prepare esl_id=%u group=%u failed: %s",
                  esl_id, group_id, esp_err_to_name(prep_ret));
@@ -1762,14 +2061,20 @@ esp_err_t app_esl_ap_provision_tag(const uint8_t addr[6], uint8_t addr_type,
     /* Drop stale identity before provision_active so a queued DISCONNECTED cannot
      * match the old conn_handle and cancel this provision. */
     s_ctx.conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_ctx.active_attempt_id = 0;
     memset(s_ctx.active_peer_addr, 0, sizeof(s_ctx.active_peer_addr));
+    s_ctx.provision_connect_retries = 0;
+    s_ctx.provision_end_us = esp_timer_get_time() + APP_PROVISION_TOTAL_TIMEOUT_US;
+    s_ctx.provision_deadline_us = s_ctx.provision_end_us;
+    s_ctx.reprovision = reprovision;
+    s_ctx.provision_stage = "connecting";
+    const esl_product_tag_wire_t *target = app_inventory_find_wire_by_addr(addr);
+    if (target && target->provision_phase == ESL_PRODUCT_PHASE_CONFIGURED) {
+        s_cancel_protected_addr = esl_product_wire_esl_addr(target);
+    }
+    s_ctx.provision_image_open = true;
     s_ctx.provision_active = true;
-    s_ctx.connecting = true;
-    start_provision_timer();
-
-    ESP_LOGI(TAG, "Provision connect %02x:%02x:%02x:%02x:%02x:%02x type=%u esl_id=%u group=%u",
-             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], addr_type, esl_id, group_id);
-    esp_err_t ret = ble_esl_ap_connect(addr, addr_type);
+    esp_err_t ret = start_provision_connect();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Provision connect failed: %s", esp_err_to_name(ret));
         abort_provision_local();
@@ -1778,14 +2083,43 @@ esp_err_t app_esl_ap_provision_tag(const uint8_t addr[6], uint8_t addr_type,
     return ESP_OK;
 }
 
+esp_err_t app_esl_ap_provision_tag(const uint8_t addr[6], uint8_t addr_type,
+                                   uint8_t esl_id, uint8_t group_id)
+{
+    return start_provision(addr, addr_type, esl_id, group_id, false);
+}
+
+esp_err_t app_esl_ap_reprovision_tag(const uint8_t addr[6], uint8_t addr_type,
+                                     uint8_t esl_id, uint8_t group_id)
+{
+    return start_provision(addr, addr_type, esl_id, group_id, true);
+}
+
 void app_esl_ap_request_image_update(uint8_t esl_id)
 {
     (void)app_esl_ap_request_image_update_id(esl_id, CONFIG_ESL_AP_DEFAULT_GROUP_ID,
                                              CONFIG_ESL_AP_DEFAULT_IMAGE_ID);
 }
 
-esp_err_t app_esl_ap_request_image_update_id(uint8_t esl_id, uint8_t group_id, uint32_t image_id)
+static void reserve_image_update(const app_image_request_t *req, const uint8_t addr[6])
 {
+    s_ctx.pending_image_update = true;
+    s_ctx.pending_image_id = req->image_id;
+    s_ctx.pending_image_esl_id = req->esl_id;
+    s_ctx.pending_image_group_id = req->group_id;
+    s_ctx.pending_image_connect_retries = 0;
+    memcpy(s_ctx.pending_image_target_addr, addr, sizeof(s_ctx.pending_image_target_addr));
+    start_image_timer();
+    if (req->accepted) {
+        req->accepted(req->arg);
+    }
+}
+
+static esp_err_t submit_image_on_task(const app_image_request_t *req)
+{
+    const uint8_t esl_id = req->esl_id;
+    const uint8_t group_id = req->group_id;
+    const uint32_t image_id = req->image_id;
     esl_image_desc_t image = {0};
     if (esl_image_manager_get(image_id, &image) != ESP_OK) {
         ESP_LOGE(TAG, "image_id=%" PRIu32 " not found", image_id);
@@ -1795,13 +2129,7 @@ esp_err_t app_esl_ap_request_image_update_id(uint8_t esl_id, uint8_t group_id, u
     /* Phone often uploads+transfers while provision GATT writes are still in
      * flight. Queue the OTS write for handle_configured on the same ACL. */
     if (app_esl_ap_can_queue_image_update(esl_id, group_id)) {
-        s_ctx.pending_image_update = true;
-        s_ctx.pending_image_id = image_id;
-        s_ctx.pending_image_esl_id = esl_id;
-        s_ctx.pending_image_group_id = group_id;
-        s_ctx.pending_image_connect_retries = 0;
-        memcpy(s_ctx.pending_image_target_addr, s_ctx.provision_addr, 6);
-        start_image_timer();
+        reserve_image_update(req, s_ctx.provision_addr);
         ESP_LOGI(TAG, "Image update queued during provision image_id=%" PRIu32
                  " index=%u esl_id=%u group=%u",
                  image_id, image.image_index, esl_id, group_id);
@@ -1836,32 +2164,62 @@ esp_err_t app_esl_ap_request_image_update_id(uint8_t esl_id, uint8_t group_id, u
         return ESP_ERR_NOT_FOUND;
     }
 
-    /* Defer OTS write until CONFIGURED: connect_synced is async and conn_handle
-     * is not valid yet. handle_configured consumes pending_image_*. */
+    if (!tag->wire->valid || tag->wire->provision_phase != ESL_PRODUCT_PHASE_ACTIVE) {
+        app_recovery_set_paused(false);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Standalone OTS starts on CONNECTED, including a re-announced ACL. */
     s_ctx.image_hold_recovery = true;
-    s_ctx.pending_image_update = true;
-    s_ctx.pending_image_id = image_id;
-    s_ctx.pending_image_esl_id = esl_id;
-    s_ctx.pending_image_group_id = group_id;
-    s_ctx.pending_image_connect_retries = 0;
-    memcpy(s_ctx.pending_image_target_addr, tag->wire->addr, 6);
     /* Drop stale identity so a queued DISCONNECTED cannot cancel this update. */
     s_ctx.conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_ctx.active_attempt_id = 0;
     memset(s_ctx.active_peer_addr, 0, sizeof(s_ctx.active_peer_addr));
     s_ctx.connecting = true;
-    start_image_timer();
+    reserve_image_update(req, tag->wire->addr);
 
     ble_esl_address_t profile_addr = esl_product_pack_esl_addr(esl_id, group_id);
     ESP_LOGI(TAG, "Image update pending image_id=%" PRIu32 " index=%u esl=0x%04x",
              image_id, image.image_index, esl_product_unpack_esl_addr(profile_addr));
 
-    esp_err_t ret = ble_esl_ap_connect_synced(profile_addr);
+    esp_err_t ret = ble_esl_ap_connect_synced(profile_addr, BLE_ESL_AP_PAWR_CONNECT_TIMEOUT_MS,
+                                              BLE_ESL_AP_ACL_CONNECT_TIMEOUT_MS);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "connect_synced failed: %s", esp_err_to_name(ret));
         fail_pending_image_update(esp_err_to_name(ret));
         return ret;
     }
     return ESP_OK;
+}
+
+static void handle_image_request(const app_image_request_t *req)
+{
+    esp_err_t result = submit_image_on_task(req);
+    xQueueSend(req->reply, &result, 0);
+}
+
+esp_err_t app_esl_ap_submit_image_update(uint8_t esl_id, uint8_t group_id, uint32_t image_id,
+                                         void (*accepted)(void *), void *arg)
+{
+    if (!s_esl_ap_started || !s_evt_queue || !s_ap_task) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    app_esl_ap_evt_msg_t msg = {
+        .event = APP_ESL_AP_EVT_IMAGE_REQUEST,
+        .data.image_req = {
+            .esl_id = esl_id, .group_id = group_id, .image_id = image_id,
+            .accepted = accepted, .arg = arg,
+        },
+    };
+    if (xTaskGetCurrentTaskHandle() == s_ap_task) {
+        return submit_image_on_task(&msg.data.image_req);
+    }
+    return post_request_and_wait(&msg, &msg.data.image_req.reply);
+}
+
+esp_err_t app_esl_ap_request_image_update_id(uint8_t esl_id, uint8_t group_id, uint32_t image_id)
+{
+    return app_esl_ap_submit_image_update(esl_id, group_id, image_id, NULL, NULL);
 }
 
 bool app_esl_ap_post_recovery_connect_timeout(void)
