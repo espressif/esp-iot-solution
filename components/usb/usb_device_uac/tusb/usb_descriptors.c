@@ -63,16 +63,42 @@ uint8_t const *tud_descriptor_device_cb(void)
 //--------------------------------------------------------------------+
 // Configuration Descriptor
 //--------------------------------------------------------------------+
-#define CONFIG_TOTAL_LEN        (TUD_CONFIG_DESC_LEN + CFG_TUD_AUDIO * TUD_AUDIO_DEVICE_DESC_LEN)
+#if CONFIG_UAC_WAVESHARE_RECORD_KEY
+static uint8_t const record_report_desc[] = { TUD_HID_REPORT_DESC_CONSUMER() };
+uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
+{
+    return record_report_desc;
+}
+uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t id, hid_report_type_t type, uint8_t *buf, uint16_t len)
+{
+    if (type != HID_REPORT_TYPE_INPUT || len < 2) {
+        return 0;
+    }
+    buf[0] = buf[1] = 0;
+    return 2;
+}
+void tud_hid_set_report_cb(uint8_t instance, uint8_t id, hid_report_type_t type, uint8_t const *buf, uint16_t len)
+{
+}
+#define RECORD_ITFS 1
+#define RECORD_LEN TUD_HID_DESC_LEN
+#else
+#define RECORD_ITFS 0
+#define RECORD_LEN 0
+#endif
+#define CONFIG_TOTAL_LEN        (TUD_CONFIG_DESC_LEN + CFG_TUD_AUDIO * TUD_AUDIO_DEVICE_DESC_LEN + RECORD_LEN)
 #define EPNUM_AUDIO_OUT   0x01
 #define EPNUM_AUDIO_FB    0x81
 #define EPNUM_AUDIO_IN    0x82
 
 uint8_t const desc_configuration[] = {
     // Config number, interface count, string index, total length, attribute, power in mA
-    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, CONFIG_TOTAL_LEN, 0x00, 100),
+    TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL + RECORD_ITFS, 0, CONFIG_TOTAL_LEN, 0x00, 100),
     // Interface number, string index, EP Out & EP In address, EP size
     TUD_AUDIO_DESCRIPTOR(ITF_NUM_AUDIO_CONTROL, 4, EPNUM_AUDIO_OUT, EPNUM_AUDIO_IN, EPNUM_AUDIO_FB),
+#if CONFIG_UAC_WAVESHARE_RECORD_KEY
+    TUD_HID_DESCRIPTOR(ITF_NUM_TOTAL, 0, HID_ITF_PROTOCOL_NONE, sizeof(record_report_desc), 0x83, 8, 10),
+#endif
 };
 
 // Invoked when received GET CONFIGURATION DESCRIPTOR

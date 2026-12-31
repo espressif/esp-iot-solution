@@ -79,6 +79,9 @@ extern "C" {
 
 // Enable Device stack
 #define CFG_TUD_ENABLED       1
+#if CONFIG_UAC_WAVESHARE_RECORD_KEY
+#define CFG_TUD_HID 1
+#endif
 
 /* USB DMA on some MCUs can only access a specific SRAM region with restriction on alignment.
  * Tinyusb use follows macros to declare transferring memory so that they can be put

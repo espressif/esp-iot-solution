@@ -1,0 +1,43 @@
+devices:
+  - name: gpio_expander
+    type: gpio_expander
+    chip: tca9555
+    dependencies:
+      espressif/esp_io_expander_tca95xx_16bit: "^2"
+    config:
+      max_pins: 16
+      # EXIO7 high selects USB rather than camera; EXIO8 enables the PA.
+      output_io_mask: [7, 8]
+      output_io_level_mask: [1, 1]
+    peripherals:
+      - i2c_name: i2c_master
+        i2c_addr: [0x40]
+
+  - name: audio_dac
+    type: audio_codec
+    chip: es8311
+    depends_on: gpio_expander
+    config:
+      adc_enabled: false
+      dac_enabled: true
+      sys_cfg: {no_mclk: false}
+    peripherals:
+      - i2s_name: i2s_audio_out
+      - i2c_name: i2c_master
+        address: 0x30
+        frequency: 400000
+
+  - name: audio_adc
+    type: audio_codec
+    chip: es7210
+    depends_on: gpio_expander
+    config:
+      adc_enabled: true
+      sys_cfg: {no_mclk: false}
+      adc_cfg:
+        label: [FL, FR, NA, NA]
+    peripherals:
+      - i2s_name: i2s_audio_in
+      - i2c_name: i2c_master
+        address: 0x80
+        frequency: 400000
