@@ -223,7 +223,11 @@ esp_err_t bme280_default_init(bme280_handle_t sensor)
     // wait for chip to wake up.
     vTaskDelay(300 / portTICK_RATE_MS);
     // if chip is still reading calibration, delay
+    int retry = 10;
     while (bme280_is_reading_calibration(sensor)) {
+        if (retry-- <= 0) {
+            return ESP_ERR_TIMEOUT;
+        }
         vTaskDelay(100 / portTICK_RATE_MS);
     }
     if (bme280_read_coefficients(sensor) != ESP_OK) { // read trimming parameters, see DS 4.2.2
@@ -248,9 +252,15 @@ esp_err_t bme280_take_forced_measurement(bme280_handle_t sensor)
         if (i2c_bus_read_byte(sens->i2c_dev, BME280_REGISTER_STATUS, &data) != ESP_OK) {
             return ESP_FAIL;
         }
-        while (data & 0x08) {
-            i2c_bus_read_byte(sens->i2c_dev, BME280_REGISTER_STATUS, &data);
-            vTaskDelay(10 / portTICK_RATE_MS);
+        int retry = 50; // ~500ms timeout (max BME280 measurement time is ~113ms)
+        while ((data & 0x08) && (retry-- > 0)) {
+            vTaskDelay(10 / portTICK_RATE_MS); // delay before read
+            if (i2c_bus_read_byte(sens->i2c_dev, BME280_REGISTER_STATUS, &data) != ESP_OK) {
+                return ESP_FAIL;
+            }
+        }
+        if (data & 0x08) {
+            return ESP_ERR_TIMEOUT;
         }
     }
     return ESP_OK;
