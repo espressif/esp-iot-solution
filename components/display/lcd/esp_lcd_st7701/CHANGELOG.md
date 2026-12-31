@@ -1,5 +1,11 @@
 # ChangeLog
 
+## Unreleased
+
+### Enhancements:
+
+* Allow MIPI panels to skip software reset and the page-0/MADCTL/COLMOD preamble independently
+
 ## v2.0.3 - 2026-10-10
 
 ### Bugfix:
