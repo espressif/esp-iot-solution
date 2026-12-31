@@ -1,3 +1,27 @@
+## v1.4.1 - 2026-11-11
+
+* gen_custom_ota: the ddelta v3 header CRC covers the whole base firmware file, not the first 4KB. The bootloader rejects a mismatch before erasing the other app slot.
+
+## v1.4.0 - 2026-11-04
+
+* gen_custom_ota: add v3 ddelta packing (`-d ddelta -b base.bin`) via the `esp_ddelta` extension. Pure compression output is unchanged.
+* gen_custom_ota: optional `--pad_https_ota` (menuconfig `CU_OTA_PAD_HTTPS`) pads a packed image shorter than 1024 bytes so `esp_https_ota` can finish reading the image header. Off by default.
+* gen_diff_ota: `idf.py -DDIFF_OTA_NEW_FILE=<new> gen_diff_ota` builds the project, uses that binary as the base, and packs a ddelta image to the given new firmware.
+* gen_custom_ota: use an already installed `esp_ddelta` extension before the source tree next to the script. A managed copy that has not been built no longer hides a working install.
+* esp_ddelta: fix suffix-array search bounds after divsufsort. The previous call used en = oldsize and could read the uninitialized I[oldsize], which crashed encode under MALLOC_PERTURB_ or ASAN. Empty bases are handled without searching.
+
+## v1.3.0 - 2026-10-27
+
+* relinker: add IDF v5.1.x support
+* relinker: skip ESP-IDF 5.1 Wi-Fi and coexistence objects that are not part of the current build
+* relinker: use the IDF 5.1 mbedtls object path that matches v5.0 and v5.3
+
+## v1.2.0 - 2026-10-15
+
+* relinker: add optional `if_compiled` rules backed by CMake's compilation database, preserving compatibility with existing four-column CSV configurations.
+* relinker: support the ESP-IDF 5.3 Bluetooth/NimBLE memory layout change on ESP32-C3. Keep the old `bt_osi_mem_*` IRAM-strip rules when compiled, and use `nimble_mem_*` rules for newer builds.
+* relinker: add automated tests for both compilation layouts and low-speed mode.
+
 ## v1.1.1 - 2025-02-25
 
 * relinker: some typo

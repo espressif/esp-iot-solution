@@ -1,42 +1,54 @@
-From 14e3d5e299178b278f92f1015822231d7a76048c Mon Sep 17 00:00:00 2001
-From: lvhaiyu <lvhaiyu@espressif.com>
-Date: Wed, 11 Feb 2026 15:36:03 +0800
-Subject: [PATCH] bugfix(ppa): Temporary fix for the PPA hang issue
+From 8bc0d6697f0a474615632802a957c659ed701ef7 Mon Sep 17 00:00:00 2001
+From: Song Ruo Jing <songruojing@espressif.com>
+Date: Thu, 29 Jan 2026 12:00:31 +0800
+Subject: [PATCH] fix(ppa): fix for SRM operation potential block if do 90/270
+ degree rotation
 
+Closes https://github.com/espressif/esp-idf/pull/18768
+Closes https://github.com/espressif/esp-idf/issues/19023
 ---
- components/esp_driver_ppa/src/ppa_srm.c | 19 +------------------
- 1 file changed, 1 insertion(+), 18 deletions(-)
+ components/esp_driver_ppa/src/ppa_srm.c | 28 +++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
 
 diff --git a/components/esp_driver_ppa/src/ppa_srm.c b/components/esp_driver_ppa/src/ppa_srm.c
+index 1f7b1ff53d1..90b0dc419a2 100644
 --- a/components/esp_driver_ppa/src/ppa_srm.c
 +++ b/components/esp_driver_ppa/src/ppa_srm.c
-@@ -152,25 +152,8 @@ bool ppa_srm_transaction_on_picked(uint32_t num_chans, const dma2d_trans_channel
-     ppa_ll_srm_enable_mirror_x(platform->hal.dev, srm_trans_desc->mirror_x);
-     ppa_ll_srm_enable_mirror_y(platform->hal.dev, srm_trans_desc->mirror_y);
- 
--    // Hardware bug workaround (DIG-734)
+@@ -158,3 +158,23 @@ bool ppa_srm_transaction_on_picked(uint32_t num_chans, const dma2d_trans_channel
+     // Hardware bug workaround (DIG-734)
 -    uint32_t w_out = srm_trans_desc->in.block_w * srm_trans_desc->scale_x_int + srm_trans_desc->in.block_w * srm_trans_desc->scale_x_frag / PPA_LL_SRM_SCALING_FRAG_MAX;
--    uint32_t w_divisor = (ppa_out_color_mode == PPA_SRM_COLOR_MODE_ARGB8888 || ppa_out_color_mode == PPA_SRM_COLOR_MODE_RGB888) ? 32 : 64;
--    uint32_t w_left = w_out % w_divisor;
--    w_left = (w_left == 0) ? w_divisor : w_left;
--    uint32_t h_mb = (ppa_ll_srm_get_mb_size(platform->hal.dev) == PPA_LL_SRM_MB_SIZE_16_16) ? 16 : 32;
++    // Leftover block data size less than DMA FIFO depth could cause DMA to miss the counting of such batch,
++    // so DMA never thinks it has received all the data, and will not raise EOF/DONE interrupt.
++    // The workaround is to bypass macro block order, so no such small leftover blocks.
++    uint32_t in_block_w, in_block_h;
++    uint32_t scale_x_int, scale_x_frag, scale_y_int, scale_y_frag;
++    if (srm_trans_desc->rotation_angle == PPA_SRM_ROTATION_ANGLE_90 || srm_trans_desc->rotation_angle == PPA_SRM_ROTATION_ANGLE_270) {
++        in_block_w = srm_trans_desc->in.block_h;
++        in_block_h = srm_trans_desc->in.block_w;
++        scale_x_int = srm_trans_desc->scale_y_int;
++        scale_x_frag = srm_trans_desc->scale_y_frag;
++        scale_y_int = srm_trans_desc->scale_x_int;
++        scale_y_frag = srm_trans_desc->scale_x_frag;
++    } else {
++        in_block_w = srm_trans_desc->in.block_w;
++        in_block_h = srm_trans_desc->in.block_h;
++        scale_x_int = srm_trans_desc->scale_x_int;
++        scale_x_frag = srm_trans_desc->scale_x_frag;
++        scale_y_int = srm_trans_desc->scale_y_int;
++        scale_y_frag = srm_trans_desc->scale_y_frag;
++    }
++    uint32_t w_out = in_block_w * scale_x_int + in_block_w * scale_x_frag / PPA_LL_SRM_SCALING_FRAG_MAX;
+     uint32_t w_divisor = (ppa_out_color_mode == PPA_SRM_COLOR_MODE_ARGB8888 || ppa_out_color_mode == PPA_SRM_COLOR_MODE_RGB888) ? 32 : 64;
+@@ -163,5 +183,5 @@ bool ppa_srm_transaction_on_picked(uint32_t num_chans, const dma2d_trans_channel
+     uint32_t h_mb = (ppa_ll_srm_get_mb_size(platform->hal.dev) == PPA_LL_SRM_MB_SIZE_16_16) ? 16 : 32;
 -    uint32_t h_in_left = srm_trans_desc->in.block_h % h_mb;
--    h_in_left = (h_in_left == 0) ? h_mb : h_in_left;
++    uint32_t h_in_left = in_block_h % h_mb;
+     h_in_left = (h_in_left == 0) ? h_mb : h_in_left;
 -    uint32_t h_left = h_in_left * srm_trans_desc->scale_y_int + h_in_left * srm_trans_desc->scale_y_frag / PPA_LL_SRM_SCALING_FRAG_MAX;
--    const uint32_t dma2d_fifo_depth_bits = 12 * 128;
--    uint32_t out_pixel_depth = color_hal_pixel_format_fourcc_get_bit_depth((esp_color_fourcc_t)ppa_out_color_mode);
--    bool bypass_mb_order = false;
++    uint32_t h_left = h_in_left * scale_y_int + h_in_left * scale_y_frag / PPA_LL_SRM_SCALING_FRAG_MAX;
+     const uint32_t dma2d_fifo_depth_bits = 12 * 128;
+@@ -169,3 +189,3 @@ bool ppa_srm_transaction_on_picked(uint32_t num_chans, const dma2d_trans_channel
+     bool bypass_mb_order = false;
 -    if (((w_out > w_divisor) || (srm_trans_desc->in.block_h > h_mb)) && // will be cut into more than one trans unit
--            ((w_left * h_left * out_pixel_depth) < dma2d_fifo_depth_bits)
--       ) {
--        bypass_mb_order = true;
--    }
--    ppa_ll_srm_bypass_mb_order(platform->hal.dev, bypass_mb_order);
-+    ppa_ll_srm_bypass_mb_order(platform->hal.dev, true);
- 
-     ppa_ll_srm_start(platform->hal.dev);
- 
-     // No need to yield
-     return false;
--- 
-2.34.1
++    if (((w_out > w_divisor) || (in_block_h > h_mb)) && // will be cut into more than one trans unit
+             ((w_left * h_left * out_pixel_depth) < dma2d_fifo_depth_bits)

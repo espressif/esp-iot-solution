@@ -15,6 +15,7 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_psram.h"
 #include "esp_timer.h"
 #include "esp_cache.h"
@@ -26,10 +27,7 @@
 #if SOC_MIPI_DSI_SUPPORTED
 #include "esp_lcd_mipi_dsi.h"
 #endif
-#include "lvgl.h"
-#if LVGL_VERSION_MAJOR >= 9
-#include "lvgl_private.h"
-#endif
+#include "lvgl_port_private.h"
 #include "adapter_internal.h"
 #include "display_bridge.h"
 #include "bridge/common/display_bridge_common.h"
@@ -125,6 +123,20 @@ bool IRAM_ATTR display_manager_notify_frame_done_from_isr(lv_display_t *disp)
     return node->bridge->notify_frame_done_from_isr(node->bridge);
 }
 
+bool IRAM_ATTR display_manager_notify_frame_buf_complete_from_isr(lv_display_t *disp)
+{
+    if (!disp) {
+        return false;
+    }
+
+    esp_lv_adapter_display_node_t *node = display_manager_find_node(disp);
+    if (!node || !node->bridge || !node->bridge->notify_frame_buf_complete_from_isr) {
+        return false;
+    }
+
+    return node->bridge->notify_frame_buf_complete_from_isr(node->bridge);
+}
+
 /* Buffer management */
 #if LVGL_VERSION_MAJOR >= 9
 static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
@@ -135,14 +147,18 @@ static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
                                             esp_lv_adapter_display_render_mode_t mode,
                                             size_t color_size);
 #endif
-static void *display_manager_alloc_draw_buffer(size_t size, bool use_psram);
+static void *display_manager_alloc_draw_buffer(size_t size, bool use_psram, bool dma_capable);
 static bool display_manager_alloc_mono_buffer(esp_lv_adapter_display_runtime_config_t *cfg,
                                               const esp_lv_adapter_display_profile_t *profile);
 static size_t display_manager_ppa_alignment(void);
 #if LVGL_VERSION_MAJOR >= 9
 static size_t display_manager_calc_draw_buf_bytes(const esp_lv_adapter_display_profile_t *profile,
                                                   size_t draw_buf_pixels,
-                                                  lv_color_format_t color_format);
+                                                  lv_color_format_t color_format,
+                                                  esp_lv_adapter_display_render_mode_t mode);
+static bool display_manager_set_buffers_v9(esp_lv_adapter_display_node_t *node,
+                                           lv_display_t *disp,
+                                           esp_lv_adapter_display_render_mode_t mode);
 #endif
 static bool display_manager_rebind_panel_draw_buffers(esp_lv_adapter_display_node_t *node);
 
@@ -167,6 +183,11 @@ static uint8_t display_manager_required_buffer_count(const esp_lv_adapter_displa
 static size_t display_manager_default_buffer_pixels(const esp_lv_adapter_display_runtime_config_t *cfg,
                                                     esp_lv_adapter_display_render_mode_t mode);
 static uint16_t display_manager_effective_buffer_height(const esp_lv_adapter_display_runtime_config_t *cfg);
+
+static bool display_manager_rotation_swaps_axes(const esp_lv_adapter_display_profile_t *profile)
+{
+    return profile->rotation == ESP_LV_ADAPTER_ROTATE_90 || profile->rotation == ESP_LV_ADAPTER_ROTATE_270;
+}
 static void display_manager_configure_te_timing(esp_lv_adapter_display_runtime_config_t *cfg);
 
 /* Internal node management */
@@ -457,6 +478,101 @@ static bool display_manager_is_panel_frame_buffer(const esp_lv_adapter_display_n
     return false;
 }
 
+static const char *display_manager_interface_name(esp_lv_adapter_panel_interface_t interface)
+{
+    switch (interface) {
+    case ESP_LV_ADAPTER_PANEL_IF_MIPI_DSI: return "MIPI_DSI";
+    case ESP_LV_ADAPTER_PANEL_IF_RGB: return "RGB";
+    case ESP_LV_ADAPTER_PANEL_IF_OTHER: return "OTHER";
+    default: return "UNKNOWN";
+    }
+}
+
+static const char *display_manager_tear_mode_name(esp_lv_adapter_tear_avoid_mode_t mode)
+{
+    switch (mode) {
+    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE: return "NONE";
+    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_FULL: return "DOUBLE_FULL";
+    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_FULL: return "TRIPLE_FULL";
+    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_DIRECT: return "DOUBLE_DIRECT";
+    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL: return "TRIPLE_PARTIAL";
+    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC: return "TE_SYNC";
+    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL: return "DOUBLE_PARTIAL";
+    default: return "UNKNOWN";
+    }
+}
+
+static const char *display_manager_buffer_location(const void *buffer)
+{
+    if (!buffer) {
+        return "none";
+    }
+    return esp_ptr_external_ram(buffer) ? "PSRAM" :
+           esp_ptr_internal(buffer) ? "internal" : "other";
+}
+
+esp_err_t display_manager_dump_config(lv_display_t *disp)
+{
+    esp_lv_adapter_display_node_t *node = display_manager_find_node(disp);
+    ESP_RETURN_ON_FALSE(node, ESP_ERR_NOT_FOUND, TAG, "Display not registered");
+    const esp_lv_adapter_display_runtime_config_t *cfg = &node->cfg;
+    const esp_lv_adapter_display_profile_t *profile = &cfg->base.profile;
+#if LVGL_VERSION_MAJOR >= 9
+    unsigned color_bits = lv_color_format_get_bpp(lv_display_get_color_format(disp));
+    const char *render = disp->render_mode == LV_DISPLAY_RENDER_MODE_FULL ? "FULL" :
+                         disp->render_mode == LV_DISPLAY_RENDER_MODE_DIRECT ? "DIRECT" : "PARTIAL";
+    int32_t width = lv_display_get_horizontal_resolution(disp);
+    int32_t height = lv_display_get_vertical_resolution(disp);
+#else
+    unsigned color_bits = LV_COLOR_DEPTH;
+    const char *render = disp->driver->full_refresh ? "FULL" : disp->driver->direct_mode ? "DIRECT" : "PARTIAL";
+    int32_t width = lv_disp_get_hor_res(disp);
+    int32_t height = lv_disp_get_ver_res(disp);
+#endif
+    ESP_LOGI(TAG, "display %p: %s, panel_config=%ux%u, logical=%" PRId32 "x%" PRId32
+             ", rotation=%d, color=%u bpp", disp, display_manager_interface_name(profile->interface),
+             profile->hor_res, profile->ver_res, width, height, profile->rotation, color_bits);
+    ESP_LOGI(TAG, "tear=%s, render=%s, panel_detached=%u, dummy_draw=%u",
+             display_manager_tear_mode_name(cfg->base.tear_avoid_mode), render,
+             cfg->panel_detached, cfg->dummy_draw_enabled);
+    if (cfg->panel_detached) {
+        ESP_LOGI(TAG, "Buffer details unavailable while panel is detached");
+        return ESP_OK;
+    }
+
+    ESP_LOGI(TAG, "bound_panel_fbs=%u, payload_bytes_each=%zu",
+             cfg->frame_buffer_count, cfg->frame_buffer_count ? cfg->frame_buffer_size : 0);
+    for (uint8_t i = 0; i < cfg->frame_buffer_count; ++i) {
+        ESP_LOGI(TAG, "panel_fb[%u]: %p (%s)", i, cfg->frame_buffers[i],
+                 display_manager_buffer_location(cfg->frame_buffers[i]));
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+#if LVGL_VERSION_MAJOR >= 9
+        const lv_draw_buf_t *buffer = i == 0 ? disp->buf_1 : disp->buf_2;
+        if (buffer) {
+            ESP_LOGI(TAG, "lvgl_draw[%u]: %p (%s), capacity_bytes=%" PRIu32
+                     ", stride=%u, panel_shared=%u", i, buffer->data,
+                     display_manager_buffer_location(buffer->data), buffer->data_size,
+                     (unsigned)buffer->header.stride, display_manager_is_panel_frame_buffer(node, buffer->data));
+        }
+#else
+        const lv_disp_draw_buf_t *draw = disp->driver->draw_buf;
+        const void *buffer = i == 0 ? draw->buf1 : draw->buf2;
+        if (buffer) {
+            ESP_LOGI(TAG, "lvgl_draw[%u]: %p (%s), capacity_bytes=%zu, panel_shared=%u",
+                     i, buffer, display_manager_buffer_location(buffer),
+                     (size_t)draw->size * sizeof(lv_color_t), display_manager_is_panel_frame_buffer(node, buffer));
+        }
+#endif
+    }
+    if (cfg->base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC &&
+            cfg->base.te_sync.pipeline == ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL) {
+        ESP_LOGI(TAG, "TE async staging: %p (%s)", cfg->draw_buf_secondary,
+                 display_manager_buffer_location(cfg->draw_buf_secondary));
+    }
+    return ESP_OK;
+}
+
 /**
  * @brief Free draw buffers if they were allocated by display manager
  *
@@ -577,18 +693,17 @@ static esp_err_t display_manager_redirect_dummy_draw_buffer(esp_lv_adapter_displ
     }
 
     if (!cfg->dummy_draw_buf_primary) {
-        size_t draw_buf_pixels = cfg->base.profile.hor_res ? cfg->base.profile.hor_res : 1;
 #if LVGL_VERSION_MAJOR >= 9
         lv_color_format_t color_format = lv_display_get_color_format(node->lv_disp);
-        size_t draw_buf_bytes = display_manager_calc_draw_buf_bytes(&cfg->base.profile,
-                                                                    draw_buf_pixels,
-                                                                    color_format);
+        size_t draw_buf_pixels = lv_display_get_horizontal_resolution(node->lv_disp);
+        size_t draw_buf_bytes = lv_draw_buf_width_to_stride(draw_buf_pixels, color_format);
 #else
+        size_t draw_buf_pixels = lv_disp_get_hor_res(node->lv_disp);
         size_t draw_buf_bytes = draw_buf_pixels * sizeof(lv_color_t);
 #endif
         ESP_RETURN_ON_FALSE(draw_buf_bytes > 0, ESP_ERR_INVALID_STATE, TAG, "Dummy draw buffer size invalid");
 
-        void *buf = display_manager_alloc_draw_buffer(draw_buf_bytes, cfg->base.profile.use_psram);
+        void *buf = display_manager_alloc_draw_buffer(draw_buf_bytes, cfg->base.profile.use_psram, false);
         ESP_RETURN_ON_FALSE(buf, ESP_ERR_NO_MEM, TAG, "Failed to allocate dummy draw buffer");
 
         memset(buf, 0, draw_buf_bytes);
@@ -708,6 +823,12 @@ static void display_manager_destroy_node(esp_lv_adapter_display_node_t *node)
     if (node->lv_disp) {
         lv_disp_remove(node->lv_disp);
         node->lv_disp = NULL;
+    }
+    /* LVGL v8 removes the display but leaves its driver-owned draw context. */
+    if (node->disp_drv.draw_ctx) {
+        node->disp_drv.draw_ctx_deinit(&node->disp_drv, node->disp_drv.draw_ctx);
+        lv_mem_free(node->disp_drv.draw_ctx);
+        node->disp_drv.draw_ctx = NULL;
     }
 #endif
 
@@ -879,12 +1000,19 @@ static bool display_manager_init_node(esp_lv_adapter_display_node_t *node)
         return false;
     }
 
+    const bool async_te_rotation = pub->tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC &&
+                                   pub->te_sync.pipeline == ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL;
     if ((pub->tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE ||
             pub->tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC) &&
             pub->profile.rotation != ESP_LV_ADAPTER_ROTATE_0 &&
             pub->profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER &&
-            pub->profile.mono_layout == ESP_LV_ADAPTER_MONO_LAYOUT_NONE) {
+            pub->profile.mono_layout == ESP_LV_ADAPTER_MONO_LAYOUT_NONE &&
+            !async_te_rotation) {
         ESP_LOGW(TAG, "SPI rotation is not handled by adapter; use esp_lcd_panel_swap_xy/esp_lcd_panel_mirror in panel init");
+    }
+
+    if (async_te_rotation && pub->profile.rotation != ESP_LV_ADAPTER_ROTATE_0) {
+        ESP_LOGI(TAG, "Async TE software rotation enabled: %d degrees", pub->profile.rotation);
     }
 
     if (pub->tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC) {
@@ -900,13 +1028,13 @@ static bool display_manager_init_node(esp_lv_adapter_display_node_t *node)
         }
     }
 
+    const bool swap_axes = display_manager_rotation_swaps_axes(&pub->profile);
+    const uint16_t hor_res = swap_axes ? pub->profile.ver_res : pub->profile.hor_res;
+    const uint16_t ver_res = swap_axes ? pub->profile.hor_res : pub->profile.ver_res;
 #if LVGL_VERSION_MAJOR >= 9
-    lv_display_t *disp = lv_display_create(
-                             (pub->profile.rotation == ESP_LV_ADAPTER_ROTATE_90 ||
-                              pub->profile.rotation == ESP_LV_ADAPTER_ROTATE_270) ? pub->profile.ver_res : pub->profile.hor_res,
-                             (pub->profile.rotation == ESP_LV_ADAPTER_ROTATE_90 ||
-                              pub->profile.rotation == ESP_LV_ADAPTER_ROTATE_270) ? pub->profile.hor_res : pub->profile.ver_res);
+    lv_display_t *disp = lv_display_create(hor_res, ver_res);
     if (!disp) {
+        ESP_LOGE(TAG, "LVGL display creation failed");
         return false;
     }
 
@@ -941,15 +1069,10 @@ static bool display_manager_init_node(esp_lv_adapter_display_node_t *node)
         return false;
     }
 
-    size_t buf_bytes = display_manager_calc_draw_buf_bytes(&pub->profile, cfg->draw_buf_pixels, color_format);
-
-    lv_display_set_buffers(disp,
-                           cfg->draw_buf_primary,
-                           cfg->draw_buf_secondary,
-                           buf_bytes,
-                           render_mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_FULL ? LV_DISPLAY_RENDER_MODE_FULL :
-                           render_mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_DIRECT ? LV_DISPLAY_RENDER_MODE_DIRECT :
-                           LV_DISPLAY_RENDER_MODE_PARTIAL);
+    if (!display_manager_set_buffers_v9(node, disp, render_mode)) {
+        lv_display_delete(disp);
+        return false;
+    }
 
     node->lv_disp = disp;
     cfg->lv_disp = disp;
@@ -990,11 +1113,6 @@ static bool display_manager_init_node(esp_lv_adapter_display_node_t *node)
     }
 #endif
 #else /* LVGL v8 */
-    lv_coord_t hor_res = (pub->profile.rotation == ESP_LV_ADAPTER_ROTATE_90 ||
-                          pub->profile.rotation == ESP_LV_ADAPTER_ROTATE_270) ? pub->profile.ver_res : pub->profile.hor_res;
-    lv_coord_t ver_res = (pub->profile.rotation == ESP_LV_ADAPTER_ROTATE_90 ||
-                          pub->profile.rotation == ESP_LV_ADAPTER_ROTATE_270) ? pub->profile.hor_res : pub->profile.ver_res;
-
     if (mono_enabled) {
         if (pub->profile.interface != ESP_LV_ADAPTER_PANEL_IF_OTHER) {
             ESP_LOGE(TAG, "monochrome requires panel interface OTHER");
@@ -1020,9 +1138,12 @@ static bool display_manager_init_node(esp_lv_adapter_display_node_t *node)
         return false;
     }
 
+    lv_color_t *lvgl_secondary = (pub->tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC &&
+                                  pub->te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL) ?
+                                 NULL : (lv_color_t *)cfg->draw_buf_secondary;
     lv_disp_draw_buf_init(&node->draw_buf,
                           (lv_color_t *)cfg->draw_buf_primary,
-                          (lv_color_t *)cfg->draw_buf_secondary,
+                          lvgl_secondary,
                           cfg->draw_buf_pixels);
 
     lv_disp_drv_init(&node->disp_drv);
@@ -1038,39 +1159,32 @@ static bool display_manager_init_node(esp_lv_adapter_display_node_t *node)
         node->disp_drv.direct_mode = 1;
     }
 
+    /* LVGL creates the draw context during registration, so install its PPA
+     * callbacks before registering the driver. */
+#if CONFIG_SOC_PPA_SUPPORTED
+    if (pub->profile.enable_ppa_accel) {
+        lvgl_port_ppa_v8_init(&node->disp_drv);
+    }
+#endif
+
     lv_disp_t *disp = lv_disp_drv_register(&node->disp_drv);
     if (!disp) {
+        ESP_LOGE(TAG, "LVGL display registration failed");
         return false;
     }
 
     node->lv_disp = disp;
     cfg->lv_disp = disp;
     if (mono_enabled && !display_manager_alloc_mono_buffer(cfg, &pub->profile)) {
-        display_manager_free_draw_buffers(node);
-        lv_disp_remove(disp);
-        node->lv_disp = NULL;
         return false;
     }
     if (node->bridge && node->bridge->set_dummy_draw) {
         node->bridge->set_dummy_draw(node->bridge, node->cfg.dummy_draw_enabled);
     }
 
-#if CONFIG_SOC_PPA_SUPPORTED
-    if (pub->profile.enable_ppa_accel) {
-        /* PPA acceleration assumes draw unit count is forced to 1 via configuration. */
-        lvgl_port_ppa_v8_init(&node->disp_drv);
-#if defined(LV_DRAW_SW_DRAW_UNIT_CNT) && (LV_DRAW_SW_DRAW_UNIT_CNT > 1)
-        ESP_LOGW(TAG, "PPA acceleration requires LV_DRAW_SW_DRAW_UNIT_CNT == 1 (current=%d)",
-                 LV_DRAW_SW_DRAW_UNIT_CNT);
-#endif
-    }
-#endif
-
     /* Create display bridge for LVGL v8 */
     esp_lv_adapter_display_bridge_t *bridge = esp_lv_adapter_display_bridge_v8_create(cfg);
     if (!bridge) {
-        lv_disp_remove(disp);
-        node->lv_disp = NULL;
         return false;
     }
 
@@ -1129,8 +1243,11 @@ static size_t display_manager_ppa_alignment(void)
 /**
  * @brief Allocate a draw buffer with optional PPA alignment
  */
-static void *display_manager_alloc_draw_buffer(size_t size, bool use_psram)
+static void *display_manager_alloc_draw_buffer(size_t size, bool use_psram, bool dma_capable)
 {
+#if !SOC_PSRAM_DMA_CAPABLE
+    (void)dma_capable;
+#endif
     const bool enc_active = display_bridge_flash_encryption_active();
     size_t align = display_manager_ppa_alignment();
     size_t alloc_size = size;
@@ -1142,7 +1259,11 @@ static void *display_manager_alloc_draw_buffer(size_t size, bool use_psram)
         }
         alloc_size = display_manager_align_up(size, align);
 #if CONFIG_SPIRAM_ENC_EXEMPT
-        void *buf = heap_caps_aligned_alloc(align, alloc_size, MALLOC_CAP_SPIRAM_NO_ENC);
+        uint32_t caps = MALLOC_CAP_SPIRAM_NO_ENC;
+#if SOC_PSRAM_DMA_CAPABLE
+        caps |= dma_capable ? MALLOC_CAP_DMA : 0;
+#endif
+        void *buf = heap_caps_aligned_alloc(align, alloc_size, caps);
         if (buf && esp_psram_ptr_is_no_enc(buf)) {
             return buf;
         }
@@ -1152,19 +1273,25 @@ static void *display_manager_alloc_draw_buffer(size_t size, bool use_psram)
 #endif
     }
 
-    const uint32_t caps = use_psram ? MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT : MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    uint32_t caps = use_psram ? MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT : MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+#if SOC_PSRAM_DMA_CAPABLE
+    caps |= dma_capable ? MALLOC_CAP_DMA : 0;
+#endif
 
+    void *buf = NULL;
     if (align > 0) {
-        void *buf = heap_caps_aligned_alloc(align, alloc_size, caps);
-        if (buf) {
-            return buf;
-        }
-        if (use_psram && enc_active) {
-            return NULL;
-        }
+        buf = heap_caps_aligned_alloc(align, alloc_size, caps);
     }
-
-    return heap_caps_malloc(size, caps);
+    /* Encrypted PSRAM must not fall back after an aligned allocation fails. */
+    if (!buf && (align == 0 || !use_psram || !enc_active)) {
+        buf = heap_caps_malloc(size, caps);
+    }
+    if (!buf) {
+        ESP_LOGE(TAG, "Draw buffer allocation failed: bytes=%zu, alignment=%zu, memory=%s, "
+                 "caps=0x%" PRIx32 ", largest_free=%zu", alloc_size, align,
+                 use_psram ? "PSRAM" : "internal", caps, heap_caps_get_largest_free_block(caps));
+    }
+    return buf;
 }
 
 static size_t display_manager_i1_stride_bytes(uint16_t hor_res)
@@ -1205,7 +1332,7 @@ static bool display_manager_alloc_mono_buffer(esp_lv_adapter_display_runtime_con
     size_t mono_bytes = display_manager_i1_buffer_bytes(profile->hor_res,
                                                         profile->ver_res,
                                                         false);
-    cfg->mono_buf = display_manager_alloc_draw_buffer(mono_bytes, profile->use_psram);
+    cfg->mono_buf = display_manager_alloc_draw_buffer(mono_bytes, profile->use_psram, false);
     if (!cfg->mono_buf) {
         ESP_LOGE(TAG, "alloc monochrome buffer %zu bytes failed", mono_bytes);
         return false;
@@ -1289,10 +1416,10 @@ static bool display_manager_rebind_panel_draw_buffers(esp_lv_adapter_display_nod
  * - All modes: allocate pipeline elements, populate empty_list, set disp_fb/draw_fb
  *
  * @param node     Display node (must have frame_buffers populated)
- * @param color_size Bytes per pixel
+ * @param partial_stride Bytes per logical draw row in partial mode
  * @return true on success, false on failure
  */
-static bool display_manager_setup_tear_buffers(esp_lv_adapter_display_node_t *node, size_t color_size)
+static bool display_manager_setup_tear_buffers(esp_lv_adapter_display_node_t *node, size_t partial_stride)
 {
     esp_lv_adapter_display_runtime_config_t *cfg = &node->cfg;
     esp_lv_adapter_display_config_t *pub = &cfg->base;
@@ -1304,7 +1431,7 @@ static bool display_manager_setup_tear_buffers(esp_lv_adapter_display_node_t *no
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_FULL: {
         size_t full_pixels = (size_t)profile->hor_res * profile->ver_res;
         if (!display_manager_use_panel_buffers(node, full_pixels, 1, 0)) {
-            ESP_LOGW(TAG, "tear mode %d: panel buffers unavailable", mode);
+            ESP_LOGW(TAG, "tear mode %s: panel buffers unavailable", display_manager_tear_mode_name(mode));
             return false;
         }
         break;
@@ -1312,7 +1439,7 @@ static bool display_manager_setup_tear_buffers(esp_lv_adapter_display_node_t *no
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_FULL: {
         size_t full_pixels = (size_t)profile->hor_res * profile->ver_res;
         if (!display_manager_use_panel_buffers(node, full_pixels, 1, 2)) {
-            ESP_LOGW(TAG, "tear mode %d: panel buffers unavailable", mode);
+            ESP_LOGW(TAG, "tear mode %s: panel buffers unavailable", display_manager_tear_mode_name(mode));
             return false;
         }
         break;
@@ -1324,10 +1451,13 @@ static bool display_manager_setup_tear_buffers(esp_lv_adapter_display_node_t *no
             ESP_LOGW(TAG, "%d frames needed, but only %d available", needed, cfg->frame_buffer_count);
             return false;
         }
-        cfg->draw_buf_pixels = (size_t)profile->hor_res * profile->buffer_height;
-        void *buf = display_manager_alloc_draw_buffer(cfg->draw_buf_pixels * color_size, false);
+        uint16_t effective_height = display_manager_effective_buffer_height(cfg);
+        uint16_t width = display_manager_rotation_swaps_axes(profile) ? profile->ver_res : profile->hor_res;
+        cfg->draw_buf_pixels = (size_t)width * effective_height;
+        size_t buf_bytes = partial_stride * effective_height;
+        void *buf = display_manager_alloc_draw_buffer(buf_bytes, false, false);
         if (!buf) {
-            ESP_LOGE(TAG, "alloc partial draw buffer %zu bytes failed", cfg->draw_buf_pixels * color_size);
+            ESP_LOGE(TAG, "alloc partial draw buffer %zu bytes failed", buf_bytes);
             return false;
         }
         cfg->draw_buf_primary = buf;
@@ -1344,9 +1474,59 @@ static bool display_manager_setup_tear_buffers(esp_lv_adapter_display_node_t *no
 }
 
 #if LVGL_VERSION_MAJOR >= 9
+static bool display_manager_set_buffers_v9(esp_lv_adapter_display_node_t *node,
+                                           lv_display_t *disp,
+                                           esp_lv_adapter_display_render_mode_t mode)
+{
+    esp_lv_adapter_display_runtime_config_t *cfg = &node->cfg;
+    lv_color_format_t color_format = lv_display_get_color_format(disp);
+    size_t buf_bytes = display_manager_calc_draw_buf_bytes(&cfg->base.profile,
+                                                           cfg->draw_buf_pixels,
+                                                           color_format, mode);
+    lv_display_render_mode_t lv_mode = mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_FULL ? LV_DISPLAY_RENDER_MODE_FULL :
+                                       mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_DIRECT ? LV_DISPLAY_RENDER_MODE_DIRECT :
+                                       LV_DISPLAY_RENDER_MODE_PARTIAL;
+    void *secondary = (cfg->base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC &&
+                       cfg->base.te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL) ?
+                      NULL : cfg->draw_buf_secondary;
+
+    /* Panel framebuffers are packed, including the buffer used as a rotation source. */
+    if (lv_mode != LV_DISPLAY_RENDER_MODE_PARTIAL &&
+            display_manager_is_panel_frame_buffer(node, cfg->draw_buf_primary)) {
+        uint32_t width = lv_display_get_horizontal_resolution(disp);
+        uint32_t stride = width * lv_color_format_get_size(color_format);
+#if LV_VERSION_CHECK(9, 3, 0)
+        lv_display_set_buffers_with_stride(disp, cfg->draw_buf_primary, secondary,
+                                           buf_bytes, stride, lv_mode);
+#elif LV_VERSION_CHECK(9, 2, 0)
+        /* LVGL 9.2 preserves an explicit stride, but has no raw-buffer helper yet. */
+        if (lv_draw_buf_init(&disp->_static_buf1, width, lv_display_get_vertical_resolution(disp),
+                             color_format, stride, cfg->draw_buf_primary, buf_bytes) != LV_RESULT_OK ||
+                (secondary && lv_draw_buf_init(&disp->_static_buf2, width, lv_display_get_vertical_resolution(disp),
+                                               color_format, stride, secondary, buf_bytes) != LV_RESULT_OK)) {
+            ESP_LOGE(TAG, "Failed to initialize packed draw buffers");
+            return false;
+        }
+        lv_display_set_draw_buffers(disp, &disp->_static_buf1, secondary ? &disp->_static_buf2 : NULL);
+        lv_display_set_render_mode(disp, lv_mode);
+#else
+        /* LVGL 9.0/9.1 recomputes the stride while rendering FULL/DIRECT buffers. */
+        if (stride != lv_draw_buf_width_to_stride(width, color_format)) {
+            ESP_LOGE(TAG, "Packed panel buffers with stride padding require LVGL >= 9.2");
+            return false;
+        }
+        lv_display_set_buffers(disp, cfg->draw_buf_primary, secondary, buf_bytes, lv_mode);
+#endif
+    } else {
+        lv_display_set_buffers(disp, cfg->draw_buf_primary, secondary, buf_bytes, lv_mode);
+    }
+    return true;
+}
+
 static size_t display_manager_calc_draw_buf_bytes(const esp_lv_adapter_display_profile_t *profile,
                                                   size_t draw_buf_pixels,
-                                                  lv_color_format_t color_format)
+                                                  lv_color_format_t color_format,
+                                                  esp_lv_adapter_display_render_mode_t mode)
 {
     if (color_format == LV_COLOR_FORMAT_I1) {
         size_t height = 0;
@@ -1361,6 +1541,11 @@ static size_t display_manager_calc_draw_buf_bytes(const esp_lv_adapter_display_p
             height = profile->ver_res;
         }
         return display_manager_i1_buffer_bytes(profile->hor_res, (uint16_t)height, true);
+    }
+
+    if (mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_PARTIAL) {
+        uint16_t width = display_manager_rotation_swaps_axes(profile) ? profile->ver_res : profile->hor_res;
+        return lv_draw_buf_width_to_stride(width, color_format) * (draw_buf_pixels / width);
     }
 
     size_t bpp = lv_color_format_get_bpp(color_format);
@@ -1392,17 +1577,18 @@ static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
         have_panel_fb = display_manager_fetch_panel_frame_buffers(node, required_frames, color_size);
     }
 
-    /* Tear-avoidance modes: unified buffer + pipeline setup */
-    if (have_panel_fb && pub->tear_avoid_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE &&
+    /* Scanout tear avoidance cannot fall back to an uninitialized pipeline. */
+    if ((profile->interface == ESP_LV_ADAPTER_PANEL_IF_RGB ||
+            profile->interface == ESP_LV_ADAPTER_PANEL_IF_MIPI_DSI) &&
+            pub->tear_avoid_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE &&
             pub->tear_avoid_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC) {
-        if (display_manager_setup_tear_buffers(node, color_size)) {
+        uint16_t width = display_manager_rotation_swaps_axes(profile) ? profile->ver_res : profile->hor_res;
+        if (have_panel_fb && display_manager_setup_tear_buffers(node, lv_draw_buf_width_to_stride(width, color_format))) {
             return true;
         }
-        /* Reset any state setup_tear_buffers might have partially set */
-        cfg->draw_buf_pixels = 0;
-        cfg->draw_buf_primary = NULL;
-        cfg->draw_buf_secondary = NULL;
-        ESP_LOGW(TAG, "tear mode %d setup failed, falling back to allocated buffers", pub->tear_avoid_mode);
+        ESP_LOGE(TAG, "panel framebuffer setup failed for tear mode %s",
+                 display_manager_tear_mode_name(pub->tear_avoid_mode));
+        return false;
     }
 
     /* Allocate buffers manually */
@@ -1418,7 +1604,7 @@ static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
         cfg->draw_buf_pixels = display_manager_default_buffer_pixels(cfg, mode);
     }
 
-    size_t buf_bytes = display_manager_calc_draw_buf_bytes(profile, cfg->draw_buf_pixels, color_format);
+    size_t buf_bytes = display_manager_calc_draw_buf_bytes(profile, cfg->draw_buf_pixels, color_format, mode);
     if (!buf_bytes) {
         ESP_LOGE(TAG, "draw buffer size invalid (pixels=%zu format=%d)", cfg->draw_buf_pixels, (int)color_format);
         return false;
@@ -1428,7 +1614,7 @@ static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
     bool use_psram = profile->use_psram;
 
     if (!cfg->draw_buf_primary) {
-        void *buf = display_manager_alloc_draw_buffer(buf_bytes, use_psram);
+        void *buf = display_manager_alloc_draw_buffer(buf_bytes, use_psram, false);
         if (!buf) {
             ESP_LOGE(TAG, "alloc primary buffer %zu bytes failed", buf_bytes);
             return false;
@@ -1437,7 +1623,9 @@ static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
     }
 
     if (need_secondary && !cfg->draw_buf_secondary) {
-        void *buf = display_manager_alloc_draw_buffer(buf_bytes, use_psram);
+        const bool dma_shadow = pub->tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC &&
+                                pub->te_sync.pipeline == ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL;
+        void *buf = display_manager_alloc_draw_buffer(buf_bytes, use_psram, dma_shadow);
         if (!buf) {
             ESP_LOGE(TAG, "alloc secondary buffer %zu bytes failed", buf_bytes);
             cfg->draw_buf_secondary = NULL;
@@ -1479,18 +1667,18 @@ static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
         have_panel_fb = display_manager_fetch_panel_frame_buffers(node, required_frames, color_size);
     }
 
-    /* Tear-avoidance modes: unified buffer + pipeline setup */
-    if (have_panel_fb && pub->tear_avoid_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE &&
+    /* Scanout tear avoidance cannot fall back to an uninitialized pipeline. */
+    if ((profile->interface == ESP_LV_ADAPTER_PANEL_IF_RGB ||
+            profile->interface == ESP_LV_ADAPTER_PANEL_IF_MIPI_DSI) &&
+            pub->tear_avoid_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE &&
             pub->tear_avoid_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC) {
-        if (display_manager_setup_tear_buffers(node, color_size)) {
+        uint16_t width = display_manager_rotation_swaps_axes(profile) ? profile->ver_res : profile->hor_res;
+        if (have_panel_fb && display_manager_setup_tear_buffers(node, (size_t)width * color_size)) {
             return true;
         }
-        /* Reset any state setup_tear_buffers might have partially set */
-        cfg->draw_buf_pixels = 0;
-        cfg->draw_buf_primary = NULL;
-        cfg->draw_buf_secondary = NULL;
-        ESP_LOGW(TAG, "tear mode %d setup failed, falling back to allocated buffers", pub->tear_avoid_mode);
-
+        ESP_LOGE(TAG, "panel framebuffer setup failed for tear mode %s",
+                 display_manager_tear_mode_name(pub->tear_avoid_mode));
+        return false;
     }
 
     /* Allocate buffers manually */
@@ -1517,7 +1705,7 @@ static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
     bool use_psram = profile->use_psram;
 
     if (!cfg->draw_buf_primary) {
-        void *buf = display_manager_alloc_draw_buffer(buf_bytes, use_psram);
+        void *buf = display_manager_alloc_draw_buffer(buf_bytes, use_psram, false);
         if (!buf) {
             ESP_LOGE(TAG, "alloc primary buffer %zu bytes failed", buf_bytes);
             return false;
@@ -1526,7 +1714,9 @@ static bool display_manager_prepare_buffers(esp_lv_adapter_display_node_t *node,
     }
 
     if (need_secondary && !cfg->draw_buf_secondary) {
-        void *buf = display_manager_alloc_draw_buffer(buf_bytes, use_psram);
+        const bool dma_shadow = pub->tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC &&
+                                pub->te_sync.pipeline == ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL;
+        void *buf = display_manager_alloc_draw_buffer(buf_bytes, use_psram, dma_shadow);
         if (!buf) {
             ESP_LOGE(TAG, "alloc secondary buffer %zu bytes failed", buf_bytes);
             cfg->draw_buf_secondary = NULL;
@@ -1601,7 +1791,8 @@ static bool display_manager_fetch_panel_frame_buffers(esp_lv_adapter_display_nod
     }
 
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "panel frame buffer request failed (err=%d, required=%u)", err, required);
+        ESP_LOGW(TAG, "%s panel frame buffer request failed: %s; requested=%u, check panel num_fbs",
+                 display_manager_interface_name(panel_if), esp_err_to_name(err), required);
         return false;
     }
 
@@ -1629,7 +1820,7 @@ static uint8_t display_manager_required_buffer_count(const esp_lv_adapter_displa
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_DIRECT:
         return 2;
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC:
-        return 1;  /* Single buffer for strict TE synchronization */
+        return cfg->base.te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL ? 2 : 1;
     default:
         break;
     }
@@ -1650,10 +1841,14 @@ static uint8_t display_manager_required_buffer_count(const esp_lv_adapter_displa
 uint8_t display_manager_required_frame_buffer_count(esp_lv_adapter_tear_avoid_mode_t tear_avoid_mode,
                                                     esp_lv_adapter_rotation_t rotation)
 {
-    /* Rotation 90° or 270° always requires 3 buffers for rotation processing.
+    if (tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC) {
+        return 1;
+    }
+
+    /* Any non-zero rotation requires 3 buffers for rotation processing.
      * DOUBLE_PARTIAL has its own drawing buffers and is out of scope here.
      */
-    if ((rotation == ESP_LV_ADAPTER_ROTATE_90 || rotation == ESP_LV_ADAPTER_ROTATE_270)
+    if (rotation != ESP_LV_ADAPTER_ROTATE_0
             && tear_avoid_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL) {
         return 3;
     }
@@ -1668,7 +1863,6 @@ uint8_t display_manager_required_frame_buffer_count(esp_lv_adapter_tear_avoid_mo
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL:
         return 2;
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE:
-    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC:
         /* Return 1 for RGB/MIPI DSI hardware minimum requirement */
         return 1;
     default:
@@ -1685,13 +1879,15 @@ static size_t display_manager_default_buffer_pixels(const esp_lv_adapter_display
     const esp_lv_adapter_display_profile_t *profile = &cfg->base.profile;
 
     size_t full_pixels = (size_t)profile->hor_res * profile->ver_res;
-    if (mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_FULL) {
+    if (mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_FULL ||
+            mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_DIRECT) {
         return full_pixels;
     }
 
     uint16_t effective_height = display_manager_effective_buffer_height(cfg);
 
-    size_t line_pixels = (size_t)profile->hor_res * effective_height;
+    uint16_t width = display_manager_rotation_swaps_axes(profile) ? profile->ver_res : profile->hor_res;
+    size_t line_pixels = (size_t)width * effective_height;
     if (!line_pixels) {
         line_pixels = full_pixels ? full_pixels : 1;
     }
@@ -1709,12 +1905,13 @@ static uint16_t display_manager_effective_buffer_height(const esp_lv_adapter_dis
 
     const esp_lv_adapter_display_profile_t *profile = &cfg->base.profile;
 
+    uint16_t logical_height = display_manager_rotation_swaps_axes(profile) ? profile->hor_res : profile->ver_res;
     uint16_t height = profile->buffer_height;
-    if (!height || height > profile->ver_res) {
+    if (!height || height > logical_height) {
         /* Default to 10% of screen height for reasonable memory/performance balance */
-        height = profile->ver_res / DEFAULT_BUFFER_HEIGHT_DIVISOR;
+        height = logical_height / DEFAULT_BUFFER_HEIGHT_DIVISOR;
         if (!height) {
-            height = profile->ver_res ? profile->ver_res : MINIMUM_BUFFER_HEIGHT;
+            height = logical_height ? logical_height : MINIMUM_BUFFER_HEIGHT;
         }
     }
     return height;
@@ -1727,6 +1924,10 @@ static void display_manager_configure_te_timing(esp_lv_adapter_display_runtime_c
     }
 
     esp_lv_adapter_te_sync_config_t *te_cfg = &cfg->base.te_sync;
+
+    if (te_cfg->bounce_buffer_enabled && !te_cfg->bounce_buffer_rows) {
+        te_cfg->bounce_buffer_rows = ESP_LV_ADAPTER_TE_BOUNCE_BUFFER_ROWS_DEFAULT;
+    }
 
     cfg->te_intr_type = GPIO_INTR_DISABLE;
     cfg->te_prefer_refresh_end = false;
@@ -1807,6 +2008,23 @@ static bool display_manager_validate_tearing_mode(const esp_lv_adapter_display_c
     bool te_gpio_enabled = esp_lv_adapter_te_sync_is_enabled(&cfg->te_sync);
     bool mono_enabled = (cfg->profile.mono_layout != ESP_LV_ADAPTER_MONO_LAYOUT_NONE);
 
+    if (cfg->te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL &&
+            cfg->te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL) {
+        ESP_LOGE(TAG, "invalid TE pipeline %d", cfg->te_sync.pipeline);
+        return false;
+    }
+
+    if (cfg->te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL &&
+            mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC) {
+        ESP_LOGE(TAG, "asynchronous TE pipeline requires TE_SYNC mode");
+        return false;
+    }
+
+    if (cfg->te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL && mono_enabled) {
+        ESP_LOGE(TAG, "asynchronous TE pipeline does not support monochrome displays");
+        return false;
+    }
+
     if (mono_enabled) {
         if (cfg->profile.interface != ESP_LV_ADAPTER_PANEL_IF_OTHER) {
             ESP_LOGE(TAG, "monochrome requires panel interface OTHER");
@@ -1830,7 +2048,8 @@ static bool display_manager_validate_tearing_mode(const esp_lv_adapter_display_c
                 mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL) {
             return true;
         }
-        ESP_LOGE(TAG, "tear mode %d unsupported on panel interface %d", mode, cfg->profile.interface);
+        ESP_LOGE(TAG, "tear mode %s unsupported on %s; use a framebuffer mode or NONE",
+                 display_manager_tear_mode_name(mode), display_manager_interface_name(cfg->profile.interface));
         return false;
     case ESP_LV_ADAPTER_PANEL_IF_OTHER:
     default:
@@ -1844,7 +2063,8 @@ static bool display_manager_validate_tearing_mode(const esp_lv_adapter_display_c
             }
             return true;
         }
-        ESP_LOGE(TAG, "tear mode %d unsupported on panel interface %d", mode, cfg->profile.interface);
+        ESP_LOGE(TAG, "tear mode %s unsupported on %s; use NONE or TE_SYNC",
+                 display_manager_tear_mode_name(mode), display_manager_interface_name(cfg->profile.interface));
         return false;
     }
 }
@@ -1857,8 +2077,10 @@ static esp_lv_adapter_display_render_mode_t display_manager_pick_render_mode(con
     switch (cfg->base.tear_avoid_mode) {
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_FULL:
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_FULL:
-    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC:
         return ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_FULL;
+    case ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC:
+        return cfg->base.te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL ?
+               ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_DIRECT : ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_FULL;
     case ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_DIRECT:
         return ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_DIRECT;
     default:
@@ -1926,7 +2148,7 @@ esp_err_t display_manager_wait_flush_done(lv_display_t *disp, int32_t timeout_ms
     int64_t start_time = esp_timer_get_time();
     int64_t timeout_us = (timeout_ms < 0) ? INT64_MAX : ((int64_t)timeout_ms * 1000);
 
-    while (disp->rendering_in_progress) {
+    while (disp->rendering_in_progress || disp->flushing) {
         vTaskDelay(pdMS_TO_TICKS(1));
 
         if (esp_timer_get_time() - start_time > timeout_us) {
@@ -1952,11 +2174,31 @@ esp_err_t display_manager_wait_flush_done(lv_display_t *disp, int32_t timeout_ms
     }
 #endif
 
+    esp_err_t te_ret = esp_lv_adapter_te_sync_wait_idle(node->cfg.te_ctx, timeout_ms);
+    if (te_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Timeout waiting for asynchronous TE transfer completion");
+        return te_ret;
+    }
+
+    ESP_RETURN_ON_ERROR(display_manager_wait_dummy_draw_done(disp, timeout_ms), TAG,
+                        "Timeout waiting for dummy draw transfer completion");
+
     /* Additional safety: wait one more frame for any hardware operations */
     vTaskDelay(pdMS_TO_TICKS(20));
 
     ESP_LOGD(TAG, "Flush completion confirmed");
     return ESP_OK;
+}
+
+esp_err_t display_manager_wait_dummy_draw_done(lv_display_t *disp, int32_t timeout_ms)
+{
+    ESP_RETURN_ON_FALSE(disp, ESP_ERR_INVALID_ARG, TAG, "Invalid display handle");
+    esp_lv_adapter_display_node_t *node = display_manager_find_node(disp);
+    ESP_RETURN_ON_FALSE(node, ESP_ERR_NOT_FOUND, TAG, "Display not found");
+    if (!node->bridge || !node->bridge->wait_dummy_draw_done) {
+        return ESP_OK;
+    }
+    return node->bridge->wait_dummy_draw_done(node->bridge, timeout_ms);
 }
 
 /**
@@ -2036,27 +2278,15 @@ esp_err_t display_manager_rebind_draw_buffers(lv_display_t *disp)
 
 #if LVGL_VERSION_MAJOR >= 9
     esp_lv_adapter_display_render_mode_t render_mode = display_manager_pick_render_mode(cfg);
-    lv_color_format_t color_format = lv_display_get_color_format(disp);
-    size_t buf_bytes = display_manager_calc_draw_buf_bytes(&cfg->base.profile,
-                                                           cfg->draw_buf_pixels,
-                                                           color_format);
-
-    lv_display_render_mode_t lv_mode = LV_DISPLAY_RENDER_MODE_PARTIAL;
-    if (render_mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_FULL) {
-        lv_mode = LV_DISPLAY_RENDER_MODE_FULL;
-    } else if (render_mode == ESP_LV_ADAPTER_DISPLAY_RENDER_MODE_DIRECT) {
-        lv_mode = LV_DISPLAY_RENDER_MODE_DIRECT;
-    }
-
-    lv_display_set_buffers(disp,
-                           cfg->draw_buf_primary,
-                           cfg->draw_buf_secondary,
-                           buf_bytes,
-                           lv_mode);
+    ESP_RETURN_ON_FALSE(display_manager_set_buffers_v9(node, disp, render_mode),
+                        ESP_ERR_NOT_SUPPORTED, TAG, "Failed to bind LVGL draw buffers");
 #else
+    lv_color_t *lvgl_secondary = (cfg->base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC &&
+                                  cfg->base.te_sync.pipeline != ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL) ?
+                                 NULL : (lv_color_t *)cfg->draw_buf_secondary;
     lv_disp_draw_buf_init(&node->draw_buf,
                           (lv_color_t *)cfg->draw_buf_primary,
-                          (lv_color_t *)cfg->draw_buf_secondary,
+                          lvgl_secondary,
                           cfg->draw_buf_pixels);
     /* Restore the render-mode flags redirect may have cleared (active driver). */
     esp_lv_adapter_display_render_mode_t render_mode = display_manager_pick_render_mode(cfg);

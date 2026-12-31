@@ -15,13 +15,27 @@ jobs:
       - name: Copy common components to examples
         run: |
           mkdir -p examples/display/gui/lvgl_common_demo/components/
-          cp -r examples/display/gui/common/hw_init examples/display/gui/lvgl_common_demo/components/
+          cp -r examples/display/gui/common/hw_init examples/display/gui/common/example_lvgl_init examples/display/gui/lvgl_common_demo/components/
           mkdir -p examples/display/gui/lvgl_decode_image/components/
-          cp -r examples/display/gui/common/hw_init examples/display/gui/lvgl_decode_image/components/
+          cp -r examples/display/gui/common/hw_init examples/display/gui/common/example_lvgl_init examples/display/gui/lvgl_decode_image/components/
           mkdir -p examples/display/gui/lvgl_dummy_draw/components/
-          cp -r examples/display/gui/common/hw_init examples/display/gui/lvgl_dummy_draw/components/
+          cp -r examples/display/gui/common/hw_init examples/display/gui/common/example_lvgl_init examples/display/gui/lvgl_dummy_draw/components/
           mkdir -p examples/display/gui/lvgl_freetype_font/components/
-          cp -r examples/display/gui/common/hw_init examples/display/gui/lvgl_freetype_font/components/
+          cp -r examples/display/gui/common/hw_init examples/display/gui/common/example_lvgl_init examples/display/gui/lvgl_freetype_font/components/
+          mkdir -p examples/display/gui/lvgl_lottie_player/components/
+          cp -r examples/display/gui/common/hw_init examples/display/gui/common/example_lvgl_init examples/display/gui/lvgl_lottie_player/components/
+          mkdir -p examples/display/gui/lvgl_eaf_player/components/
+          cp -r examples/display/gui/common/hw_init examples/display/gui/common/example_lvgl_init examples/display/gui/lvgl_eaf_player/components/
+          mkdir -p examples/display/gui/lvgl_present_benchmark/components/
+          cp -r examples/display/gui/common/hw_init examples/display/gui/lvgl_present_benchmark/components/
+          # Multi-screen uses its own panel setup and only needs the orientation helper.
+          mkdir -p examples/display/gui/lvgl_multi_screen/main/hw_init/helpers
+          cp examples/display/gui/common/hw_init/hw_init.h examples/display/gui/lvgl_multi_screen/main/hw_init/
+          cp examples/display/gui/common/hw_init/helpers/lcd_orientation_helper.{c,h} examples/display/gui/lvgl_multi_screen/main/hw_init/helpers/
+          # Published projects resolve bundled or Registry components outside this checkout.
+          for example in lvgl_common_demo lvgl_decode_image lvgl_dummy_draw lvgl_freetype_font lvgl_multi_screen lvgl_present_benchmark; do
+            find "examples/display/gui/$example" -name idf_component.yml -exec sed -i '/^[[:space:]]*override_path:/d' {} +
+          done
           mkdir -p examples/display/gui/lvgl_light_sleep_demo/components/
           cp -r examples/display/gui/common/hw_init examples/display/gui/lvgl_light_sleep_demo/components/
           mkdir -p examples/usb/host/usb_cdc_4g_module/components/
@@ -48,6 +62,7 @@ jobs:
             components/bluetooth/ble_profiles/std/ble_hrp;
             components/bluetooth/ble_profiles/std/ble_htp;
             components/bluetooth/ble_profiles/std/ble_otp;
+            components/bluetooth/ble_profiles/std/ble_esl;
             components/bluetooth/ble_profiles/third_party/ble_midi;
             components/bluetooth/ble_services;
             components/bootloader_support_plus;
@@ -77,9 +92,13 @@ jobs:
             components/display/lcd/esp_lcd_st77916;
             components/display/lcd/esp_lcd_st77922;
             components/display/lcd/esp_lcd_usb_display;
+            components/display/lcd_touch/esp_lcd_touch_cst9220;
             components/display/lcd_touch/esp_lcd_touch_ili2118;
             components/display/lcd_touch/esp_lcd_touch_spd2010;
             components/display/lcd_touch/esp_lcd_touch_st7123;
+            components/display/lcd_touch/esp_lcd_touch_mux;
+            components/display/tools/esp_display_present;
+            components/display/tools/esp_lv_present;
             components/display/tools/esp_lv_decoder;
             components/display/tools/esp_lv_eaf_player;
             components/display/tools/esp_lv_lottie_player;
@@ -88,6 +107,8 @@ jobs:
             components/display/tools/esp_mmap_assets;
             components/display/tools/esp_painter;
             components/elf_loader;
+            components/esp_flux;
+            components/esp_local_controller;
             components/esp_weaver;
             components/esp_xiaozhi;
             components/expander/io_expander/mcp23017;
@@ -106,6 +127,9 @@ jobs:
             components/motor/servo;
             components/mcp-c-sdk;
             components/openai;
+            components/network_provisioner;
+            components/power/tps55288;
+            components/protocomm_ext;
             components/quickjs-ng;
             components/sensors/adc/mcp3201;
             components/sensors/angle_sensor/as5600;
@@ -114,6 +138,8 @@ jobs:
             components/sensors/battery_fuel_gauge/bq27220;
             components/sensors/power_measure;
             components/sensors/gas/bme690;
+            components/sensors/magnetometer/bmm150;
+            components/sensors/magnetometer/bmm350;
             components/sensors/gesture/apds9960;
             components/sensors/humiture/aht20;
             components/sensors/humiture/hdc2010;
@@ -130,9 +156,9 @@ jobs:
             components/spi_bus;
             components/modem_at;
             components/storage/eeprom/at24c02;
+            components/storage/ramfs;
             components/touch_ic/touch_ic_bs8112a3;
             components/touch/touch_button;
-            components/touch/touch_button_sensor;
             components/touch/touch_proximity_sensor;
             components/touch/touch_slider_sensor;
             components/usb/esp_msc_ota;

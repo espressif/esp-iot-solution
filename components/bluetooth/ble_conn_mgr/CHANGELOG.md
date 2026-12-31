@@ -1,5 +1,131 @@
 # ChangeLog
 
+## v2.0.0 - 2026.12.28
+
+### Breaking Changes:
+
+- `esp_ble_conn_connect()` and `esp_ble_conn_connect_to_addr()` now take a timeout in milliseconds. Pass `5000` to keep the previous event wait or `30000` to keep the previous GAP initiation timeout, respectively.
+- `esp_ble_conn_connect_with_synced()` now takes `duration_ms`. Use a timeout longer than the PAwR interval so the controller has time to send `AUX_CONNECT_REQ` on the next subevent.
+- `esp_ble_conn_adv_stop()` no longer stops periodic advertising. Use `esp_ble_conn_periodic_adv_stop()` to stop a periodic train explicitly.
+
+### Enhancements:
+
+- Track NimBLE connection attempts with `esp_ble_conn_connect_to_addr_tracked()` and `esp_ble_conn_connect_cancel_tracked()`. Connected and failed events carry the caller's `attempt_id`; late results for retired attempts are suppressed.
+- Report connectable advertisements in `esp_ble_conn_scan_result_t::is_connectable`, excluding scan responses.
+- Resume an existing extended advertising set with `esp_ble_conn_ext_adv_resume()` without reconfiguring its periodic train.
+- Configure the timeout for scan-triggered connections with `esp_ble_conn_config_t::auto_connect_timeout_ms`; the default remains 30 s.
+- Add `CONFIG_BLE_CONN_MGR_SM_REJECT_STORE_OVERFLOW` to fail on NimBLE store overflow instead of evicting existing bonds.
+
+### Bug Fixes:
+
+- Return periodic advertising setup failures to the caller and avoid reconfiguring the train when refreshing extended advertising data.
+
+## v1.3.6 - 2026.11.16
+
+### Bug Fixes:
+
+- Legacy advertising (NimBLE without `CONFIG_BLE_CONN_MGR_EXTENDED_ADV`): include the Flags AD structure in auto-built advertisement data and apply raw `adv_data_buf` without overwriting it via a prior `ble_gap_adv_set_fields()` call, so scanners (e.g. BlueZ) see General Discoverable | BR/EDR Not Supported.
+- Legacy auto-built advertising: derive Flags AD discoverability bits from `esp_ble_conn_adv_params_t.disc_mode`, rebuild auto payloads when advertising parameters change, shorten or relocate the local name to stay within 31-byte AD limits, and rebuild advertising/scan-response payloads before committing a runtime device-name change.
+
+## v1.3.5 - 2026.11.07
+
+### Enhancements:
+
+- Post `ESP_BLE_CONN_EVENT_PHY_UPDATE_COMPLETE` with the connection handle, status, and TX/RX PHY after a PHY update procedure completes
+
+### Bug Fixes:
+
+- Read the current ATT MTU from NimBLE in `esp_ble_conn_get_mtu_by_handle()` instead of relying on a per-link cache that can miss an early MTU exchange
+
+## v1.3.4 - 2026.10.29
+
+### Bug Fixes:
+
+- Post `ESP_BLE_CONN_EVENT_CONNECT_FAILED` when a central connection attempt fails synchronously after stopping discovery, allowing applications to resume scanning
+- Allow setting device name, advertising data, scan response data, and periodic advertising data before the NimBLE host starts without calling NimBLE GAP APIs prematurely
+
+## v1.3.3 - 2026.10.28
+
+### Enhancements:
+
+- Post `conn_handle` with `ESP_BLE_CONN_EVENT_DISC_COMPLETE`
+- Add `esp_ble_conn_get_peer_chr_handle()` to resolve a discovered peer characteristic value handle
+
+### Bug Fixes:
+
+- Isolate discovered GATT services, characteristics, descriptors, and read caches by connection; peer-handle lookup and synchronous disconnect cleanup no longer reuse or remove another link's data
+- Fix central reconnection stalling forever after a connect attempt reported through `BLE_GAP_EVENT_DISCONNECT`, which leaked the pending connect context. Scan start remains application-owned; Peripheral/Both still resume advertising unless PAwR or a periodic sync holds the instance
+- Log unknown notify/indicate attribute handles, "already advertising" and "scan start while connecting" at debug level instead of error
+
+## v1.3.2 - 2026.09.10
+
+### Bug Fixes:
+
+- Preserve the public GATT Read compatibility path: `esp_ble_conn_read()` and `esp_ble_conn_read_by_handle()` accept `data == NULL` and return a borrowed pointer to the internal read cache (caller must not `free()` it). Caller-owned buffers continue to receive a bounded/truncated copy under the connection lock.
+- `esp_ble_conn_pawr_subev_data_set()`: skip idle subevents; use an empty mbuf for zero-length payloads that still listen for responses.
+- Honor `include_service_uuid` / `adv_uuid16` on extended advertising.
+- `ESP_BLE_CONN_EVENT_DISC_COMPLETE` now posts `uint16_t conn_handle`.
+- Do not auto-restart advertising while PAwR owns the instance or a periodic sync is held (avoids `ble_gap_*` `rc=15` / starved `AUX_CONNECT_REQ`).
+- `esp_ble_conn_connect_with_synced()`: cancel GAP discovery first (`BLE_HS_EBUSY` while scan is active).
+- Do not cache the `DATA_RECEIVE` payload pointer (handler `free()` caused a double-free).
+- Handle PAwR PAST via `BLE_GAP_EVENT_PERIODIC_TRANSFER_V2`.
+- `esp_ble_conn_l2cap_coc_send()`: do not free an SDU NimBLE already owns.
+- Serialize GATT procedures per link; give the per-link semaphore on ATT errors instead of waiting out `WAIT_DURATION`.
+- Key the attribute cache by connection; local GATT server values use `BLE_CONN_ATTR_LOCAL_CONN` (defined even when L2CAP CoC is off).
+- ROLE_BOTH: skip GATT client discovery on incoming (peripheral) connections.
+- Log expected races at debug (`ESP_ERR_NOT_FOUND`, MTU `EALREADY`, rediscovery).
+- Central connect: 2 s supervision timeout, 1M+2M initiator PHY, ATT MTU exchange, and `esp_ble_conn_connect_cancel()` aborts in-flight `ble_gap_ext_connect`.
+
+### Enhancements:
+
+- `esp_ble_conn_connect_with_synced()`: initiate a PAwR `AUX_CONNECT_REQ` to a synchronized peer (needed for OTS after PAST).
+
+## v1.3.1 - 2026.09.09
+
+### Enhancements:
+
+- Add `esp_ble_conn_get_chr_handle()` to resolve a local characteristic value handle by service UUID, characteristic UUID, and instance
+- Add `esp_ble_conn_notify_by_attr_handle()` and `esp_ble_conn_indicate_by_attr_handle()` to send by characteristic value handle; existing UUID-based notify/read/write APIs are unchanged
+
+## v1.3.0 - 2026.09.02
+
+### Enhancements:
+
+- PAwR (`BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP`, chip-gated by `SOC_BLE_PERIODIC_ADV_WITH_RESPONSE`):
+  - APIs: `esp_ble_conn_pawr_params_set()`, `esp_ble_conn_pawr_subev_data_set()`,
+    `esp_ble_conn_pawr_sync_subev()`, `esp_ble_conn_pawr_response_data_set()`
+  - Events: `ESP_BLE_CONN_EVENT_PER_SUBEV_DATA_REQ`, `ESP_BLE_CONN_EVENT_PER_SUBEV_RESP`
+  - Extended `esp_ble_conn_periodic_sync_t` / `esp_ble_conn_periodic_report_t` with PAwR fields
+  - `esp_ble_conn_pawr_subev_data_set()` transfers mbuf ownership to NimBLE
+- PAST (`BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER`):
+  - APIs: `esp_ble_conn_periodic_sync_set_info()`, `esp_ble_conn_periodic_sync_transfer()`,
+    `esp_ble_conn_periodic_sync_receive()`
+  - Event: `ESP_BLE_CONN_EVENT_PERIODIC_TRANSFER`
+- Explicit periodic sync helpers (when Periodic Sync and/or PAST is enabled):
+  `esp_ble_conn_periodic_sync_create()`, `esp_ble_conn_periodic_sync_terminate()`,
+  `esp_ble_conn_periodic_sync_reporting()`
+- Add `esp_ble_conn_get_sec_state()` to query link encrypted / authenticated / bonded state
+- `esp_ble_conn_set_pairing_allowed(false)` rejects new pairing; `esp_ble_conn_security_initiate()` still allows LTK restore
+- Empty characteristic writes are delivered to `uuid_fn` callbacks
+
+## v1.2.2 - 2026-08-26
+
+### Bug Fixes:
+
+- Skip extended advertising restart on `BLE_GAP_EVENT_ADV_COMPLETE` with reason 0 (connection established), so connectable advertising is not restarted while the connection slot is taken.
+- On `BLE_HS_EBUSY` from `ble_gap_ext_adv_configure()`, stop the active instance and retry; report a failed stop instead of only the subsequent configure error.
+
+### Enhancements:
+
+- Add `esp_ble_conn_adv_params_get()` and `esp_ble_conn_adv_is_active()` so applications can read back configured advertising parameters and whether advertising is currently active. Document that `esp_ble_conn_adv_params_set()` takes effect on the next start, unlike `esp_ble_conn_adv_data_set()`.
+
+## v1.2.1 - 2026-08-04
+
+### Enhancements:
+
+- Post `ESP_BLE_CONN_EVENT_STARTED` when the NimBLE host syncs and the stack is ready (after address resolution and advertising/scanning have begun), so applications can react without polling `ble_hs_synced()`.
+- Add `esp_ble_conn_whitelist_sync_bonds()` to rebuild the controller whitelist from bonded peers (`ble_store_util_bonded_peers` → `ble_gap_wl_set`), for bonded-only advertising/scanning with `filter_policy = ESP_BLE_CONN_SCAN_FILT_USE_WL`. Call after a bond is added or removed; RPA resolution remains handled by NimBLE privacy (`CONFIG_BT_NIMBLE_HS_PVCY`).
+
 ## v1.2.0 - 2026-05-12
 
 ### Enhancements:

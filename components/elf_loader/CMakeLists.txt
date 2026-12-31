@@ -1,7 +1,9 @@
 
 if(CONFIG_ELF_LOADER)
     set(srcs  "src/esp_elf_symbol.c"
+              "src/esp_elf_symbol_registry.c"
               "src/esp_elf.c"
+              "src/esp_elf_validate.c"
               "src/esp_elf_adapter.c")
 
     if(CONFIG_ELF_LOADER_CUSTOMER_SYMBOLS)
@@ -30,8 +32,12 @@ endif()
 
 set(priv_req spi_flash)
 
-if(CONFIG_IDF_TARGET_ESP32P4)
+if(IDF_TARGET STREQUAL "esp32p4")
     list(APPEND priv_req esp_mm)
+elseif(IDF_TARGET STREQUAL "esp32s3")
+    if("${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}" VERSION_GREATER_EQUAL "5.2")
+        list(APPEND priv_req esp_mm)
+    endif()
 endif()
 
 idf_component_register(SRCS ${srcs}
@@ -41,5 +47,7 @@ idf_component_register(SRCS ${srcs}
 
 include(package_manager)
 if(CONFIG_ELF_LOADER)
+    # Keep the registry available to offline firmware inspection, including LTO.
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-u g_esp_elf_static_symbol_registry")
     cu_pkg_define_version(${CMAKE_CURRENT_LIST_DIR})
 endif()

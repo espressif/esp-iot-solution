@@ -1,0 +1,132 @@
+menu "BLE ESL AP Product Example"
+
+    choice ESL_AP_OPERATION_MODE
+        prompt "AP operation mode"
+        default ESL_AP_MODE_WITH_APP
+        help
+            AP + phone app is the default. The NUS gateway supports e-paper
+            upload, display, and refresh. Standalone auto-scan is optional.
+
+        config ESL_AP_MODE_STANDALONE
+            bool "Standalone AP (no phone gateway)"
+
+        config ESL_AP_MODE_WITH_APP
+            bool "AP + phone app (NUS JSONL gateway)"
+            select BT_NIMBLE_DYNAMIC_SERVICE if BT_NIMBLE_ENABLED
+            help
+                NUS is registered after ble_conn_mgr starts the NimBLE host.
+                Dynamic GATT (BT_NIMBLE_DYNAMIC_SERVICE) is required; static
+                ble_gatts_add_svcs() returns BLE_HS_EBUSY at that point.
+    endchoice
+
+    config ESL_AP_AUTO_CONNECT_UNASSOCIATED
+        bool "Automatically connect to unassociated tags"
+        depends on ESL_AP_MODE_STANDALONE
+        default n
+
+    config ESL_AP_DEFAULT_ESL_ID
+        hex "Default ESL ID"
+        range 0x00 0xFE
+        default 0x00
+
+    config ESL_AP_DEFAULT_GROUP_ID
+        hex "Default Group ID (PAwR subevent index)"
+        range 0x00 0x07
+        default 0x00
+        help
+            Used only when provisioning omits group_id. Must be less than
+            ESL_AP_PAWR_NUM_SUBEVENTS. Explicit groups are never remapped.
+
+    config ESL_AP_DEFAULT_DISPLAY_INDEX
+        int "Default display index for gateway display commands"
+        range 0 255
+        default 0
+        depends on ESL_AP_MODE_WITH_APP
+
+    config ESL_AP_DEFAULT_IMAGE_INDEX
+        int "Default image slot for gateway uploads and display commands"
+        range 0 3
+        default 0
+        depends on ESL_AP_MODE_WITH_APP
+        help
+            Used when upload_image_end or display_image omits image_index.
+            Provisioning does not transfer an image.
+
+    config ESL_AP_DEFAULT_IMAGE_ID
+        int "Default built-in image ID for app_esl_ap_request_image_update"
+        range 1 4
+        default 1
+
+    config ESL_AP_PAWR_INTERVAL_MIN
+        int "PAwR interval min (1.25 ms units)"
+        range 6 65535
+        default 48000
+        help
+            Units of 1.25 ms. Default 48000 = 60.000 s. Must match
+            INTERVAL_MAX for a fixed train.
+
+    config ESL_AP_PAWR_INTERVAL_MAX
+        int "PAwR interval max (1.25 ms units)"
+        range 6 65535
+        default 48000
+        help
+            Units of 1.25 ms. Default 48000 = 60.000 s. Must match
+            INTERVAL_MIN for a fixed train.
+
+    config ESL_AP_PAWR_NUM_SUBEVENTS
+        int "PAwR subevents"
+        range 1 8
+        default 4
+        help
+            Number of PAwR subevents per interval. ESL group_id maps 1:1 to
+            the subevent index, so this must be > max group_id in use.
+            The AP arbiter supports up to eight groups. The default four
+            subevents allow group IDs 0 through 3.
+
+    config ESL_AP_PAWR_SUBEVENT_INTERVAL
+        hex "PAwR subevent interval (1.25 ms units)"
+        default 0x50
+
+    config ESL_AP_PAWR_RESPONSE_SLOT_DELAY
+        hex "PAwR response slot delay"
+        default 0x28
+
+    config ESL_AP_PAWR_RESPONSE_SLOT_SPACING
+        hex "PAwR response slot spacing"
+        default 0x50
+
+    config ESL_AP_PAWR_NUM_RESPONSE_SLOTS
+        int "PAwR response slots"
+        range 1 255
+        default 3
+
+    config ESL_AP_AUTO_PING
+        bool "Auto PAwR ping"
+        default y
+        help
+            Start a health sweep every three PAwR intervals. Each group
+            uses up to three response slots per batch, limited by the
+            configured slot count. A busy group resumes its current sweep
+            instead of restarting it when the timer fires again.
+
+    config ESL_AP_LED_COLOR_RED
+        int "Default LED red level (0-3)"
+        range 0 3
+        default 3
+
+    config ESL_AP_LED_COLOR_GREEN
+        int "Default LED green level (0-3)"
+        range 0 3
+        default 0
+
+    config ESL_AP_LED_COLOR_BLUE
+        int "Default LED blue level (0-3)"
+        range 0 3
+        default 0
+
+    config ESL_AP_LED_BRIGHTNESS
+        int "Default LED brightness (0-3)"
+        range 0 3
+        default 3
+
+endmenu

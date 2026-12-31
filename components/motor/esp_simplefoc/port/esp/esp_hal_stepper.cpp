@@ -18,6 +18,11 @@ static const char *TAG = "esp_hal_stepper";
 #define ESP_SIMPLEFOC_STEPPER_LEDC_MODE LEDC_LOW_SPEED_MODE
 #define ESP_SIMPLEFOC_STEPPER_LEDC_DUTY_RES LEDC_TIMER_9_BIT
 #define ESP_SIMPLEFOC_STEPPER_LEDC_DUTY_MAX (511)
+#if defined(SOC_LEDC_SUPPORT_APB_CLOCK) && SOC_LEDC_SUPPORT_APB_CLOCK
+#define ESP_SIMPLEFOC_STEPPER_LEDC_CLK_CFG LEDC_USE_APB_CLK
+#else
+#define ESP_SIMPLEFOC_STEPPER_LEDC_CLK_CFG LEDC_AUTO_CLK
+#endif
 
 struct EspStepperLedcDriverParams {
     int channels[4] = {-1, -1, -1, -1};
@@ -58,11 +63,7 @@ static esp_err_t configure_ledc_timer()
         .duty_resolution = ESP_SIMPLEFOC_STEPPER_LEDC_DUTY_RES,
         .timer_num = ESP_SIMPLEFOC_STEPPER_LEDC_TIMER,
         .freq_hz = ESP_SIMPLEFOC_STEPPER_PWM_FREQUENCY,
-#if CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32H2
-        .clk_cfg = LEDC_AUTO_CLK,
-#else
-        .clk_cfg = LEDC_USE_APB_CLK,
-#endif
+        .clk_cfg = ESP_SIMPLEFOC_STEPPER_LEDC_CLK_CFG,
         .deconfigure = false,
     };
 
@@ -250,6 +251,15 @@ void StepperDriver2PWM::setPwm(float Ua, float Ub)
     _writeDutyCycle2PWM(duty_cycle1, duty_cycle2, params);
 }
 
+void StepperDriver2PWM::setPhaseState(PhaseState sa, PhaseState sb)
+{
+    // disable if needed
+    if (_isset(enable_pin1) && _isset(enable_pin2)) {
+        digitalWrite(enable_pin1, sa == PhaseState::PHASE_ON ? enable_active_high : !enable_active_high);
+        digitalWrite(enable_pin2, sb == PhaseState::PHASE_ON ? enable_active_high : !enable_active_high);
+    }
+}
+
 StepperDriver4PWM::StepperDriver4PWM(int ph1A, int ph1B, int ph2A, int ph2B, int en1, int en2)
 {
     pwm1A = ph1A;
@@ -330,4 +340,13 @@ void StepperDriver4PWM::setPwm(float Ualpha, float Ubeta)
     }
 
     _writeDutyCycle4PWM(duty_cycle1A, duty_cycle1B, duty_cycle2A, duty_cycle2B, params);
+}
+
+void StepperDriver4PWM::setPhaseState(PhaseState sa, PhaseState sb)
+{
+    // disable if needed
+    if (_isset(enable_pin1) && _isset(enable_pin2)) {
+        digitalWrite(enable_pin1, sa == PhaseState::PHASE_ON ? enable_active_high : !enable_active_high);
+        digitalWrite(enable_pin2, sb == PhaseState::PHASE_ON ? enable_active_high : !enable_active_high);
+    }
 }

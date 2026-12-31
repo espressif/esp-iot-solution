@@ -1,57 +1,90 @@
 GUI Optimization Solutions
 ========================================
 
-:link_to_translation:`zh:[中文]`
+:link_to_translation:`zh_CN:[中文]`
+
+.. _ESP GSP:
+
+ESP-GSP
+-------
+
+ESP-GSP is an independent embedded UI framework. Its compiler turns scene
+descriptions and assets into a bundle; the C API connects controls, images,
+animations and application state. It supports ESP-IDF display integration and
+both device and PC simulation workflows.
+
+Component Link: https://components.espressif.com/components/espressif/esp-gsp
+
+Related Example:
+
+- :example:`display/gui/gsp_showcase`
 
 .. _ESP LVGL Adapter:
 
 ESP LVGL Adapter
 ----------------
 
-ESP LVGL Adapter is a high-performance LVGL adaptation layer designed specifically for the entire ESP32 chip family. It provides deep optimizations for screen tearing and frame rate, and seamlessly integrates advanced features such as image decoding, FreeType font rendering, and Dummy Draw mode, delivering a true out-of-the-box experience for developers.
+ESP LVGL Adapter is a unified LVGL integration layer for ESP-IDF projects, compatible with LVGL v8 and v9, and provides core capabilities such as display registration, tearing control, thread-safe LVGL access, and input-device integration. It supports RGB, MIPI DSI, SPI, QSPI, I2C, I80, and monochrome displays, supports multi-display management, and offers multiple tear-avoid modes plus TE synchronization so developers can balance smoothness, memory usage, and display stability according to interface type, rotation, and frame-buffer count. On supported chips, it can also work with PPA/DMA2D acceleration, immediate refresh, area rounding, FPS statistics, and Dummy Draw to further improve rendering performance and debug efficiency.
+
+In addition, ESP LVGL Adapter supports touch, button, and knob input adaptation, provides independent multi-touch control, task/ISR wake notifications, and both manual sleep and Auto Sleep mechanisms that work with Tickless Light Sleep, enabling low-power operation while preserving UI state. With Kconfig options enabled as needed, the component can also integrate a filesystem bridge, image decoding, and FreeType font rendering, and includes adaptations and optimizations for FreeType stack usage, flash footprint, and DMA alignment constraints under flash-encryption scenarios, delivering a more complete and robust out-of-the-box LVGL experience on ESP platforms.
 
 Component Link: https://components.espressif.com/components/espressif/esp_lvgl_adapter
 
 Related Example:
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_common_demo
+- :example:`display/gui/lvgl_common_demo`
+- :example:`display/gui/lvgl_dummy_draw`
+- :example:`display/gui/lvgl_decode_image`
+- :example:`display/gui/lvgl_freetype_font`
+- :example:`display/gui/lvgl_multi_screen`
+- :example:`display/gui/lvgl_mono_demo`
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_dummy_draw
+.. _ESP Display Present:
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_decode_image
+ESP Display Present
+-------------------
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_freetype_font
+``esp_display_present`` sends renderer pixels to an ``esp_lcd`` panel. The
+application owns the panel and the presenter. LVGL 9, GSP, or a custom GUI
+take exclusive producer turns.
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_multi_screen
+``esp_lv_present`` only installs the LVGL 9 flush path on an existing presenter.
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_mono_demo
+Component Links:
+
+- https://components.espressif.com/components/espressif/esp_display_present
+- https://components.espressif.com/components/espressif/esp_lv_present
+
+Related Example:
+
+- :example:`display/gui/lvgl_present_benchmark`
 
 .. _ESP LVGL EAF Player:
 
 ESP LVGL EAF Player
 -------------------
 
-esp_lv_eaf_player is a lightweight and efficient EAF animation player designed specifically for LVGL v8/v9. It enables seamless integration of compressed animation sequences into LVGL projects. The EAF format supports multiple compression methods including RLE, Huffman coding, and JPEG compression, providing high-quality animations with minimal memory footprint.
+``esp_lv_eaf_player`` is an EAF/EAF4 animation codec and player with a GUI-independent core API (``esp_eaf_player.h``) and an optional LVGL v8/v9 widget adapter (``lv_eaf.h``). It supports legacy ``EAF/AAF`` (Palette RLE, Huffman, JPEG) as well as ``EAF4`` animations across ``BGRA8888``, ``RGB565``, and ``RGB565A8`` with Lossless (``HSUB`` / packed ``SUB`` / ``XOR``), error-bounded 4x4 ``Bounded`` (BTC), ``JPEG Delta``, and ``H.264`` modes.
 
 Features:
 
-- Multiple compression support: RLE, Huffman, JPEG
-- Optimized for embedded: Minimal memory footprint and efficient decoding
-- LVGL integration: Seamless integration with LVGL widget system
-- Animation control: Play, pause, restart, and loop control
+- Unified ``EAF/AAF`` and ``EAF4`` container decoding with dirty-rectangle tracking
+- Multiple codecs: Palette RLE/Huffman, JPEG, EAF Lossless, EAF Bounded, JPEG Delta, and optional H.264
+- GUI-independent player API plus seamless LVGL v8/v9 widget integration
+- Bundled Python CLI converter, batch packager, and inspector (``tools/eaf_cli.py``)
 
 Applicable Scenarios:
 
-- Users using LVGL v8/v9 who need to play high-quality animations
-- Efficient animation playback on resource-constrained platforms
+- LVGL v8/v9 or custom GUI applications requiring translucent or full-screen animations
+- High-compression UI/cartoon/weather effects on ESP32, ESP32-S3, ESP32-P4, and ESP32-S31
 
-EAF File Conversion: Use the online conversion tool to convert GIF or other animation formats to EAF format: https://esp32-gif.espressif.com/
+EAF File Conversion: Use the bundled ``tools/eaf_cli.py`` for EAF4/Lossless/Bounded/JPEG-Delta conversion and batch packaging, or the online converter for legacy EAF files: https://esp32-gif.espressif.com/
 
 Component Link: https://components.espressif.com/components/espressif/esp_lv_eaf_player
 
 Related Example:
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_eaf_player
+- :example:`display/gui/lvgl_eaf_player`
 
 .. _Thorvg component:
 
@@ -109,7 +142,7 @@ Component Link: https://components.espressif.com/components/espressif/esp_lv_lot
 
 Related Example:
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_lottie_player
+- :example:`display/gui/lvgl_lottie_player`
 
 .. _esp_emote_gfx:
 

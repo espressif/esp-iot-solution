@@ -21,6 +21,7 @@
 #include "example_lvgl_init.h"
 #include "lvgl.h"
 #include "esp_lv_decoder.h"
+#include "esp_lv_decoder_config.h"
 #include "esp_mmap_assets.h"
 
 #include "mmap_generate_spng.h"
@@ -33,7 +34,7 @@
 #include "mmap_generate_qoi.h"
 #endif
 
-#if CONFIG_IDF_TARGET_ESP32P4
+#if !CONFIG_IDF_TARGET_ESP32C3 && ESP_LV_ENABLE_PJPG
 #include "mmap_generate_pjpg.h"
 #endif
 
@@ -75,7 +76,7 @@ static image_format_ctx_t s_formats[] = {
     { .label = "SPNG", .partition = "spng", .drive = 'S', .max_files = MMAP_SPNG_FILES, .checksum = MMAP_SPNG_CHECKSUM },
     { .label = "SQOI", .partition = "sqoi", .drive = 'O', .max_files = MMAP_SQOI_FILES, .checksum = MMAP_SQOI_CHECKSUM },
     { .label = "SJPG", .partition = "sjpg", .drive = 'T', .max_files = MMAP_SJPG_FILES, .checksum = MMAP_SJPG_CHECKSUM },
-#if CONFIG_IDF_TARGET_ESP32P4
+#if !CONFIG_IDF_TARGET_ESP32C3 && ESP_LV_ENABLE_PJPG
     { .label = "PJPG", .partition = "pjpg", .drive = 'U', .max_files = MMAP_PJPG_FILES, .checksum = MMAP_PJPG_CHECKSUM },
 #endif
 };
@@ -124,11 +125,7 @@ static void show_next_frame(image_player_ctx_t *player)
 
 static void image_timer_cb(lv_timer_t *timer)
 {
-#if LVGL_VERSION_MAJOR >= 9
     image_player_ctx_t *player = (image_player_ctx_t *)lv_timer_get_user_data(timer);
-#else
-    image_player_ctx_t *player = (image_player_ctx_t *)timer->user_data;
-#endif
     show_next_frame(player);
 }
 
@@ -227,7 +224,7 @@ static void start_image_player(lv_display_t *disp, lv_indev_t *encoder)
         return;
     }
 
-    lv_obj_t *screen = lv_disp_get_scr_act(disp);
+    lv_obj_t *screen = lv_display_get_screen_active(disp);
 
     lv_coord_t hres = lv_display_get_horizontal_resolution(disp);
     lv_coord_t vres = lv_display_get_vertical_resolution(disp);
@@ -257,7 +254,11 @@ static void start_image_player(lv_display_t *disp, lv_indev_t *encoder)
 #if HW_USE_ENCODER
         lv_obj_t *hidden = lv_obj_create(screen);
         lv_obj_set_size(hidden, 1, 1);
+#if LV_VERSION_CHECK(9, 6, 0)
+        lv_obj_set_hidden(hidden, true);
+#else
         lv_obj_add_flag(hidden, LV_OBJ_FLAG_HIDDEN);
+#endif
         lv_group_add_obj(group, hidden);
 
         lv_obj_add_event_cb(btn, on_format_button, LV_EVENT_KEY, &s_player);

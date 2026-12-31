@@ -1,5 +1,107 @@
 # ChangeLog
 
+## v0.8.1 (2026-12-30)
+
+* Allow disabling RGB565 byte swapping per display in LVGL 9.
+* Fix CPU readings in the LVGL benchmark and common demo.
+* Clarify I80, TE and native PPA configuration.
+
+## v0.8.0~1 (2026-12-07)
+
+* Update the ESP32-P4 PPA rotation patch and ESP-IDF compatibility guidance.
+
+## v0.8.0 (2026-11-23)
+
+* Use pull-based `lv_tick_set_cb()` on LVGL v9 to eliminate periodic `esp_timer` interrupts while preserving pause/resume tick freeze semantics (LVGL v8 retains the periodic timer).
+* Reduce framebuffer repair fallbacks, unify paired RGB565 180° software rotation, and skip redundant DMA2D color-convert cache writeback.
+* Add `esp_lv_adapter_dump_display_config()`, fix `DOUBLE_PARTIAL`/`TRIPLE_PARTIAL` zero-height fallback, and clarify display setup errors and Kconfig documentation.
+* Fix rotated PARTIAL and dummy-draw buffers, bound framebuffer repair, and synchronize legacy DMA2D buffers.
+
+## v0.7.9 (2026-11-13)
+
+* Speed up RGB565 90°/270° software rotation and fuse async TE copy/rotation with byte swapping.
+
+## v0.7.8 (2026-11-12)
+
+* Fix local LVGL detection and public touch dependencies. ([#829](https://github.com/espressif/esp-iot-solution/pull/829), [#632](https://github.com/espressif/esp-iot-solution/issues/632))
+* Fix LVGL v9 panel framebuffer stride and dummy-draw buffer sizing. ([#843](https://github.com/espressif/esp-iot-solution/pull/843))
+* Clarify partial-buffer SRAM usage and the MONO config macro. ([#838](https://github.com/espressif/esp-iot-solution/pull/838), [#768](https://github.com/espressif/esp-iot-solution/issues/768), [#647](https://github.com/espressif/esp-iot-solution/pull/647))
+
+Thanks to @Wooohaaa, @cheungxiongwei, @bkovacki, @yihua-wang and @andreaslundeen for the reports and suggestions.
+
+## v0.7.7 (2026-11-10)
+
+* Fix LVGL v9 async TE RGB565 rotation cache coherency and fuse PPA byte swapping.
+* Stabilize automatic TE polarity detection.
+* Retry skipped touch samples and cancel failed recovery without clicks in LVGL v8/v9.
+
+## v0.7.6 (2026-11-08)
+
+* Fix LVGL v8/v9 PPA output alignment and buffer capacity checks for drawing and rotation.
+* Fall back to software when dimensions exceed PPA limits.
+
+## v0.7.5 (2026-11-03)
+
+* Fix LVGL v8/v9 PPA opacity, software fallback and display resource cleanup.
+* Accelerate LVGL v9 straight ARGB8888-to-RGB565 blends and single-color A8 masks.
+* Reduce PPA overhead for small draws and software fallbacks.
+
+## v0.7.4 (2026-10-28)
+
+* Fix the LVGL v9 flush deadlock when LVGL invokes the flush from a task other than the adapter task. v9 pipeline waits block on bridge-owned semaphores, so a flush no longer clears or increments the calling task's notification index 0. The frame-complete ISR wakes the registered flush and dummy-draw waiters; v8 still uses task notifications. Covers `pipeline_blit()`, `wait_free_buf()`, buffer-switch wait, and GPIO TE completion.
+* Add lvgl9 regressions for repeated synchronous refreshes from a non-adapter task, and for dummy-draw running concurrently with flush.
+
+## v0.7.3~1 (2026-10-15)
+
+* Use the local button component in benchmark and test app manifests for reproducible CI builds; adapter behavior is unchanged.
+
+## v0.7.3 (2026-10-09)
+
+* Fix LVGL 8/9 tear-avoid submission races, sequence wrap and early RGB completion.
+* Validate framebuffer setup and complete LVGL 8 callback forwarding.
+* Fix dummy draw completion, waiter lifetime and mode handoff.
+
+## v0.7.2 (2026-09-29)
+
+* Fix the LVGL FreeRTOS PSRAM-stack hook for LVGL 9.6's ESP-qualified `freertos/atomic.h` include while retaining compatibility with older LVGL 9 releases.
+
+## v0.7.1 (2026-09-18)
+
+* Add LVGL 9.6 compatibility for public/private headers, FreeType integration, and display color-format detection.
+* Keep the existing LVGL v8 and v9 bridge paths and compatibility range.
+* Require ESP-IDF >= 5.5.5.
+
+## v0.7.0 (2026-08-14)
+
+* Add a high-performance TE pipeline to improve rendering and display transfer efficiency while retaining TE synchronization.
+* Fix LVGL v8/v9 rotation with flash encryption or PSRAM ECC enabled.
+* Fix TE transfer error handling and ISR logging.
+
+## v0.6.4 (2026-08-12)
+
+* Fix the required framebuffer count for 180° rotation in `DOUBLE_FULL` and `DOUBLE_DIRECT` modes.
+
+## v0.6.3 (2026-07-17)
+
+* Optimize LVGL v8/v9 partial framebuffer repair for double/triple-buffer tear-avoid modes:
+  - Track per-framebuffer pending dirty regions and repair only `pending[target] - current_dirty`
+  - Support rotated partial refresh by converting LVGL dirty areas to physical framebuffer coordinates
+  - Keep baseline repair fallback for reset, stale history, framebuffer-index mismatch, or repair-region overflow
+
+## v0.6.2 (2026-07-03)
+
+* Add `esp_lv_adapter_display_notify_frame_buf_complete_from_isr()` to forward an LCD frame-buffer-complete event into the adapter's buffer-switch/pipeline release path from an ISR. This closes a gap in the external-callback-driven flow: when an external owner holds the ESP-IDF panel callbacks (after `esp_lv_adapter_set_default_display_idf_callback_registration_enabled(false)`), the existing `notify_color_trans_done_from_isr`/`notify_frame_done_from_isr` forwarders never release pipeline buffers, so buffer-switch tear-avoid modes and dummy-draw could block forever in the flush path waiting for a free buffer.
+  - Add `notify_frame_buf_complete_from_isr` to the display-bridge vtable and implement it in the LVGL v9 bridge (routes to the shared frame-buffer-switch handler)
+  - Add `display_manager_notify_frame_buf_complete_from_isr()` wrapper
+
+## v0.6.1 (2026-06-29)
+
+* Replace IDF version-number guards with header/symbol-based feature detection in CMake:
+  - `ESP_ASYNC_COLOR_CONVERT_AVAILABLE`: probed by checking for `esp_driver_dma/include/esp_async_color_convert.h`; replaces `ESP_IDF_VERSION >= 6.2.0` guards throughout the DMA2D paths
+  - `ESP_LCD_DPI_HAS_FRAME_BUF_COMPLETE_CB`: probed by searching for `esp_lcd_dpi_panel_frame_buf_complete_cb_t` in `esp_lcd_mipi_dsi.h`; replaces the `IDF_VERSION_MAJOR == 6 && IDF_VERSION_MINOR == 0` guard for `on_frame_buf_complete` vs `on_refresh_done`
+  - `bootloader_support` dependency: probed by checking for `esp_efuse_is_flash_encryption_enabled` in `esp_efuse.h`; avoids the component on IDF versions that expose the API directly
+* Add `#warning` build diagnostic when `on_frame_buf_complete` is unavailable, alerting that buffer-switch release and dummy-draw require an IDF update
+
 ## v0.6.0 (2026-06-25)
 
 * Fix flash encryption API version guard boundary: switch the `esp_efuse_is_flash_encryption_enabled()` branch to IDF >= 6.0.1, falling back to `esp_flash_encryption_enabled()` below it, so both the `v6.0` tag (6.0.0) and the `release/v6.0` branch (6.0.1) compile

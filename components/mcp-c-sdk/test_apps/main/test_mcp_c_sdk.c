@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,6 +18,10 @@
 #include "unity.h"
 #include "cJSON.h"
 #include "esp_http_client.h"
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+#include "esp_http_server.h"
+#include "test_utils.h"
+#endif
 #include "esp_mcp_engine.h"
 #include "esp_mcp_mgr.h"
 #include "esp_mcp_tool.h"
@@ -96,7 +101,7 @@ static esp_mcp_value_t test_tool_callback_multi(const esp_mcp_property_list_t *p
 static SemaphoreHandle_t thread_test_mutex;
 static int thread_test_counter = 0;
 static const int THREAD_TEST_ITERATIONS = 100;
-static const int THREAD_TEST_THREADS = 4;
+#define THREAD_TEST_THREADS 4
 static bool relax_memory_check;
 static char s_last_emit_message[1024];
 static char s_last_emit_session_id[64];
@@ -570,7 +575,8 @@ TEST_CASE("test_server_thread_safety", "[mcp][thread_safety]")
     thread_test_counter = 0;
 
     // Create multiple threads that add/remove tools concurrently
-    TaskHandle_t tasks[THREAD_TEST_THREADS] = {0};
+    TaskHandle_t tasks[THREAD_TEST_THREADS];
+    memset(tasks, 0, sizeof(tasks));
     thread_test_params_t params[THREAD_TEST_THREADS];
     bool task_create_failed = false;
 
@@ -1115,9 +1121,9 @@ TEST_CASE("test_http_client_auth_api_rejects_non_http_transport", "[mcp][http][a
     esp_mcp_mgr_handle_t handle = 0;
     ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
 
-    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_http_client_set_bearer_token(handle, "token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_bearer_token(handle, "token"));
     TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED,
-                      esp_mcp_mgr_http_client_set_auth_callback(handle, test_http_auth_callback, NULL));
+                      esp_mcp_mgr_set_auth_callback(handle, test_http_auth_callback, NULL));
 
     ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
@@ -1142,14 +1148,161 @@ TEST_CASE("test_http_client_auth_api_accepts_http_client_transport", "[mcp][http
     esp_mcp_mgr_handle_t handle = 0;
     ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
 
-    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_http_client_set_bearer_token(handle, "token"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_bearer_token(handle, "token"));
     TEST_ASSERT_EQUAL(ESP_OK,
-                      esp_mcp_mgr_http_client_set_auth_callback(handle, test_http_auth_callback, NULL));
-    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_http_client_set_bearer_token(handle, NULL));
-    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_http_client_set_auth_callback(handle, NULL, NULL));
+                      esp_mcp_mgr_set_auth_callback(handle, test_http_auth_callback, NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_bearer_token(handle, NULL));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_auth_callback(handle, NULL, NULL));
 
     ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+#endif
+
+TEST_CASE("test_http_server_bearer_token_api_rejects_invalid_and_non_server_transport", "[mcp][http][auth]")
+{
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(0, "token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_clear_server_bearer_token(0));
+
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+
+    int test_config = 12345;
+    esp_mcp_mgr_config_t config = {
+        .transport = mock_transport,
+        .config = &test_config,
+        .instance = mcp
+    };
+
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(handle, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(handle, ""));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle, "token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(handle));
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+
+#if CONFIG_MCP_TRANSPORT_HTTP_CLIENT
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+    esp_http_client_config_t http_cfg = {
+        .url = "http://example.com",
+        .timeout_ms = 1000,
+    };
+    esp_mcp_mgr_config_t client_cfg = {
+        .transport = esp_mcp_transport_http_client,
+        .config = &http_cfg,
+        .instance = mcp
+    };
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(client_cfg, &handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle, "token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+#endif
+}
+
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+TEST_CASE("test_http_server_bearer_token_api_modes_boundaries_and_lifecycle", "[mcp][http][auth]")
+{
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+
+    httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
+    http_cfg.server_port = 0;
+    esp_mcp_mgr_config_t config = {
+        .transport = esp_mcp_transport_http_server,
+        .config = &http_cfg,
+        .instance = mcp
+    };
+
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(handle, NULL));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_ARG, esp_mcp_mgr_set_server_bearer_token(handle, ""));
+
+#if !CONFIG_MCP_HTTP_AUTH_ENABLE || CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle, "runtime-token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_clear_server_bearer_token(handle));
+#else
+    char token_buf[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN + 4] = {0};
+    memset(token_buf, 'a', ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN);
+    token_buf[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN] = '\0';
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, "x"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, token_buf));
+    memset(token_buf, 'z', ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN);
+
+    token_buf[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN] = 'b';
+    token_buf[ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN + 1] = '\0';
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_SIZE, esp_mcp_mgr_set_server_bearer_token(handle, token_buf));
+
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(handle));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(handle));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, "after-clear"));
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_start(handle));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_deinit(handle));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle, "while-running"));
+    ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
+
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_set_server_bearer_token(handle, "after-stop"));
+    TEST_ASSERT_EQUAL(ESP_ERR_INVALID_STATE, esp_mcp_mgr_clear_server_bearer_token(handle));
+#endif
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+
+TEST_CASE("test_http_server_bearer_token_independent_instances_and_idempotency", "[mcp][http][auth]")
+{
+    esp_mcp_t *mcp1 = NULL;
+    esp_mcp_t *mcp2 = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp1));
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp2));
+
+    httpd_config_t http_cfg1 = HTTPD_DEFAULT_CONFIG();
+    http_cfg1.server_port = 8081;
+    http_cfg1.ctrl_port = 32769;
+    esp_mcp_mgr_config_t config1 = {
+        .transport = esp_mcp_transport_http_server,
+        .config = &http_cfg1,
+        .instance = mcp1
+    };
+
+    httpd_config_t http_cfg2 = HTTPD_DEFAULT_CONFIG();
+    http_cfg2.server_port = 8082;
+    http_cfg2.ctrl_port = 32770;
+    esp_mcp_mgr_config_t config2 = {
+        .transport = esp_mcp_transport_http_server,
+        .config = &http_cfg2,
+        .instance = mcp2
+    };
+
+    esp_mcp_mgr_handle_t handle1 = 0;
+    esp_mcp_mgr_handle_t handle2 = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config1, &handle1));
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config2, &handle2));
+
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle1, "instance1-token"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle1, "instance1-token"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle2, "instance2-token"));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_clear_server_bearer_token(handle1));
+    TEST_ASSERT_EQUAL(ESP_OK, esp_mcp_mgr_set_server_bearer_token(handle2, "instance2-token-v2"));
+#else
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle1, "instance1-token"));
+    TEST_ASSERT_EQUAL(ESP_ERR_NOT_SUPPORTED, esp_mcp_mgr_set_server_bearer_token(handle2, "instance2-token"));
+#endif
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle2));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle1));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp2));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp1));
 }
 #endif
 
@@ -2191,6 +2344,142 @@ TEST_CASE("test_initialize_is_session_scoped", "[mcp][protocol][initialize][sess
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
 }
 
+TEST_CASE("test_reinitialize_same_id_keeps_other_session", "[mcp][protocol][initialize][session]")
+{
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+    esp_mcp_resource_t *res = esp_mcp_resource_create("device://status",
+                                                      "device.status",
+                                                      "Status",
+                                                      "status resource",
+                                                      "application/json",
+                                                      test_resource_read_cb,
+                                                      NULL);
+    esp_mcp_tool_t *tool = esp_mcp_tool_create("task.tool", "Task tool", test_tool_callback_noarg);
+    TEST_ASSERT_NOT_NULL(res);
+    TEST_ASSERT_NOT_NULL(tool);
+    ESP_ERROR_CHECK(esp_mcp_add_resource(mcp, res));
+    ESP_ERROR_CHECK(esp_mcp_add_tool(mcp, tool));
+
+    int test_config = 12345;
+    esp_mcp_mgr_config_t config = {
+        .transport = mock_transport,
+        .config = &test_config,
+        .instance = mcp
+    };
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_register_endpoint(handle, "mcp_server", mcp));
+    ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+
+    const char *init_msg =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":"
+        MCP_TEST_INIT_DEFAULT_PARAMS_JSON "}";
+    const char *initialized_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}";
+    uint8_t *outbuf = NULL;
+    uint16_t outlen = 0;
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_set_request_context(handle, "sess-a", NULL, true));
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)init_msg, strlen(init_msg), &outbuf, &outlen));
+    cJSON *root = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    cJSON_Delete(root);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)initialized_msg, strlen(initialized_msg), &outbuf, &outlen));
+    TEST_ASSERT_NULL(outbuf);
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_set_request_context(handle, "sess-b", NULL, true));
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)init_msg, strlen(init_msg), &outbuf, &outlen));
+    root = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    cJSON_Delete(root);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)initialized_msg, strlen(initialized_msg), &outbuf, &outlen));
+    TEST_ASSERT_NULL(outbuf);
+
+    const char *sub_msg = "{\"jsonrpc\":\"2.0\",\"id\":\"b-sub\",\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"device://status\"}}";
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)sub_msg, strlen(sub_msg), &outbuf, &outlen));
+    root = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    cJSON_Delete(root);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+
+    const char *call_msg = "{\"jsonrpc\":\"2.0\",\"id\":\"b-task\",\"method\":\"tools/call\",\"params\":{\"name\":\"task.tool\",\"arguments\":{},\"task\":{}}}";
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)call_msg, strlen(call_msg), &outbuf, &outlen));
+    root = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    cJSON *call_result = cJSON_GetObjectItem(root, "result");
+    cJSON *task_obj = call_result ? cJSON_GetObjectItem(call_result, "task") : NULL;
+    cJSON *task_id = task_obj ? cJSON_GetObjectItem(task_obj, "taskId") : NULL;
+    TEST_ASSERT_TRUE(cJSON_IsString(task_id));
+    char task_id_buf[64] = {0};
+    snprintf(task_id_buf, sizeof(task_id_buf), "%s", task_id->valuestring);
+    cJSON_Delete(root);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_set_request_context(handle, "sess-a", NULL, true));
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)init_msg, strlen(init_msg), &outbuf, &outlen));
+    root = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    cJSON_Delete(root);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)initialized_msg, strlen(initialized_msg), &outbuf, &outlen));
+    TEST_ASSERT_NULL(outbuf);
+
+    const char *list_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}";
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)list_msg, strlen(list_msg), &outbuf, &outlen));
+    root = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    cJSON_Delete(root);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+
+    mcp_test_reset_emit_capture();
+    ESP_ERROR_CHECK(esp_mcp_remove_resource(mcp, res));
+    int updated_index = -1;
+    for (int i = 0; i < s_emit_count && i < (int)(sizeof(s_emit_session_history) / sizeof(s_emit_session_history[0])); ++i) {
+        if (strstr(s_emit_history[i], "\"method\":\"notifications/resources/updated\"") &&
+                strcmp(s_emit_session_history[i], "sess-b") == 0) {
+            updated_index = i;
+            break;
+        }
+    }
+    TEST_ASSERT_TRUE(updated_index >= 0);
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_set_request_context(handle, "sess-b", NULL, true));
+    char get_msg[160] = {0};
+    snprintf(get_msg, sizeof(get_msg),
+             "{\"jsonrpc\":\"2.0\",\"id\":\"b-get\",\"method\":\"tasks/get\",\"params\":{\"taskId\":\"%s\"}}",
+             task_id_buf);
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)get_msg, strlen(get_msg), &outbuf, &outlen));
+    root = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    cJSON *get_result = cJSON_GetObjectItem(root, "result");
+    TEST_ASSERT_NOT_NULL(get_result);
+    cJSON *got_task_id = cJSON_GetObjectItem(get_result, "taskId");
+    TEST_ASSERT_TRUE(cJSON_IsString(got_task_id));
+    TEST_ASSERT_EQUAL_STRING(task_id_buf, got_task_id->valuestring);
+    cJSON_Delete(root);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+
+    ESP_ERROR_CHECK(esp_mcp_resource_destroy(res));
+    ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+
 TEST_CASE("test_clear_session_state_resets_initialize_lifecycle", "[mcp][protocol][initialize][session]")
 {
     esp_mcp_t *mcp = NULL;
@@ -3013,6 +3302,67 @@ TEST_CASE("test_tools_list_invalid_limit_non_positive", "[mcp][protocol][tools][
 
 // ========== tools/call Deep Tests ==========
 
+static atomic_int s_default_count_calls;
+static int s_default_count_value;
+
+static esp_mcp_value_t test_tool_callback_default_count(const esp_mcp_property_list_t *properties)
+{
+    int count = esp_mcp_property_list_get_property_int(properties, "count");
+    s_default_count_value = count;
+    atomic_fetch_add(&s_default_count_calls, 1);
+    return esp_mcp_value_create_int(count);
+}
+
+TEST_CASE("test_tools_call_uses_declared_default", "[mcp][protocol][tools][call]")
+{
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+    esp_mcp_tool_t *tool = esp_mcp_tool_create("default_tool", "Default argument test", test_tool_callback_default_count);
+    TEST_ASSERT_NOT_NULL(tool);
+    esp_mcp_property_t *prop = esp_mcp_property_create_with_int_and_range("count", 42, 0, 100);
+    TEST_ASSERT_NOT_NULL(prop);
+    ESP_ERROR_CHECK(esp_mcp_tool_add_property(tool, prop));
+    ESP_ERROR_CHECK(esp_mcp_add_tool(mcp, tool));
+
+    int test_config = 12345;
+    esp_mcp_mgr_config_t config = {
+        .transport = mock_transport,
+        .config = &test_config,
+        .instance = mcp
+    };
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_register_endpoint(handle, "mcp_server", mcp));
+    ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+    mcp_test_send_initialize(handle);
+
+    const char *requests[] = {
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"default_tool\",\"arguments\":{}},\"id\":3}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"default_tool\"},\"id\":4}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"default_tool\",\"arguments\":{\"count\":0}},\"id\":5}",
+    };
+    const int expected[] = {42, 42, 0};
+    s_default_count_calls = 0;
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        uint8_t *outbuf = NULL;
+        uint16_t outlen = 0;
+        MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)requests[i], strlen(requests[i]), &outbuf, &outlen));
+        TEST_ASSERT_NOT_NULL(outbuf);
+        bool is_error = false;
+        cJSON *root = validate_and_parse_response(outbuf, outlen, &is_error);
+        TEST_ASSERT_NOT_NULL(root);
+        TEST_ASSERT_FALSE(is_error);
+        TEST_ASSERT_EQUAL_INT(i + 1, s_default_count_calls);
+        TEST_ASSERT_EQUAL_INT(expected[i], s_default_count_value);
+        cJSON_Delete(root);
+        ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    }
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+
 TEST_CASE("test_tools_call_parameter_validation", "[mcp][protocol][tools][call]")
 {
     esp_mcp_t *mcp = NULL;
@@ -3383,7 +3733,7 @@ TEST_CASE("test_tools_call_missing_parameter", "[mcp][protocol][tools][call]")
     esp_mcp_tool_t *tool = esp_mcp_tool_create("test_tool", "Test tool", test_tool_callback_bool);
     TEST_ASSERT_NOT_NULL(tool);
 
-    esp_mcp_property_t *prop = esp_mcp_property_create_with_bool("enabled", true);
+    esp_mcp_property_t *prop = esp_mcp_property_create("enabled", ESP_MCP_PROPERTY_TYPE_BOOLEAN);
     TEST_ASSERT_NOT_NULL(prop);
     ESP_ERROR_CHECK(esp_mcp_tool_add_property(tool, prop));
 
@@ -3402,27 +3752,33 @@ TEST_CASE("test_tools_call_missing_parameter", "[mcp][protocol][tools][call]")
     ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
     mcp_test_send_initialize(handle);
 
-    const char *tools_call_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"test_tool\",\"arguments\":{}},\"id\":3}";
-    uint8_t *outbuf = NULL;
-    uint16_t outlen = 0;
+    const char *requests[] = {
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"test_tool\",\"arguments\":{}},\"id\":3}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"test_tool\"},\"id\":4}",
+    };
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+        const char *tools_call_msg = requests[i];
+        uint8_t *outbuf = NULL;
+        uint16_t outlen = 0;
 
-    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)tools_call_msg, strlen(tools_call_msg), &outbuf, &outlen));
-    TEST_ASSERT_NOT_NULL(outbuf);
+        MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)tools_call_msg, strlen(tools_call_msg), &outbuf, &outlen));
+        TEST_ASSERT_NOT_NULL(outbuf);
 
-    bool is_error = false;
-    cJSON *root = validate_and_parse_response(outbuf, outlen, &is_error);
-    TEST_ASSERT_NOT_NULL(root);
+        bool is_error = false;
+        cJSON *root = validate_and_parse_response(outbuf, outlen, &is_error);
+        TEST_ASSERT_NOT_NULL(root);
 
-    cJSON *error = cJSON_GetObjectItem(root, "error");
-    TEST_ASSERT_NOT_NULL(error);
+        cJSON *error = cJSON_GetObjectItem(root, "error");
+        TEST_ASSERT_NOT_NULL(error);
 
-    cJSON *code = cJSON_GetObjectItem(error, "code");
-    TEST_ASSERT_NOT_NULL(code);
-    TEST_ASSERT_TRUE(cJSON_IsNumber(code));
-    TEST_ASSERT_EQUAL_INT(-32602, code->valueint);
+        cJSON *code = cJSON_GetObjectItem(error, "code");
+        TEST_ASSERT_NOT_NULL(code);
+        TEST_ASSERT_TRUE(cJSON_IsNumber(code));
+        TEST_ASSERT_EQUAL_INT(-32602, code->valueint);
 
-    cJSON_Delete(root);
-    esp_mcp_mgr_req_destroy_response(handle, outbuf);
+        cJSON_Delete(root);
+        esp_mcp_mgr_req_destroy_response(handle, outbuf);
+    }
     ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
     ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
@@ -5175,6 +5531,55 @@ TEST_CASE("test_protocol_2025_tasks_list_invalid_cursor", "[mcp][protocol][2025]
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
 }
 
+static cJSON *mcp_test_task_request(esp_mcp_mgr_handle_t handle, const char *request)
+{
+    uint8_t *outbuf = NULL;
+    uint16_t outlen = 0;
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)request, strlen(request), &outbuf, &outlen));
+    cJSON *root = parse_json_response(outbuf, outlen);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    TEST_ASSERT_NOT_NULL(root);
+    return root;
+}
+
+static cJSON *mcp_test_wait_for_task_result(esp_mcp_mgr_handle_t handle, const char *call_msg, const char *expected_status)
+{
+    cJSON *root = mcp_test_task_request(handle, call_msg);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    const cJSON *task = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "result"), "task");
+    const char *task_id = cJSON_GetStringValue(cJSON_GetObjectItem(task, "taskId"));
+    TEST_ASSERT_NOT_EMPTY(task_id);
+    char task_id_buf[48];
+    TEST_ASSERT_TRUE(strlen(task_id) < sizeof(task_id_buf));
+    strcpy(task_id_buf, task_id);
+    cJSON_Delete(root);
+
+    char request[256];
+    for (int i = 0; i < 200; ++i) {
+        snprintf(request, sizeof(request),
+                 "{\"jsonrpc\":\"2.0\",\"id\":\"get-%s-%d\",\"method\":\"tasks/get\",\"params\":{\"taskId\":\"%s\"}}",
+                 task_id_buf, i, task_id_buf);
+        root = mcp_test_task_request(handle, request);
+        TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+        const char *status = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(root, "result"), "status"));
+        TEST_ASSERT_NOT_NULL(status);
+        bool terminal = strcmp(status, "completed") == 0 || strcmp(status, "failed") == 0;
+        if (terminal) {
+            TEST_ASSERT_EQUAL_STRING(expected_status, status);
+        }
+        cJSON_Delete(root);
+        if (terminal) {
+            snprintf(request, sizeof(request),
+                     "{\"jsonrpc\":\"2.0\",\"id\":\"result-%s\",\"method\":\"tasks/result\",\"params\":{\"taskId\":\"%s\"}}",
+                     task_id_buf, task_id_buf);
+            return mcp_test_task_request(handle, request);
+        }
+        vTaskDelay(pdMS_TO_TICKS(10) + 1);
+    }
+    TEST_FAIL_MESSAGE("Task did not reach completed or failed");
+    return NULL;
+}
+
 TEST_CASE("test_protocol_2025_tasks_result_error_passthrough", "[mcp][protocol][2025][tasks]")
 {
     relax_memory_check = true;
@@ -5200,37 +5605,62 @@ TEST_CASE("test_protocol_2025_tasks_result_error_passthrough", "[mcp][protocol][
     ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
     mcp_test_send_initialize(handle);
 
-    uint8_t *outbuf = NULL;
-    uint16_t outlen = 0;
-    const char *call_msg =
-        "{\"jsonrpc\":\"2.0\",\"id\":\"task-error-call\",\"method\":\"tools/call\","
-        "\"params\":{\"name\":\"task.error.tool\",\"arguments\":{},\"task\":{}}}";
-    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)call_msg, strlen(call_msg), &outbuf, &outlen));
-    cJSON *call_root = parse_json_response(outbuf, outlen);
-    TEST_ASSERT_NOT_NULL(call_root);
-    TEST_ASSERT_NULL(cJSON_GetObjectItem(call_root, "error"));
-    cJSON *call_result = cJSON_GetObjectItem(call_root, "result");
-    TEST_ASSERT_NOT_NULL(call_result);
-    cJSON *task_obj = cJSON_GetObjectItem(call_result, "task");
-    TEST_ASSERT_NOT_NULL(task_obj);
-    cJSON *task_id = cJSON_GetObjectItem(task_obj, "taskId");
-    TEST_ASSERT_NOT_NULL(task_id);
-    TEST_ASSERT_TRUE(cJSON_IsString(task_id));
-    char task_id_buf[80] = {0};
-    snprintf(task_id_buf, sizeof(task_id_buf), "%s", task_id->valuestring);
-    cJSON_Delete(call_root);
-    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
-    outbuf = NULL;
+    const char *requests[] = {
+        "{\"jsonrpc\":\"2.0\",\"id\":\"task-error-empty\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"task.error.tool\",\"arguments\":{},\"task\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"task-error-omitted\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"task.error.tool\",\"task\":{}}}",
+    };
+    for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        cJSON *root = mcp_test_wait_for_task_result(handle, requests[i], "failed");
+        assert_error_code(root, -32602);
+        TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "result"));
+        cJSON_Delete(root);
+    }
 
-    char result_msg[256] = {0};
-    snprintf(result_msg, sizeof(result_msg), "{\"jsonrpc\":\"2.0\",\"id\":\"task-error-result\",\"method\":\"tasks/result\",\"params\":{\"taskId\":\"%s\"}}", task_id_buf);
-    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server", (const uint8_t *)result_msg, strlen(result_msg), &outbuf, &outlen));
-    cJSON *result_root = parse_json_response(outbuf, outlen);
-    TEST_ASSERT_NOT_NULL(result_root);
-    assert_error_code(result_root, -32602);
-    TEST_ASSERT_NULL(cJSON_GetObjectItem(result_root, "result"));
-    cJSON_Delete(result_root);
-    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+
+TEST_CASE("test_protocol_2025_tasks_default_with_omitted_arguments", "[mcp][protocol][2025][tasks]")
+{
+    relax_memory_check = true;
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+
+    esp_mcp_tool_t *tool = esp_mcp_tool_create("task.default.tool", "Task with default count", test_tool_callback_default_count);
+    TEST_ASSERT_NOT_NULL(tool);
+    esp_mcp_property_t *default_prop = esp_mcp_property_create_with_int_and_range("count", 42, 0, 100);
+    TEST_ASSERT_NOT_NULL(default_prop);
+    ESP_ERROR_CHECK(esp_mcp_tool_add_property(tool, default_prop));
+    ESP_ERROR_CHECK(esp_mcp_add_tool(mcp, tool));
+
+    int test_config = 12345;
+    esp_mcp_mgr_config_t config = {
+        .transport = mock_transport,
+        .config = &test_config,
+        .instance = mcp
+    };
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_register_endpoint(handle, "mcp_server", mcp));
+    ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+    mcp_test_send_initialize(handle);
+
+    atomic_store(&s_default_count_calls, 0);
+    const char *request =
+        "{\"jsonrpc\":\"2.0\",\"id\":\"task-default-omitted\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"task.default.tool\",\"task\":{}}}";
+    cJSON *root = mcp_test_wait_for_task_result(handle, request, "completed");
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(root, "error"));
+    const cJSON *result = cJSON_GetObjectItem(root, "result");
+    TEST_ASSERT_TRUE(cJSON_IsFalse(cJSON_GetObjectItem(result, "isError")));
+    const cJSON *content = cJSON_GetArrayItem(cJSON_GetObjectItem(result, "content"), 0);
+    TEST_ASSERT_EQUAL_STRING("42", cJSON_GetStringValue(cJSON_GetObjectItem(content, "text")));
+    TEST_ASSERT_EQUAL_INT(1, atomic_load(&s_default_count_calls));
+    TEST_ASSERT_EQUAL_INT(42, s_default_count_value);
+    cJSON_Delete(root);
 
     ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
     ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
@@ -6749,6 +7179,104 @@ TEST_CASE("test_protocol_duplicate_request_id_per_session", "[mcp][protocol][ses
     ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
 }
 
+TEST_CASE("test_default_session_request_ids_can_be_reused", "[mcp][protocol][session]")
+{
+    esp_mcp_t *mcp = NULL;
+    ESP_ERROR_CHECK(esp_mcp_create(&mcp));
+    int test_config = 12345;
+    esp_mcp_mgr_config_t config = {
+        .transport = mock_transport,
+        .config = &test_config,
+        .instance = mcp
+    };
+    esp_mcp_mgr_handle_t handle = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_init(config, &handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_register_endpoint(handle, "mcp_server", mcp));
+    ESP_ERROR_CHECK(esp_mcp_mgr_start(handle));
+
+    const char *init_msg =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,"
+        "\"params\":{\"protocolVersion\":\"2025-11-25\","
+        "\"clientInfo\":{\"name\":\"test_client\",\"version\":\"1.0\"},"
+        "\"capabilities\":{}}}";
+    uint8_t *outbuf = NULL;
+    uint16_t outlen = 0;
+    ESP_ERROR_CHECK(esp_mcp_mgr_set_request_context(handle, NULL, NULL, true));
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server",
+                                               (const uint8_t *)init_msg, strlen(init_msg),
+                                               &outbuf, &outlen));
+    TEST_ASSERT_NOT_NULL(outbuf);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+
+    const char *initialized_msg =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}";
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server",
+                                               (const uint8_t *)initialized_msg, strlen(initialized_msg),
+                                               &outbuf, &outlen));
+    TEST_ASSERT_NULL(outbuf);
+
+    const char *list_msg = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}";
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server",
+                                               (const uint8_t *)list_msg, strlen(list_msg),
+                                               &outbuf, &outlen));
+    cJSON *first = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(first);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(first, "error"));
+    cJSON_Delete(first);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server",
+                                               (const uint8_t *)list_msg, strlen(list_msg),
+                                               &outbuf, &outlen));
+    cJSON *dup = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(dup);
+    TEST_ASSERT_NOT_NULL(cJSON_GetObjectItem(dup, "error"));
+    cJSON_Delete(dup);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_clear_recent_request_ids(handle, NULL));
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server",
+                                               (const uint8_t *)list_msg, strlen(list_msg),
+                                               &outbuf, &outlen));
+    cJSON *after_clear = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(after_clear);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(after_clear, "error"));
+    cJSON_Delete(after_clear);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server",
+                                               (const uint8_t *)init_msg, strlen(init_msg),
+                                               &outbuf, &outlen));
+    cJSON *reinit = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(reinit);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(reinit, "error"));
+    cJSON_Delete(reinit);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+    outbuf = NULL;
+
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server",
+                                               (const uint8_t *)initialized_msg, strlen(initialized_msg),
+                                               &outbuf, &outlen));
+    TEST_ASSERT_NULL(outbuf);
+
+    MCP_TEST_REQ_HANDLE(esp_mcp_mgr_req_handle(handle, "mcp_server",
+                                               (const uint8_t *)list_msg, strlen(list_msg),
+                                               &outbuf, &outlen));
+    cJSON *after_reinit = parse_json_response(outbuf, outlen);
+    TEST_ASSERT_NOT_NULL(after_reinit);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(after_reinit, "error"));
+    cJSON_Delete(after_reinit);
+    ESP_ERROR_CHECK(esp_mcp_mgr_req_destroy_response(handle, outbuf));
+
+    ESP_ERROR_CHECK(esp_mcp_mgr_stop(handle));
+    ESP_ERROR_CHECK(esp_mcp_mgr_deinit(handle));
+    ESP_ERROR_CHECK(esp_mcp_destroy(mcp));
+}
+
 TEST_CASE("test_mgr_emit_message_and_legacy_destroy_api", "[mcp][mgr]")
 {
     esp_mcp_t *mcp = NULL;
@@ -7278,6 +7806,9 @@ void tearDown(void)
 
 void app_main(void)
 {
+#if CONFIG_MCP_TRANSPORT_HTTP_SERVER
+    test_case_uses_tcpip();
+#endif
     printf("MCP SDK TEST \n");
     unity_run_menu();
 }

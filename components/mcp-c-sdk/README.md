@@ -45,6 +45,20 @@ A comprehensive C SDK implementing the **Model Context Protocol (MCP)** for ESP3
 | Tasks (exp.) | `tasks/list/get/result/cancel`, task status notifications | `esp_mcp_mgr_post_tasks_list/get/result/cancel` |
 | Generic JSON-RPC | `esp_mcp_mgr_req_handle` / manager dispatch | `esp_mcp_mgr_post_request_json`, `esp_mcp_mgr_post_notification_json`, `esp_mcp_mgr_post_ping` |
 
+## Xiaozhi request metadata compatibility
+
+Alongside the existing MCP `2025-11-25` session APIs, the engine supports the Xiaozhi `2026-07-28` **discovery and tools subset**. This is not a migration of the HTTP transports or every MCP method to that revision.
+
+This dialect is disabled by default. Call `esp_mcp_set_xiaozhi_compatibility(mcp, true)` before starting a dedicated Xiaozhi transport. `esp_xiaozhi` enables it while chat is active and restores the borrowed engine's previous mode on stop or failed start. Use separate engine instances for simultaneous generic and Xiaozhi transports. Generic argument conversion, pagination, resources, prompts and tasks retain their existing behavior.
+
+Use `esp_mcp_set_xiaozhi_server_identity()` to supply the external board name and firmware version for Xiaozhi serverInfo. Strings are copied; NULL restores the application descriptor default. Generic serverInfo is unaffected.
+
+`server/discover`, `tools/list`, and `tools/call` accept `params._meta` with `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` on every request. Xiaozhi supports `2026-07-28` and `2024-11-05`; both dialects accept tool calls before initialize and permit reused request IDs. Modern replies include `resultType: complete` and server metadata; discovery/list replies include a private 60-second TTL. Xiaozhi requests do not change generic initialize state or request ID caches.
+
+Use `esp_mcp_tool_create_with_context()` to consume borrowed request metadata, session and authenticated subject; copy fields needed after the callback. `esp_mcp_tool_set_required_capabilities_json()` declares client capability requirements, `esp_mcp_tool_set_request_validator()` validates extension values, and `esp_mcp_tool_set_user_only()` controls list visibility. These setters, and `esp_mcp_set_extensions_json()`, must be configured before serving requests. HTTP authentication is unchanged; metadata does not authenticate a peer.
+
+Xiaozhi modern tool errors use `result.isError`; legacy errors use JSON-RPC `-32603`. Legacy image content uses the upstream JSON string wrapper; modern images use direct fields. These conventions apply only to engines with Xiaozhi compatibility enabled. Existing tool callbacks remain supported.
+
 ## 🌟 Features
 
 - **🚀 Clean API**: Intuitive interface for tool registration and management
@@ -443,7 +457,7 @@ curl -X POST http://your-esp32-ip/mcp \
   - Configurable port (default: 80)
   - Request `id`: supports number/string (null is invalid for requests)
   - Optional Bearer auth: `MCP_HTTP_AUTH_ENABLE` + `MCP_HTTP_AUTH_BEARER_TOKEN`
-  - If `CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE` is disabled, Bearer token must exactly match `CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN`
+  - With Bearer auth enabled and JWT verification disabled, the server initially uses `CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN`. A runtime set replaces the configured token for that instance. A clear makes protected endpoints reject Bearer tokens until a new token is set.
   - OAuth protected-resource metadata: `/.well-known/oauth-protected-resource` (`MCP_HTTP_OAUTH_METADATA_ENABLE`)
 - **Streamable HTTP (server) — behavior matrix** (implementation as of `esp_mcp_http_server.c`; excludes OAuth flow details):
 
@@ -490,6 +504,56 @@ curl -X POST http://your-esp32-ip/mcp \
   - Outbound MCP requests over HTTP POST
   - Sends `Accept: application/json, text/event-stream`
   - Sends `MCP-Protocol-Version` header by default
+
+### HTTP Server Integration
+
+**Bearer maintenance.** Use `esp_mcp_mgr_set_server_bearer_token()` or `esp_mcp_mgr_clear_server_bearer_token()` during a maintenance window. A change requires the built-in HTTP server instance's SDK SSE work to be idle. The busy period starts when the SDK reserves an SSE request, before HTTPD begins asynchronous handling. It continues while the request is active or the SDK is still completing its handback to HTTPD, including after the stream starts closing.
+
+Pass the token itself to the setter. Runtime values must match the `b64token` syntax in RFC 6750 Section 2.1. Use one or more ASCII letters, digits or `-._~+/` characters, optionally followed by `=` characters. The setter returns `ESP_ERR_INVALID_ARG` for a malformed value within the 128-byte limit and keeps the current credential, sessions, replay history and streams intact. This check applies to runtime values. The configured initial token is still used as provided.
+
+A change attempted while SDK SSE is busy returns `ESP_ERR_INVALID_STATE`. The call leaves the credential, sessions, replay history and existing stream state intact. Streams already closing can continue their usual cleanup. An active subscription can prevent emergency revocation through these APIs. While the instance stays in service, its current credential remains in effect until a change succeeds. When the instance's lifecycle state permits the call, setting the same valid value or repeating a clear succeeds without changing state, even while SSE is busy.
+
+Coordinate clients to end subscriptions and pause reconnects. A client disconnect or a successful DELETE can occur while the SDK is still completing handback. If SSE is busy on a running instance, use an application-defined retry interval and deadline. A busy result ends that attempt. The SDK provides neither a retry queue nor a completion callback. A successful change invalidates the instance's previous MCP sessions and replay history. To reconnect, initialize a new session with an accepted credential and discard the old session ID and `Last-Event-ID`. Already authorized ordinary requests may finish.
+
+These APIs require the built-in HTTP server with Bearer auth enabled and JWT verification disabled. They return `ESP_ERR_NOT_SUPPORTED` for JWT verification, disabled HTTP auth or a separate custom server transport. SDK SSE requests on the built-in server count toward the busy check even when the application configures custom HTTPD transport hooks. Application-owned HTTPD routes and their async requests are outside this check. With SSE disabled, supported Bearer builds can still set or clear the credential without the SSE busy restriction.
+
+**Rejecting requests with an unread body.** After sending an authorization rejection, MCP tries to discard already available data in the HTTPD task. It attempts at most 256 reads of up to 256 bytes each, with a total limit of `min(Content-Length, 64 KiB)`. The handler then returns an error so HTTPD deletes the session and skips its remaining-body purge.
+
+MCP selects the default TCP path only when both `httpd_config_t.open_fn` and `close_fn` are unset. When installing session send or receive overrides, explicitly configure at least one of these hooks to select the custom path and avoid the default TCP `shutdown(SHUT_WR)` and raw `recv()`. The default TCP discard itself posts no events. The custom receive callback must honor nonblocking mode and return immediately when data is unavailable or TLS reports a retry status such as `WANT_READ`. Keep waits for later data, locks, event queue space, and peer acknowledgments out of this callback.
+
+**Custom transport close and delivery.** MCP leaves the write side open and preserves the session's send callback. HTTPD calls `close_fn` before releasing the session contexts, and the socket may already be invalid. While the socket is valid, use the transport's send path for any required termination frame, such as TLS `close_notify`. Handle partial writes and errors, and close the socket if it is still valid. Clean up only objects private to the callback. Let HTTPD release registered user and transport session contexts through their registered cleanup functions. To release a context early, pass `NULL` as the context to the corresponding setter (`httpd_sess_set_ctx()` or `httpd_sess_set_transport_ctx()`) so HTTPD releases it once. Do not use session state from asynchronous work after the callback returns.
+
+A successful write means the local transport accepted the data. If request data remains unread, immediate close can cause a TCP reset that truncates the queued response or drops the termination frame. High latency or late body fragments can increase this risk. In host tests with a custom TCP transport, responses to the tested small and medium request bodies arrived in full at 0–10 ms one-way delay. Natural bursts of 64 KiB and 65537 B showed truncated responses and missing termination frames at 10 ms one-way delay. The same occurred for 70 KB and 200 KB bursts at 2, 5, and 10 ms. At 0 ms added delay, occasional truncation and missing termination frames after complete JSON responses were concentrated in the largest bursts. If your integration requires reliable termination frames for large requests over high-latency links, provide a delivery mechanism in the transport layer and verify it on the target link.
+
+**HTTPD and HTTPS event queues.** Each HTTPD instance processes sessions on a single task. Normal body reads through `httpd_req_recv()` can post `HTTP_SERVER_EVENT_ON_DATA`. With ESP-IDF's `esp_https_server`, the `httpd_ssl_recv()` callback can also post `HTTPS_SERVER_EVENT_ON_DATA` during normal reads and rejection cleanup. HTTPD lifecycle events also go to the default event loop. With events enabled, the default queue wait limit is 2000 ms per post. A timeout of `-1` permits an indefinite wait. A full queue can delay responses on other connections while that task waits. Under sustained backpressure, the waits can add up across the rejection cleanup's 256-byte reads.
+
+If other sessions must keep progressing while the event queue is full, disable both event families (`CONFIG_HTTPD_ENABLE_EVENTS` and `CONFIG_ESP_HTTPS_SERVER_EVENTS`) on versions with those switches, or set both `CONFIG_HTTPD_SERVER_EVENT_POST_TIMEOUT` and `CONFIG_ESP_HTTPS_SERVER_EVENT_POST_TIMEOUT` to `0` and accept dropped events when the queue fills. TLS processing, handshakes, and application callbacks can still take time.
+
+**HEAD authorization rejections.** Protected routes use native `httpd_resp_send(req, NULL, payload_len)`, with zero response body bytes and the same `Content-Length` as the equivalent `GET`. On ESP-IDF v5.4.5, v5.5.6, and v6.1, the native `HTTP_SERVER_EVENT_SENT_DATA` event still reports the declared representation length in `data_len`.
+
+**Known limitations.**
+
+- **Existing SSE shutdown behavior.** With SSE enabled on the built-in HTTP server (the default), `DELETE`, session expiry cleanup, or server stop can close an SDK-owned SSE connection before its asynchronous request is returned to HTTPD, including on ESP-IDF v5.4.2 and v6.1 with default TCP or custom HTTPD transport hooks.
+- **Avoiding early closure.** This SDK provides no API or callback that confirms the SDK has returned an SSE request to HTTPD, and a client disconnect or a successful `DELETE` does not confirm it. Before deleting a session, letting it expire, or stopping the server, allow enough idle time for all SDK SSE requests to finish, with no active subscribers and no reconnect attempts during that window. If the deployment cannot guarantee this, disable `CONFIG_MCP_HTTP_SSE_ENABLE` and use JSON over HTTP.
+- **Stop retry.** If `esp_mcp_mgr_stop()` times out, keep the manager and its transport resources available and retry stop after the outstanding SSE requests have been returned to HTTPD, then deinitialize the manager after stop succeeds.
+- **SSE response headers on ESP-IDF v5.4.2.** Response headers may be incorrect on `GET /mcp`, legacy `GET /mcp_sse`, and `POST /mcp` with an SSE-only `initialize` request, so prefer ESP-IDF v6.1 for SSE or disable `CONFIG_MCP_HTTP_SSE_ENABLE` for JSON-only operation.
+- **Maintenance rotation validation.** On an ESP32-C3 without PSRAM running ESP-IDF v6.1, maintenance rotation passed 10 of 10 device rounds with SSE enabled and plaintext HTTP over default TCP on the device's loopback interface, with real Wi-Fi round-trip latency, TLS, ESP-IDF v5.4.2, device custom transports, scope-enabled authentication, JWT, auth-off, and SSE-off outside the device test scope.
+
+#### HTTPS listener
+
+Use `esp_mcp_mgr_set_http_listener()` from `esp_mcp_http_listener.h` after manager init and before the first start. Keep the built-in HTTP server transport and pass an `httpd_config_t` to manager init. The paired start callback receives its minimum URI capacity and returns a dedicated HTTPD handle. An HTTPS backend creates a fresh `HTTPD_SSL_CONFIG_DEFAULT()` on every start and uses `httpd_ssl_start()` and `httpd_ssl_stop()`. The application declares its own `esp_https_server` dependency and keeps the PEM and context valid through manager deinit.
+
+Set the listener's HTTPS flag and disable `CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE`. Configuration returns `ESP_ERR_NOT_SUPPORTED` when HTTPS and metadata are both enabled. The HTTPS Bearer challenge omits `resource_metadata`. The supported example profile uses JSON with a preconfigured Bearer token and `CONFIG_MCP_HTTP_SSE_ENABLE` disabled. The SDK still manages instance authentication, sessions and maintenance rotation.
+
+Use static routes with the opt-in listener. In one application control flow, isolate the new listener from all request sources before start. This includes all interfaces, IPv6, loopback clients and direct application dispatch. Keep it isolated until the SDK has installed global routes and the application has completed all endpoint changes. Publish only after all required routes are installed. After publication, change routes by stopping successfully, restoring isolation and starting a new listener. The SDK relies on the application to keep this isolation window.
+
+If route setup fails, keep the listener isolated and unpublished. Stop before restarting. A failed backend stop leaves the original handle valid for retry under the callback contract. Keep the manager, engine and listener context alive until stop succeeds. The SDK drain timeout covers work before the backend stop call. ESP-IDF can block independently while stopping its listener.
+
+On stock ESP-IDF v5.4 through v5.4.3, v5.5 through v5.5.3, and v6.0, `httpd_ssl_start()` may leave TLS allocations behind if the underlying HTTP server fails to start after the TLS context is created. No usable listener handle is returned. Keep the listener isolated and unpublished. For in-process startup retries, use a backend with TLS start-failure cleanup. The first fixed releases in the affected series are v5.4.4, v5.5.4, and v6.0.1.
+
+On stock ESP-IDF v5.4 through v5.4.5, v5.5 through v5.5.5, and v6.0 through v6.0.2, failing to allocate the URI copy during route registration can leave a stale route slot. Keep the listener isolated and unpublished. Ordinary stop or retry may fail to recover it. Rollback after exhausting handler slots covers a separate path.
+
+The [HTTPS example](../../examples/mcp/mcp_https_server/README.md) shows certificate configuration and a client request sequence.
 
 ### Custom Transport
 

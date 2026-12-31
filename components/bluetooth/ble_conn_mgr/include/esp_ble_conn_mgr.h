@@ -133,6 +133,7 @@ typedef struct {
     uint8_t sid;                              /*!< Extended: Advertising Set ID; 0 if legacy */
     uint16_t adv_data_len;                    /*!< Octets valid in adv_data (this fragment; extended adv may span multiple events) */
     uint8_t adv_data[ESP_BLE_CONN_SCAN_RESULT_ADV_MAX_LEN]; /*!< Advertising data fragment */
+    bool is_connectable;                      /*!< Connectable advertising report, excluding scan responses */
 } esp_ble_conn_scan_result_t;
 
 typedef bool (*esp_ble_conn_scan_cb_t)(const esp_ble_conn_scan_result_t *result, void *arg);
@@ -416,7 +417,7 @@ typedef enum {
     ESP_BLE_CONN_EVENT_CONNECTED            = 3,    /*!< When a new connection was established, the event comes */
     ESP_BLE_CONN_EVENT_DISCONNECTED         = 4,    /*!< When a connection was terminated, the event comes */
     ESP_BLE_CONN_EVENT_DATA_RECEIVE         = 5,    /*!< When notification, indication, or peripheral write data (uuid_fn NULL) is delivered to the application, the event comes */
-    ESP_BLE_CONN_EVENT_DISC_COMPLETE        = 6,    /*!< When the ble discover service complete, the event comes */
+    ESP_BLE_CONN_EVENT_DISC_COMPLETE        = 6,    /*!< When peer GATT discovery completes; event_data is disc_complete.conn_handle */
 
     ESP_BLE_CONN_EVENT_PERIODIC_REPORT      = 7,    /*!< Periodic advertising report; see esp_ble_conn_periodic_report_t. */
     ESP_BLE_CONN_EVENT_PERIODIC_SYNC_LOST   = 8,    /*!< When the periodic sync lost, the event comes */
@@ -428,6 +429,11 @@ typedef enum {
     ESP_BLE_CONN_EVENT_ENC_CHANGE           = 14,   /*!< When link encryption state changes (pairing/encryption complete or failed), the event comes */
     ESP_BLE_CONN_EVENT_PASSKEY_ACTION       = 15,   /*!< When passkey input/display/confirm is needed during pairing, the event comes */
     ESP_BLE_CONN_EVENT_DEVICE_NAME_CHANGED  = 16,   /*!< When the GAP device name is changed locally or via GATT write, the event comes */
+    ESP_BLE_CONN_EVENT_PER_SUBEV_DATA_REQ   = 17,   /*!< PAwR: controller requests subevent data; see esp_ble_conn_pawr_subev_data_req_t */
+    ESP_BLE_CONN_EVENT_PER_SUBEV_RESP       = 18,   /*!< PAwR: response received in a response slot; see esp_ble_conn_pawr_subev_resp_t */
+    ESP_BLE_CONN_EVENT_PERIODIC_TRANSFER    = 19,   /*!< PAST: sync established via transfer; see esp_ble_conn_periodic_transfer_t */
+    ESP_BLE_CONN_EVENT_CONNECT_FAILED        = 20,   /*!< Outgoing connection attempt failed before a handle was assigned */
+    ESP_BLE_CONN_EVENT_PHY_UPDATE_COMPLETE   = 21,   /*!< LE PHY update procedure completed; check phy_update.status */
 } esp_ble_conn_event_t;
 
 /**
@@ -517,6 +523,7 @@ typedef struct {
         uint16_t adv_uuid16;                        /*!< 16-bit UUID (when adv_uuid_type is BLE_CONN_UUID_TYPE_16) */
         uint8_t  adv_uuid128[BLE_UUID128_VAL_LEN];  /*!< 128-bit UUID (when adv_uuid_type is BLE_CONN_UUID_TYPE_128) */
     };                                              /*!< Service UUID for advertising */
+    int32_t auto_connect_timeout_ms;                /*!< Timeout for scan-triggered connections; 0 uses 30000 ms */
 } esp_ble_conn_config_t;
 
 /**
@@ -545,6 +552,12 @@ typedef struct {
     uint8_t adv_phy;                                /*!< Advertising PHY*/
     uint16_t per_adv_ival;                          /*!< Periodic advertising interval */
     uint8_t adv_clk_accuracy;                       /*!< Advertiser clock accuracy */
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    uint8_t num_subevents;                          /*!< PAwR: number of subevents (0 = classic PA) */
+    uint8_t subevent_interval;                      /*!< PAwR: interval between subevents (N * 1.25 ms) */
+    uint8_t response_slot_delay;                    /*!< PAwR: delay to first response slot (N * 1.25 ms) */
+    uint8_t response_slot_spacing;                  /*!< PAwR: spacing between response slots (N * 0.125 ms) */
+#endif
 } esp_ble_conn_periodic_sync_t;
 
 /**
@@ -560,6 +573,10 @@ typedef struct {
     uint8_t data_status;                            /*!< Advertising data status*/
     uint8_t data_length;                            /*!< Advertising Data length */
     uint8_t data[ESP_BLE_CONN_PERIODIC_REPORT_DATA_MAX_LEN]; /*!< Advertising data payload copy */
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    uint16_t event_counter;                         /*!< PAwR: paEventCounter of the received packet */
+    uint8_t subevent;                               /*!< PAwR: subevent index */
+#endif
 } esp_ble_conn_periodic_report_t;
 
 /**
@@ -569,6 +586,106 @@ typedef struct {
     uint16_t sync_handle;                           /*!< Periodic sync handle */
     int reason;                                     /*!< Reason for sync lost */
 } esp_ble_conn_periodic_sync_lost_t;
+
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+/**
+ * @brief   PAwR periodic advertising parameters (advertiser / AP).
+ */
+typedef struct {
+    bool include_tx_power;                          /*!< Include TX power in advertising PDU */
+    uint16_t itvl_min;                              /*!< Min interval in 1.25 ms units (0 = stack default) */
+    uint16_t itvl_max;                              /*!< Max interval in 1.25 ms units (0 = stack default) */
+    uint8_t num_subevents;                          /*!< Number of subevents; 0 = classic periodic (no responses) */
+    uint8_t subevent_interval;                      /*!< Interval between subevents (N * 1.25 ms) */
+    uint8_t response_slot_delay;                    /*!< Delay to first response slot (N * 1.25 ms) */
+    uint8_t response_slot_spacing;                  /*!< Spacing between response slots (N * 0.125 ms) */
+    uint8_t num_response_slots;                     /*!< Response slots per subevent; 0 ignores delay/spacing */
+} esp_ble_conn_pawr_params_t;
+
+/**
+ * @brief   One subevent payload for esp_ble_conn_pawr_subev_data_set().
+ */
+typedef struct {
+    uint8_t subevent;                               /*!< Subevent index to set data for */
+    uint8_t response_slot_start;                    /*!< First response slot to listen to */
+    uint8_t response_slot_count;                    /*!< Number of response slots to listen to */
+    const uint8_t *data;                            /*!< Subevent advertising data (may be NULL if data_len is 0) */
+    uint16_t data_len;                              /*!< Data length in bytes */
+} esp_ble_conn_pawr_subev_data_t;
+
+/**
+ * @brief   PAwR subevent data request (ESP_BLE_CONN_EVENT_PER_SUBEV_DATA_REQ).
+ *
+ * Application should call esp_ble_conn_pawr_subev_data_set() to supply payloads.
+ */
+typedef struct {
+    uint8_t adv_handle;                             /*!< Advertising set handle */
+    uint8_t subevent_start;                         /*!< First subevent needing data */
+    uint8_t subevent_data_count;                    /*!< Number of consecutive subevents needing data */
+} esp_ble_conn_pawr_subev_data_req_t;
+
+/**
+ * @brief   PAwR response received in a slot (ESP_BLE_CONN_EVENT_PER_SUBEV_RESP).
+ *
+ * @note    @c data is an inline copy; no free() is required by the event handler.
+ */
+typedef struct {
+    uint8_t subevent;                               /*!< Subevent in which the response was received */
+    uint8_t adv_handle;                             /*!< Advertising set handle */
+    uint8_t tx_status;                              /*!< 0 if subevent indication was transmitted */
+    int8_t tx_power;                                /*!< Response TX power in dBm */
+    int8_t rssi;                                    /*!< Response RSSI in dBm */
+    uint8_t cte_type;                               /*!< CTE type */
+    uint8_t response_slot;                          /*!< Response slot index */
+    uint8_t data_status;                            /*!< Data status */
+    uint8_t data_length;                            /*!< Response data length */
+    uint8_t data[ESP_BLE_CONN_PERIODIC_REPORT_DATA_MAX_LEN]; /*!< Response payload copy */
+} esp_ble_conn_pawr_subev_resp_t;
+
+/**
+ * @brief   Parameters for Tag response slot TX (esp_ble_conn_pawr_response_data_set).
+ */
+typedef struct {
+    uint16_t request_event;                         /*!< Periodic advertising event counter to respond to */
+    uint8_t request_subevent;                       /*!< Request subevent */
+    uint8_t response_subevent;                      /*!< Subevent in which to send the response */
+    uint8_t response_slot;                          /*!< Response slot index */
+} esp_ble_conn_pawr_response_params_t;
+#endif /* CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP */
+
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+/**
+ * @brief   Parameters for creating a periodic advertising sync.
+ */
+typedef struct {
+    uint16_t skip;                                  /*!< Max periodic events the controller may skip */
+    uint16_t sync_timeout;                          /*!< Sync timeout in 10 ms units */
+    bool reports_disabled;                          /*!< Initially disable periodic reports if true */
+} esp_ble_conn_periodic_sync_params_t;
+#endif
+
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+/**
+ * @brief   PAST sync established (ESP_BLE_CONN_EVENT_PERIODIC_TRANSFER).
+ */
+typedef struct {
+    uint8_t status;                                 /*!< 0 on success */
+    uint16_t sync_handle;                           /*!< Periodic sync handle (valid on success) */
+    uint16_t conn_handle;                           /*!< ACL connection used for the transfer */
+    uint16_t service_data;                          /*!< Service data from the transfer */
+    uint8_t sid;                                    /*!< Advertising Set ID */
+    uint8_t adv_addr[6];                            /*!< Advertiser address */
+    uint8_t adv_phy;                                /*!< Advertising PHY */
+    uint16_t per_adv_itvl;                          /*!< Periodic advertising interval */
+    uint8_t adv_clk_accuracy;                       /*!< Advertiser clock accuracy */
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    uint8_t num_subevents;                          /*!< PAwR: number of subevents */
+    uint8_t subevent_interval;                      /*!< PAwR: subevent interval */
+    uint8_t response_slot_delay;                    /*!< PAwR: response slot delay */
+    uint8_t response_slot_spacing;                  /*!< PAwR: response slot spacing */
+#endif
+} esp_ble_conn_periodic_transfer_t;
+#endif /* CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER */
 
 /**
  * @brief   This structure represents CCCD (Client Characteristic Configuration Descriptor) update event.
@@ -650,7 +767,17 @@ typedef struct {
             uint16_t conn_handle;                         /*!< Connection handle */
             uint8_t peer_addr[6];                         /*!< Peer address (big-endian) */
             uint8_t peer_addr_type;                      /*!< Peer address type: esp_ble_conn_addr_type_t */
+            uint32_t attempt_id;                          /*!< Tracked initiator ID, zero for all other connections */
         } connected;                                     /*!< ESP_BLE_CONN_EVENT_CONNECTED */
+        struct {
+            int status;                                   /*!< GAP status or synchronous host error for a failed outgoing connection */
+            uint8_t peer_addr[6];                         /*!< Pending peer address */
+            uint8_t peer_addr_type;                       /*!< Pending peer address type */
+            uint32_t attempt_id;                          /*!< Tracked initiator ID, zero for untracked attempts */
+        } connect_failed;                                /*!< ESP_BLE_CONN_EVENT_CONNECT_FAILED */
+        struct {
+            uint16_t conn_handle;                         /*!< Connection handle whose GATT discovery finished */
+        } disc_complete;                                  /*!< ESP_BLE_CONN_EVENT_DISC_COMPLETE */
         struct {
             uint16_t conn_handle;                         /*!< Connection handle */
             uint16_t reason;                              /*!< Disconnect reason (stack/HCI error code) */
@@ -661,6 +788,13 @@ typedef struct {
         esp_ble_conn_periodic_report_t periodic_report;   /*!< ESP_BLE_CONN_EVENT_PERIODIC_REPORT */
         esp_ble_conn_periodic_sync_lost_t periodic_sync_lost; /*!< ESP_BLE_CONN_EVENT_PERIODIC_SYNC_LOST */
         esp_ble_conn_periodic_sync_t periodic_sync;       /*!< ESP_BLE_CONN_EVENT_PERIODIC_SYNC */
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+        esp_ble_conn_pawr_subev_data_req_t pawr_subev_data_req; /*!< ESP_BLE_CONN_EVENT_PER_SUBEV_DATA_REQ */
+        esp_ble_conn_pawr_subev_resp_t pawr_subev_resp;   /*!< ESP_BLE_CONN_EVENT_PER_SUBEV_RESP */
+#endif
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+        esp_ble_conn_periodic_transfer_t periodic_transfer; /*!< ESP_BLE_CONN_EVENT_PERIODIC_TRANSFER */
+#endif
         esp_ble_conn_cccd_update_t cccd_update;           /*!< ESP_BLE_CONN_EVENT_CCCD_UPDATE */
         struct {
             uint16_t conn_handle;                         /*!< Connection handle */
@@ -672,6 +806,12 @@ typedef struct {
             int status;                                   /*!< Update status (0 on success, non-zero on failure) */
             esp_ble_conn_params_t params;                 /*!< Updated connection parameters */
         } conn_param_update;                               /*!< ESP_BLE_CONN_EVENT_CONN_PARAM_UPDATE */
+        struct {
+            uint16_t conn_handle;                         /*!< Connection handle */
+            int status;                                   /*!< 0 on success, non-zero on failure */
+            uint8_t tx_phy;                               /*!< Current TX PHY: esp_ble_conn_phy_t */
+            uint8_t rx_phy;                               /*!< Current RX PHY: esp_ble_conn_phy_t */
+        } phy_update;                                     /*!< ESP_BLE_CONN_EVENT_PHY_UPDATE_COMPLETE */
         esp_ble_conn_scan_result_t scan_result;           /*!< ESP_BLE_CONN_EVENT_SCAN_RESULT */
         struct {
             uint16_t conn_handle;                         /*!< Connection handle */
@@ -766,15 +906,17 @@ esp_err_t esp_ble_conn_stop(void);
 esp_err_t esp_ble_conn_set_mtu(uint16_t mtu);
 
 /**
- * @brief This api is typically used to connect actively
+ * @brief Wait for a BLE connection event. This function does not initiate a connection.
+ *
+ * @param[in] duration_ms  Maximum time to wait in milliseconds (must be positive).
  *
  * @return
  *  - ESP_OK on success
- *  - ESP_ERR_INVALID_ARG if BLE connection manager is not initialized
+ *  - ESP_ERR_INVALID_ARG if BLE connection manager is not initialized or duration_ms is invalid
  *  - ESP_ERR_TIMEOUT if connect event is not received within wait timeout
  *  - ESP_FAIL on other error
  */
-esp_err_t esp_ble_conn_connect(void);
+esp_err_t esp_ble_conn_connect(int32_t duration_ms);
 
 /**
  * @brief This api is typically used to disconnect actively
@@ -793,18 +935,92 @@ esp_err_t esp_ble_conn_disconnect(void);
  *
  * @param[in] peer_addr      Peer BLE address (6 bytes)
  * @param[in] peer_addr_type  Peer address type: esp_ble_conn_addr_type_t
+ * @param[in] duration_ms     GAP connection initiation timeout in milliseconds (must be positive).
  *
  * @note Only one outgoing connection attempt is allowed at a time.
  *       Returns ESP_ERR_INVALID_STATE if a connection attempt is already in progress.
  *
  * @return
- *  - ESP_OK on success (connection initiated; result via ESP_BLE_CONN_EVENT_CONNECTED/DISCONNECTED)
+ *  - ESP_OK on success (connection initiated; result via ESP_BLE_CONN_EVENT_CONNECTED/CONNECT_FAILED)
  *  - ESP_ERR_INVALID_ARG on invalid parameters
  *  - ESP_ERR_INVALID_STATE if max connections reached, peer already connected/pending, or another attempt in progress
  *  - ESP_ERR_NOT_SUPPORTED if Central role is not enabled
  *  - ESP_FAIL if connection initiation fails
  */
-esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type);
+esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type, int32_t duration_ms);
+
+/**
+ * @brief   Like esp_ble_conn_connect_to_addr(), with a caller-supplied attempt ID.
+ *
+ * Use a unique nonzero ID for each initiation, including retries to the same peer.
+ * CONNECTED and CONNECT_FAILED carry that ID. Do not reuse it while a late GAP
+ * callback is possible. Zero is reserved for untracked connections.
+ *
+ * @return Same as esp_ble_conn_connect_to_addr(); zero ID returns ESP_ERR_INVALID_ARG.
+ */
+esp_err_t esp_ble_conn_connect_to_addr_tracked(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                               int32_t duration_ms, uint32_t attempt_id);
+
+/**
+ * @brief   Connect to a synchronized peer via PAwR AUX_CONNECT_REQ.
+ *
+ * Used after PAST: the Tag is no longer connectable-advertising, so ACL
+ * `esp_ble_conn_connect_to_addr()` cannot find it. The connection request is
+ * sent in the given PAwR subevent of the local periodic advertising train
+ * (`ext_adv_handle`).
+ *
+ * @param[in] peer_addr       Peer BLE address (6 bytes)
+ * @param[in] peer_addr_type  Peer address type: esp_ble_conn_addr_type_t
+ * @param[in] subevent        PAwR subevent index (ESL Group_ID)
+ * @param[in] duration_ms     How long the host waits for connection complete, in milliseconds.
+ *                            AUX_CONNECT_REQ is sent on the next subevent, so this
+ *                            must be longer than one periodic advertising interval.
+ *
+ * @return
+ *  - ESP_OK on success (connection initiated; result via ESP_BLE_CONN_EVENT_CONNECTED/CONNECT_FAILED)
+ *  - ESP_ERR_INVALID_ARG on invalid parameters
+ *  - ESP_ERR_INVALID_STATE if max connections reached, peer already connected/pending, or another attempt in progress
+ *  - ESP_ERR_NOT_SUPPORTED if Central role or PAwR is not enabled
+ *  - ESP_FAIL if connection initiation fails
+ */
+esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                           uint8_t subevent, int32_t duration_ms);
+
+/**
+ * @brief   Cancel an in-progress outgoing GAP connect.
+ *
+ * Blocks until NimBLE reports the attempt failed (or 1 s). The pending entry
+ * is removed only by the CONNECT failure event. On timeout, if
+ * `ble_gap_conn_cancel()` fails, or if no GAP connect is active, pending is
+ * left in place so a late CONNECT success still runs GATT discovery.
+ * Safe to call when no connect is active. Must not be invoked from the NimBLE
+ * host / GAP callback.
+ *
+ * @return
+ *  - ESP_OK if the GAP connect procedure is idle, or NimBLE reported failure
+ *  - ESP_ERR_INVALID_STATE if BLE connection manager is not initialized
+ *  - ESP_ERR_TIMEOUT if the controller did not drop the procedure in time
+ *    (pending entry kept)
+ *  - ESP_ERR_NOT_SUPPORTED if Central role is not enabled
+ *  - ESP_FAIL if `ble_gap_conn_cancel()` fails (pending entry kept)
+ */
+esp_err_t esp_ble_conn_connect_cancel(void);
+
+/**
+ * @brief   Retire only the pending outgoing attempt with this nonzero ID.
+ *
+ * Requests GAP cancellation without waiting for a controller event. Once retired,
+ * late results are suppressed and a late ACL is terminated even if GAP cancellation
+ * failed. If CONNECT already won, use esp_ble_conn_disconnect_by_handle() on the
+ * matching CONNECTED event instead.
+ *
+ * @return ESP_OK if retired and GAP was idle or cancellation was requested;
+ *         ESP_FAIL if retired but the GAP cancel request failed;
+ *         ESP_ERR_NOT_FOUND if this ID is no longer pending;
+ *         ESP_ERR_INVALID_ARG for zero, ESP_ERR_INVALID_STATE before initialization,
+ *         or ESP_ERR_NOT_SUPPORTED without Central role.
+ */
+esp_err_t esp_ble_conn_connect_cancel_tracked(uint32_t attempt_id);
 
 /**
  * @brief   Disconnect a BLE connection by handle.
@@ -814,6 +1030,7 @@ esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_
  * @return
  *  - ESP_OK on success
  *  - ESP_ERR_INVALID_ARG if conn_handle is BLE_CONN_HANDLE_INVALID or out of range
+ *  - ESP_ERR_NOT_FOUND if the link is already gone, usually closed by the peer
  *  - ESP_FAIL if disconnect fails
  */
 esp_err_t esp_ble_conn_disconnect_by_handle(uint16_t conn_handle);
@@ -1026,6 +1243,11 @@ esp_err_t esp_ble_conn_set_data_len(uint16_t conn_handle, uint16_t tx_octets, ui
 /**
  * @brief   Configure advertising parameters.
  *
+ * @note    The parameters are stored and take effect the next time advertising
+ *          starts. Unlike @c esp_ble_conn_adv_data_set(), this does not reapply
+ *          them to an advertising instance that is already active; stop and
+ *          start advertising to change the parameters of a live instance.
+ *
  * @param[in] params  Advertising parameters (NULL to use defaults)
  *
  * @return
@@ -1033,6 +1255,40 @@ esp_err_t esp_ble_conn_set_data_len(uint16_t conn_handle, uint16_t tx_octets, ui
  *  - ESP_ERR_INVALID_STATE if BLE connection manager is not initialized
  */
 esp_err_t esp_ble_conn_adv_params_set(const esp_ble_conn_adv_params_t *params);
+
+/**
+ * @brief   Read back the configured advertising parameters.
+ *
+ * @note    This reports intent, not what is on air: the block returned is the
+ *          one that is or would be programmed at the next advertising start.
+ *          Use @c esp_ble_conn_adv_is_active() to find out whether the
+ *          controller is advertising with it.
+ *
+ * @param[out] out_params  Receives the currently configured parameters.
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_STATE if BLE connection manager is not initialized
+ *  - ESP_ERR_INVALID_ARG if out_params is NULL
+ */
+esp_err_t esp_ble_conn_adv_params_get(esp_ble_conn_adv_params_t *out_params);
+
+/**
+ * @brief   Rebuild the controller whitelist from the bonded peers in the store.
+ *
+ * Reads the identity addresses of all currently bonded peers and installs them
+ * as the controller whitelist (ble_gap_wl_set), so advertising/scanning with
+ * filter_policy = ESP_BLE_CONN_SCAN_FILT_USE_WL only admits bonded peers.
+ *
+ * Call after a bond is added or removed. RPA peers are resolved via NimBLE's own
+ * resolving list, which it maintains from bonds when CONFIG_BT_NIMBLE_HS_PVCY is
+ * enabled, so this helper manages only the plain whitelist.
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_FAIL if reading bonds or setting the whitelist fails
+ */
+esp_err_t esp_ble_conn_whitelist_sync_bonds(void);
 
 /**
  * @brief   Set local GAP device name.
@@ -1100,6 +1356,167 @@ esp_err_t esp_ble_conn_scan_rsp_data_set(const uint8_t *data, uint16_t len);
  */
 esp_err_t esp_ble_conn_periodic_adv_data_set(const uint8_t *data, uint16_t len);
 
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+/**
+ * @brief   Set PAwR / periodic advertising parameters used on the next periodic train configure/start.
+ *
+ * @param[in] params  PAwR parameters. Must not be NULL.
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_STATE if BLE connection manager is not initialized
+ *  - ESP_ERR_INVALID_ARG if params is NULL
+ *  - ESP_ERR_NOT_SUPPORTED if PAwR is not enabled
+ */
+esp_err_t esp_ble_conn_pawr_params_set(const esp_ble_conn_pawr_params_t *params);
+
+/**
+ * @brief   Supply PAwR subevent data (typically from ESP_BLE_CONN_EVENT_PER_SUBEV_DATA_REQ).
+ *
+ * @param[in] num_subevents  Number of entries in @p items (1 .. CONFIG_BLE_CONN_MGR_PAWR_MAX_SUBEV_SET)
+ * @param[in] items          Subevent data descriptors
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_STATE if BLE connection manager is not initialized
+ *  - ESP_ERR_INVALID_ARG on bad arguments
+ *  - ESP_ERR_NO_MEM on allocation failure
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if PAwR is not enabled
+ */
+esp_err_t esp_ble_conn_pawr_subev_data_set(uint8_t num_subevents, const esp_ble_conn_pawr_subev_data_t *items);
+
+/**
+ * @brief   Select which PAwR subevents to follow on an established sync (Tag).
+ *
+ * @param[in] sync_handle       Periodic sync handle
+ * @param[in] include_tx_power  Include TX power if non-zero
+ * @param[in] num_subevents     Number of subevent indices in @p subevents
+ * @param[in] subevents         Array of subevent indices
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_ARG on bad arguments
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if PAwR is not enabled
+ */
+esp_err_t esp_ble_conn_pawr_sync_subev(uint16_t sync_handle, uint8_t include_tx_power,
+                                       uint8_t num_subevents, const uint8_t *subevents);
+
+/**
+ * @brief   Set response data for a PAwR response slot (Tag).
+ *
+ * @param[in] sync_handle  Periodic sync handle
+ * @param[in] params       Response timing parameters
+ * @param[in] data         Response payload (may be NULL if len is 0)
+ * @param[in] len          Payload length
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_ARG on bad arguments
+ *  - ESP_ERR_NO_MEM on allocation failure
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if PAwR is not enabled
+ */
+esp_err_t esp_ble_conn_pawr_response_data_set(uint16_t sync_handle,
+                                              const esp_ble_conn_pawr_response_params_t *params,
+                                              const uint8_t *data, uint16_t len);
+#endif /* CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP */
+
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+/**
+ * @brief   Create a periodic advertising sync (scan-based).
+ *
+ * @param[in] addr       Advertiser address (6 bytes)
+ * @param[in] addr_type  Advertiser address type
+ * @param[in] sid        Advertising SID (0..15)
+ * @param[in] params     Sync parameters (NULL uses skip=0, timeout=4000, reports enabled)
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_STATE if BLE connection manager is not initialized
+ *  - ESP_ERR_INVALID_ARG if addr is NULL
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if periodic sync path is not enabled
+ */
+esp_err_t esp_ble_conn_periodic_sync_create(const uint8_t addr[6], uint8_t addr_type, uint8_t sid,
+                                            const esp_ble_conn_periodic_sync_params_t *params);
+
+/**
+ * @brief   Terminate an established periodic advertising sync.
+ *
+ * @param[in] sync_handle  Periodic sync handle
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if periodic sync path is not enabled
+ */
+esp_err_t esp_ble_conn_periodic_sync_terminate(uint16_t sync_handle);
+
+/**
+ * @brief   Enable or disable periodic advertising reports for a sync.
+ *
+ * @param[in] sync_handle  Periodic sync handle
+ * @param[in] enable       true to enable reports
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if not available in this build
+ */
+esp_err_t esp_ble_conn_periodic_sync_reporting(uint16_t sync_handle, bool enable);
+#endif /* PERIODIC_SYNC || PERIODIC_SYNC_TRANSFER */
+
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+/**
+ * @brief   Transfer sync info for the local periodic / PAwR train over an ACL link (AP / PAST TX).
+ *
+ * Uses the connection manager extended advertising instance.
+ *
+ * @param[in] conn_handle   ACL connection handle of the peer (Tag)
+ * @param[in] service_data  Service data included in the PAST PDU
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_STATE if BLE connection manager is not initialized
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if PAST is not enabled
+ */
+esp_err_t esp_ble_conn_periodic_sync_set_info(uint16_t conn_handle, uint16_t service_data);
+
+/**
+ * @brief   Transfer an already-synced periodic train to a peer over ACL (PAST TX of remote sync).
+ *
+ * @param[in] sync_handle   Local sync handle to transfer
+ * @param[in] conn_handle   ACL connection handle of the peer
+ * @param[in] service_data  Service data included in the PAST PDU
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if PAST is not enabled
+ */
+esp_err_t esp_ble_conn_periodic_sync_transfer(uint16_t sync_handle, uint16_t conn_handle, uint16_t service_data);
+
+/**
+ * @brief   Enable or disable PAST reception on an ACL link (Tag / PAST RX).
+ *
+ * When a transfer arrives, ESP_BLE_CONN_EVENT_PERIODIC_TRANSFER is posted. Reception is then
+ * disabled until this API is called again.
+ *
+ * @param[in] conn_handle  ACL connection handle
+ * @param[in] params       Sync parameters for the received train; NULL disables reception
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_STATE if BLE connection manager is not initialized
+ *  - ESP_FAIL on stack error
+ *  - ESP_ERR_NOT_SUPPORTED if PAST is not enabled
+ */
+esp_err_t esp_ble_conn_periodic_sync_receive(uint16_t conn_handle, const esp_ble_conn_periodic_sync_params_t *params);
+#endif /* CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER */
+
 /**
  * @brief   Start advertising (peripheral role).
  *
@@ -1111,7 +1528,7 @@ esp_err_t esp_ble_conn_periodic_adv_data_set(const uint8_t *data, uint16_t len);
 esp_err_t esp_ble_conn_adv_start(void);
 
 /**
- * @brief   Stop advertising (peripheral role).
+ * @brief   Stop legacy or extended advertising without disabling periodic advertising.
  *
  * @return
  *  - ESP_OK on success
@@ -1119,6 +1536,42 @@ esp_err_t esp_ble_conn_adv_start(void);
  *  - ESP_FAIL on other error
  */
 esp_err_t esp_ble_conn_adv_stop(void);
+
+/**
+ * @brief   Re-enable the existing extended advertising set after esp_ble_conn_adv_stop().
+ *
+ * This does not reconfigure the set, replace its data or restart a periodic train.
+ *
+ * @return ESP_OK on success or if already active, ESP_ERR_INVALID_STATE if not
+ *         initialized or holding a periodic sync, ESP_ERR_NOT_SUPPORTED if extended
+ *         advertising is unavailable, or ESP_FAIL on stack error.
+ */
+esp_err_t esp_ble_conn_ext_adv_resume(void);
+
+/**
+ * @brief   Stop periodic advertising on the current set without removing the set.
+ *
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not initialized,
+ *         ESP_ERR_NOT_SUPPORTED if periodic advertising is unavailable,
+ *         or ESP_FAIL on stack error.
+ */
+esp_err_t esp_ble_conn_periodic_adv_stop(void);
+
+/**
+ * @brief   Whether legacy or extended advertising is active, independent of periodic advertising.
+ *
+ * @note    This reports what the controller is doing, which is not always what
+ *          was asked for: advertising also stops on its own when a connection
+ *          is established, and a start can fail.
+ *
+ * @param[out] out_active  Receives true while advertising.
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_STATE if not initialized or not in peripheral role
+ *  - ESP_ERR_INVALID_ARG if out_active is NULL
+ */
+esp_err_t esp_ble_conn_adv_is_active(bool *out_active);
 
 /**
  * @brief   Configure scan parameters.
@@ -1184,22 +1637,81 @@ esp_err_t esp_ble_conn_set_local_passkey(uint32_t passkey);
 /**
  * @brief   Initiate BLE security procedure.
  *
- * Call this to start pairing. When ESP_BLE_CONN_EVENT_PASSKEY_ACTION occurs,
+ * Call this to start pairing or restore encryption for a bonded peer.
+ * When ESP_BLE_CONN_EVENT_PASSKEY_ACTION occurs,
  * respond with esp_ble_conn_passkey_reply(), esp_ble_conn_numcmp_reply(),
  * esp_ble_conn_oob_legacy_tk_reply(), or esp_ble_conn_sc_oob_reply() as needed.
  *
- * @note  For OOB / side-channel pairing (e.g. NFC), see the section
- *        "Out-of-band (OOB) pairing" in this component's README.md.
+ * If pairing is disallowed, this returns ESP_ERR_INVALID_STATE unless an LTK
+ * already exists for the peer.
+ *
+ * @note  For OOB pairing, see "Out-of-band (OOB) pairing" in this component's README.md.
  *
  * @param[in] conn_handle  Connection handle
  *
  * @return
  *  - ESP_OK on success
  *  - ESP_ERR_INVALID_ARG if conn_handle is BLE_CONN_HANDLE_INVALID or out of range
+ *  - ESP_ERR_INVALID_STATE if pairing is disallowed and no bond LTK exists
  *  - ESP_ERR_NOT_SUPPORTED if stack SMP is disabled
  *  - ESP_FAIL on other error
  */
 esp_err_t esp_ble_conn_security_initiate(uint16_t conn_handle);
+
+/**
+ * @brief   Allow or reject new pairing attempts.
+ *
+ * When @p allowed is false, new Pairing Requests are rejected. Bonded encryption
+ * restore with an existing LTK is still allowed.
+ *
+ * @param[in] allowed  true to allow pairing; false to reject new pairing
+ *
+ * @return
+ *  - ESP_OK on success
+ */
+esp_err_t esp_ble_conn_set_pairing_allowed(bool allowed);
+
+/**
+ * @brief   Query link security state for a connection.
+ *
+ * @param[in]  conn_handle    Connection handle
+ * @param[out] encrypted      Set if the link is encrypted
+ * @param[out] authenticated  Set if the link is authenticated
+ * @param[out] bonded         Set if the link is bonded
+ *
+ * Pass NULL for any unused output.
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_ARG if handle is invalid or all outputs are NULL
+ */
+esp_err_t esp_ble_conn_get_sec_state(uint16_t conn_handle, bool *encrypted,
+                                     bool *authenticated, bool *bonded);
+
+/**
+ * @brief   Enable or disable SM bonding (GAP Bondable mode).
+ *
+ * @param[in] enable  true to bond and store keys
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_NOT_SUPPORTED if SMP is disabled
+ */
+esp_err_t esp_ble_conn_sm_set_bonding(bool enable);
+
+/**
+ * @brief   Delete stored bonding keys for a peer.
+ *
+ * @param[in] peer_addr       Peer BD_ADDR (6 octets)
+ * @param[in] peer_addr_type  Address type (public/random)
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_ARG on null address
+ *  - ESP_ERR_NOT_SUPPORTED if SMP is disabled
+ *  - ESP_FAIL on store error
+ */
+esp_err_t esp_ble_conn_delete_bond(const uint8_t peer_addr[6], uint8_t peer_addr_type);
 
 /**
  * @brief   Reply to passkey action.
@@ -1492,9 +2004,50 @@ esp_err_t esp_ble_conn_notify(const esp_ble_conn_data_t *inbuff);
 esp_err_t esp_ble_conn_notify_by_handle(uint16_t conn_handle, const esp_ble_conn_data_t *inbuff);
 
 /**
+ * @brief Send a notification on a specific connection using a characteristic value handle.
+ *
+ * @param[in] conn_handle Connection handle (valid range 0x0000–0x0EFF; BLE_CONN_HANDLE_INVALID is invalid).
+ * @param[in] attr_handle Characteristic value handle from `esp_ble_conn_get_chr_handle()`.
+ * @param[in] data        Notify payload; may be NULL when `data_len` is 0.
+ * @param[in] data_len    Notify payload length.
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_ARG on invalid parameters (e.g. conn_handle out of range)
+ *  - ESP_ERR_NO_MEM if system resources are insufficient
+ *  - ESP_ERR_TIMEOUT if completion is not received within wait timeout
+ *  - ESP_FAIL on other error
+ */
+esp_err_t esp_ble_conn_notify_by_attr_handle(uint16_t conn_handle, uint16_t attr_handle,
+                                             const uint8_t *data, uint16_t data_len);
+
+/**
+ * @brief Send an indication on a specific connection using a characteristic value handle.
+ *
+ * @param[in] conn_handle Connection handle (valid range 0x0000–0x0EFF; BLE_CONN_HANDLE_INVALID is invalid).
+ * @param[in] attr_handle Characteristic value handle from `esp_ble_conn_get_chr_handle()`.
+ * @param[in] data        Indicate payload; may be NULL when `data_len` is 0.
+ * @param[in] data_len    Indicate payload length.
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_ARG on invalid parameters
+ *  - ESP_ERR_NO_MEM if system resources are insufficient
+ *  - ESP_ERR_TIMEOUT if confirmation is not received within wait timeout
+ *  - ESP_FAIL on other error
+ */
+esp_err_t esp_ble_conn_indicate_by_attr_handle(uint16_t conn_handle, uint16_t attr_handle,
+                                               const uint8_t *data, uint16_t data_len);
+
+/**
  * @brief This api is typically used to read actively
  *
- * @param[in]  outbuf The pointer to store read data.
+ * @param[in,out] outbuf Read request/response buffer. If `outbuf->data` is NULL, this function returns a
+ *                       borrowed pointer to the internal read cache and sets `data_len` to the full value
+ *                       length; do not free that pointer, and do not use it after disconnect, a later
+ *                       read that replaces the cache, or deinit. Otherwise, `data_len` is the caller-owned
+ *                       buffer capacity and is updated to the number of bytes copied (truncated when the
+ *                       buffer is smaller than the characteristic value).
  *
  * @return
  *  - ESP_OK on success
@@ -1507,7 +2060,12 @@ esp_err_t esp_ble_conn_read(esp_ble_conn_data_t *outbuf);
  * @brief Read characteristic on a specific connection.
  *
  * @param[in]     conn_handle Connection handle (valid range 0x0000–0x0EFF; BLE_CONN_HANDLE_INVALID is invalid).
- * @param[in,out] outbuf      Read request/response buffer (UUID and optional write_conn_id; response in outbuf).
+ * @param[in,out] outbuf      Read request/response buffer. If `outbuf->data` is NULL, this function returns a
+ *                            borrowed pointer to the internal read cache and sets `data_len` to the full
+ *                            value length; do not free that pointer, and do not use it after disconnect, a
+ *                            later read that replaces the cache, or deinit. Otherwise, `data_len` is the
+ *                            caller-owned buffer capacity and is updated to the number of bytes copied
+ *                            (truncated when the buffer is smaller than the characteristic value).
  *
  * @return
  *  - ESP_OK on success
@@ -1571,6 +2129,57 @@ esp_err_t esp_ble_conn_subscribe(esp_ble_conn_desc_t desc, const esp_ble_conn_da
  */
 esp_err_t esp_ble_conn_subscribe_by_handle(uint16_t conn_handle, esp_ble_conn_desc_t desc,
                                            const esp_ble_conn_data_t *inbuff);
+
+/**
+ * @brief   Get the GATT value handle of a local characteristic.
+ *
+ * `inst` selects the Nth matching (service UUID, characteristic UUID) pair in
+ * `esp_ble_conn_add_svc()` order. Use 0 when the pair is unique.
+ *
+ * @param[in]  svc_type    Service UUID type (`BLE_CONN_UUID_TYPE_*`)
+ * @param[in]  svc_uuid    Service UUID
+ * @param[in]  chr_type    Characteristic UUID type (`BLE_CONN_UUID_TYPE_*`)
+ * @param[in]  chr_uuid    Characteristic UUID
+ * @param[in]  inst        0-based index among matches
+ * @param[out] out_handle  Pointer to store the characteristic value handle
+ *
+ * @note Call after `ESP_BLE_CONN_EVENT_STARTED`.
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_ARG if the UUID type is invalid or out_handle is NULL
+ *  - ESP_ERR_INVALID_STATE if the characteristic is not registered yet
+ *  - ESP_ERR_NOT_FOUND if no matching characteristic exists
+ */
+esp_err_t esp_ble_conn_get_chr_handle(uint8_t svc_type, esp_ble_conn_uuid_t svc_uuid,
+                                      uint8_t chr_type, esp_ble_conn_uuid_t chr_uuid,
+                                      uint8_t inst, uint16_t *out_handle);
+
+/**
+ * @brief   Get the GATT value handle of a discovered (peer) characteristic.
+ *
+ * Looks up the service discovery table owned by `conn_handle`. Discovery
+ * results from other live links are isolated, and the table is discarded when
+ * that link disconnects. Call after `ESP_BLE_CONN_EVENT_DISC_COMPLETE` for the
+ * requested link. `conn_handle` must still be live.
+ *
+ * @param[in]  conn_handle Connection handle of the discovered peer
+ * @param[in]  svc_type    Service UUID type (`BLE_CONN_UUID_TYPE_*`)
+ * @param[in]  svc_uuid    Service UUID
+ * @param[in]  chr_type    Characteristic UUID type (`BLE_CONN_UUID_TYPE_*`)
+ * @param[in]  chr_uuid    Characteristic UUID
+ * @param[out] out_handle  Pointer to store the peer characteristic value handle
+ *
+ * @return
+ *  - ESP_OK on success
+ *  - ESP_ERR_INVALID_ARG if parameters are invalid
+ *  - ESP_ERR_NOT_FOUND if the link or characteristic is not found
+ *  - ESP_ERR_NOT_SUPPORTED if Central role is not enabled
+ */
+esp_err_t esp_ble_conn_get_peer_chr_handle(uint16_t conn_handle,
+                                           uint8_t svc_type, esp_ble_conn_uuid_t svc_uuid,
+                                           uint8_t chr_type, esp_ble_conn_uuid_t chr_uuid,
+                                           uint16_t *out_handle);
 
 /**
  * @brief This api is typically used to add service actively

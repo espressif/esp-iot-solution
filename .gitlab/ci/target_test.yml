@@ -36,6 +36,56 @@ variables:
     - pip install -r tools/requirements/requirement.pytest.txt
     - pytest ${TEST_FOLDER} --target ${TEST_TARGET} --env ${TEST_ENV} --junitxml=XUNIT_RESULT.xml
 
+# #776: actual file-backed dlopen/dlsym/fibonacci/dlclose.
+# esp-box-3 has Octal PSRAM, unlike the generic S3 test board.
+components_test_elf_loader_dlopen:
+  extends:
+    - .pytest_template
+    - .rules:build:components_elf_loader_dlopen_test
+  needs:
+    - job: "build_components_elf_loader_dlopen_test"
+      artifacts: true
+      optional: false
+  parallel:
+    matrix:
+      - IDF_TARGET: esp32s3
+        IDF_VERSION: "5.5"
+        ENV_TAG: generic
+      - IDF_TARGET: esp32s3
+        IDF_VERSION: "5.5"
+        ENV_TAG: esp-box-3
+  tags:
+    - ${IDF_TARGET}
+    - ${ENV_TAG}
+  variables:
+    TEST_TARGET: ${IDF_TARGET}
+    TEST_FOLDER: components/elf_loader/tests/idf_dlopen
+    TEST_ENV: ${ENV_TAG}
+
+components_test_elf_loader_runtime:
+  extends:
+    - .pytest_template
+    - .rules:build:components_elf_loader_runtime_test
+  needs:
+    - job: "build_components_elf_loader_runtime_test"
+      artifacts: true
+      optional: false
+  parallel:
+    matrix:
+      - IDF_TARGET: esp32s3
+        IDF_VERSION: "5.5"
+        ENV_TAG: generic
+      - IDF_TARGET: esp32p4
+        IDF_VERSION: "5.4"
+        ENV_TAG: generic,eco4
+  tags:
+    - ${IDF_TARGET}
+    - ${ENV_TAG}
+  variables:
+    TEST_TARGET: ${IDF_TARGET}
+    TEST_FOLDER: components/elf_loader/tests/idf_runtime
+    TEST_ENV: ${ENV_TAG}
+
 components_test_aht20:
   extends:
     - .pytest_template
@@ -99,29 +149,6 @@ components_test_esp_msc_ota:
     TEST_FOLDER: components/usb/esp_msc_ota
     TEST_ENV: ${ENV_TAG}
 
-components_test_touch_button_sensor:
-  extends:
-    - .pytest_template
-    - .rules:build:components_touch_touch_button_sensor_test_apps
-  needs:
-    - job: "build_components_touch_touch_button_sensor_test_apps"
-      artifacts: true
-      optional: false
-  parallel:
-    matrix:
-      - IDF_VERSION: "5.4"
-        IDF_TARGET: ["esp32", "esp32s3", "esp32s2"]
-        ENV_TAG: "generic"
-      # - IDF_VERSION: "5.4"
-      #   IDF_TARGET: "esp32p4"
-      #   ENV_TAG: "generic,eco4"
-  tags:
-    - ${IDF_TARGET}
-    - ${ENV_TAG}
-  variables:
-    TEST_TARGET: ${IDF_TARGET}
-    TEST_FOLDER: components/touch/touch_button_sensor
-
 components_test_touch_proximity_sensor:
   extends:
     - .pytest_template
@@ -132,7 +159,7 @@ components_test_touch_proximity_sensor:
       optional: false
   parallel:
     matrix:
-        - IDF_VERSION: ["5.4", "5.5"]
+        - IDF_VERSION: "5.5"
           IDF_TARGET: esp32s3
           ENV_TAG: "generic"
   tags:
@@ -141,41 +168,6 @@ components_test_touch_proximity_sensor:
   variables:
     TEST_TARGET: esp32s3
     TEST_FOLDER: components/touch/touch_proximity_sensor
-
-components_test_usb_camera:
-  extends:
-    - .pytest_template
-    - .rules:build:components_usb_usb_stream_test
-  needs:
-    - job: "build_components_usb_usb_stream_test_apps"
-      artifacts: true
-  retry:
-    max: 2
-  timeout: 15 minutes
-  parallel:
-    matrix:
-      - IDF_TARGET: esp32s2
-        IDF_VERSION: ["5.4", "5.5"]
-        ENV_TAG: usb_camera
-      - IDF_TARGET: esp32s3
-        IDF_VERSION: ["5.4", "5.5"]
-        ENV_TAG: usb_camera
-      - IDF_TARGET: esp32s3
-        IDF_VERSION: ["5.4", "5.5"]
-        ENV_TAG: usb-otg_camera
-      - IDF_TARGET: esp32s3
-        IDF_VERSION: ["5.4", "5.5"]
-        ENV_TAG: usb_camera_s3_eye
-      - IDF_TARGET: esp32s2
-        IDF_VERSION: ["5.4", "5.5"]
-        ENV_TAG: usb_camera_isoc
-  tags:
-    - ${IDF_TARGET}
-    - ${ENV_TAG}
-  variables:
-    TEST_TARGET: ${IDF_TARGET}
-    TEST_FOLDER: components/usb/usb_stream
-    TEST_ENV: ${ENV_TAG}
 
 components_test_iot_usbh_cdc:
   extends:
@@ -216,7 +208,7 @@ components_test_ir_learn:
   parallel:
     matrix:
       - IDF_TARGET: esp32s3
-        IDF_VERSION: ["5.2", "5.3", "5.4", "5.5"]
+        IDF_VERSION: ["5.3", "5.4", "5.5"]
         ENV_TAG: "esp-box-3"
   tags:
     - ${IDF_TARGET}
@@ -278,10 +270,12 @@ components_test_openai:
       artifacts: true
   retry:
     max: 2
+  # External API calls are slow and version-independent. Keep the latest
+  # IDF version for on-target coverage and compile all supported IDF versions.
   parallel:
     matrix:
       - IDF_TARGET: esp32s3
-        IDF_VERSION: ["5.3", "5.4", "5.5"]
+        IDF_VERSION: ["5.5"]
         ENV_TAG: "openai"
   tags:
     - ${IDF_TARGET}
@@ -310,6 +304,27 @@ components_test_esp_lcd_axs15231b:
     TEST_TARGET: esp32s3
     TEST_FOLDER: components/display/lcd/esp_lcd_axs15231b
     TEST_ENV: esp32_s3_lcd_ev_board
+
+components_test_esp_lcd_touch_mux:
+  extends:
+    - .pytest_template
+    - .rules:build:components_display_lcd_touch_esp_lcd_touch_mux_test_apps
+  needs:
+    - job: "build_components_display_lcd_touch_esp_lcd_touch_mux_test_apps"
+      artifacts: true
+      optional: false
+  parallel:
+    matrix:
+      - IDF_TARGET: esp32s3
+        IDF_VERSION: "5.5"
+        ENV_TAG: generic
+  tags:
+    - ${IDF_TARGET}
+    - ${ENV_TAG}
+  variables:
+    TEST_TARGET: ${IDF_TARGET}
+    TEST_FOLDER: components/display/lcd_touch/esp_lcd_touch_mux
+    TEST_ENV: ${ENV_TAG}
 
 components_test_esp_lcd_gc9b71:
   extends:
@@ -364,7 +379,7 @@ components_test_esp_lcd_sh8601:
   parallel:
     matrix:
       - IDF_TARGET: esp32s3
-        IDF_VERSION: ["5.4", "5.5"]
+        IDF_VERSION: "5.5"
         ENV_TAG: "esp32s3_lcd_ev"
   tags:
     - ${IDF_TARGET}
@@ -799,6 +814,65 @@ components_test_ntc_driver:
     TEST_FOLDER: components/sensors/ntc_driver
     TEST_ENV: ${ENV_TAG}
   allow_failure: true # See ae_group/esp-iot-solution!1571 for details.
+
+components_test_ramfs:
+  extends:
+    - .pytest_template
+    - .rules:build:components_ramfs_test_apps
+  needs:
+    - job: "build_components_ramfs_test_apps"
+      artifacts: true
+      optional: false
+  parallel:
+    matrix:
+      - IDF_TARGET: esp32
+        IDF_VERSION: "5.5"
+        ENV_TAG: generic
+      - IDF_TARGET: esp32s2
+        IDF_VERSION: "5.5"
+        ENV_TAG: generic
+      - IDF_TARGET: esp32c3
+        IDF_VERSION: "5.5"
+        ENV_TAG: generic
+      - IDF_TARGET: esp32c2
+        IDF_VERSION: "5.5"
+        ENV_TAG: xtal_26mhz
+      - IDF_TARGET: esp32c6
+        IDF_VERSION: "5.5"
+        ENV_TAG: generic
+      - IDF_TARGET: esp32s3
+        IDF_VERSION: "5.5"
+        ENV_TAG: generic
+  tags:
+    - ${IDF_TARGET}
+    - ${ENV_TAG}
+  variables:
+    TEST_TARGET: ${IDF_TARGET}
+    TEST_FOLDER: components/storage/ramfs
+    TEST_ENV: ${ENV_TAG}
+
+components_test_ramfs_p4:
+  extends:
+    - components_test_ramfs
+  parallel:
+    matrix:
+      - IDF_TARGET: esp32p4
+        IDF_VERSION: "5.5"
+        ENV_TAG: rev_default
+  # The ECO7 board on GX64-P4-SH-16-FA002302 loops in ROM WDT reset before
+  # the bootloader starts. Run RAMFS on the proven P4 Function EV Board
+  # instead; keep ECO7 boot compatibility as a separate runner issue.
+  tags:
+    - esp32p4
+    - rev_default
+    - SH-AE-TEST-R17
+  # Even this known-working board can occasionally lose its USB CDC stream
+  # during esptool flashing (observed in CI job #103774260). Retry only this
+  # hardware cell for transient serial transport failures.
+  retry:
+    max: 2
+    when:
+      - script_failure
 
 example_relinker:
   # The relinker component needs to be adapted for different IDF versions,

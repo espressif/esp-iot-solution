@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2022-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -18,7 +18,7 @@ extern "C" {
  *
  * @param params Pointer to the ota params
  *
- * @return 0
+ * @return 0 on success, -1 on error.
  */
 int bootloader_storage_flash_init(bootloader_custom_ota_params_t *params);
 
@@ -33,19 +33,15 @@ int bootloader_storage_flash_init(bootloader_custom_ota_params_t *params);
 int bootloader_storage_flash_input(void *buf, int size);
 
 /**
- * @brief Write data to Flash in byte-stream.
+ * @brief Flush any buffered trailing bytes to flash.
  *
- * @note In bootloader, when write_encrypted == true, the src buffer is encrypted in place.
+ * Pads the final partial block with 0xFF up to a 32-byte boundary so that
+ * both encrypted and unencrypted writes satisfy bootloader_flash_write()
+ * alignment requirements without flash read-modify-write.
  *
- * @param dest_addr Destination address to write in Flash.
- * @param src Pointer to the data to write to flash
- * @param size Length of data in bytes.
- * @param allow_decrypt If true, data will be written encrypted on flash.
- *
- * @return ESP_OK on success, ESP_ERR_FLASH_OP_FAIL on SPI failure,
- * ESP_ERR_FLASH_OP_TIMEOUT on SPI timeout.
+ * @return ESP_OK on success, or an error code on failure.
  */
-esp_err_t bootloader_storage_flash_write(size_t dest_addr, void *src, size_t size, bool allow_decrypt);
+esp_err_t bootloader_storage_flash_flush(void);
 
 #ifdef __cplusplus
 }

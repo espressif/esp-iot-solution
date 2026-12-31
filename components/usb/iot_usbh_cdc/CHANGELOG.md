@@ -1,5 +1,24 @@
 # ChangeLog
 
+## v3.1.1 - 2026-10-21
+
+### Bug Fixes:
+
+* Validate notification header and standard CDC payload lengths before invoking callbacks, while preserving other notification formats.
+* Include the setup packet in control transfer buffer bounds checks.
+* Copy only received control IN data and zero-pad short responses to prevent stale data from being returned.
+* Avoid NULL buffer accesses for control requests without a data stage.
+
+## v3.1.0 - 2026-06-11
+
+### Features:
+
+* Support ESP32-S31.
+
+### Bug Fixes:
+
+* Allow CDC notification interfaces without interrupt endpoints.
+
 ## v3.0.0 - 2025-10-15
 
 ### Features:

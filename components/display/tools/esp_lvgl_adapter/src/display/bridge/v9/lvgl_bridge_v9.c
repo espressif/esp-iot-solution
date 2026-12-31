@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <string.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
@@ -28,11 +29,11 @@
 #include "display_manager.h"
 #include "lvgl_port_ppa.h"
 #include "display_te_sync.h"
-#if LVGL_VERSION_MAJOR >= 9
-#include "lvgl_private.h"
-#endif
+#include "lvgl_port_private.h"
 #include "lvgl_port_alignment.h"
 #include "common/display_bridge_common.h"
+#include "common/display_pending_regions.h"
+#include "common/display_rgb565.h"
 
 #if SOC_MIPI_DSI_SUPPORTED
 #include "esp_lcd_mipi_dsi.h"
@@ -42,16 +43,12 @@
 #include "esp_lcd_panel_rgb.h"
 #endif
 
-#define ESP_LV_ADAPTER_DUMMY_DRAW_EVT_COLOR_DONE  (1U << 0)
-#define ESP_LV_ADAPTER_DUMMY_DRAW_EVT_FRAME_DONE  (1U << 1)
-
 #if CONFIG_SOC_PPA_SUPPORTED
 #include "driver/ppa.h"
 #endif
 
 #if SOC_DMA2D_SUPPORTED
-#include "esp_idf_version.h"
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#ifdef ESP_ASYNC_COLOR_CONVERT_AVAILABLE
 #include "esp_async_color_convert.h"
 #else
 #include "esp_async_fbcpy.h"
@@ -68,7 +65,7 @@
 #define COLOR_BYTES_RGB888         (3)     /* Bytes per pixel for RGB888 */
 
 #if SOC_DMA2D_SUPPORTED
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#ifdef ESP_ASYNC_COLOR_CONVERT_AVAILABLE
 #define DMA2D_PIXEL_FORMAT_FIELD(_color_bytes) \
     .src_color_format = ((_color_bytes) == COLOR_BYTES_RGB565 ? ESP_COLOR_FOURCC_RGB16 : ESP_COLOR_FOURCC_RGB24), \
     .dst_color_format = ((_color_bytes) == COLOR_BYTES_RGB565 ? ESP_COLOR_FOURCC_RGB16 : ESP_COLOR_FOURCC_RGB24)
@@ -92,6 +89,11 @@
 /* Hardware alignment */
 #define PPA_DEFAULT_ALIGNMENT      (128)   /* Default PPA alignment in bytes */
 
+#define DISPLAY_BRIDGE_V9_DIFF_BUFFER_COUNT  (3U)
+#define DISPLAY_BRIDGE_V9_DIFF_RECT_CAPACITY (LV_INV_BUF_SIZE)
+#define DISPLAY_BRIDGE_V9_REPAIR_CAPACITY    (LV_INV_BUF_SIZE * 4U + 4U)
+#define DISPLAY_BRIDGE_V9_TE_TRANSFER_ROWS   (32U)
+
 /*********************
  *      TYPEDEFS
  *********************/
@@ -100,6 +102,19 @@
 /* Empty implementation for LVGL v8 */
 
 #else
+
+typedef struct {
+    uint32_t revision;
+    uint16_t pending_count;
+    bool valid;
+    /* Regions where this framebuffer is behind the latest submitted frame. */
+    lv_area_t pending[DISPLAY_BRIDGE_V9_DIFF_RECT_CAPACITY];
+} display_bridge_v9_diff_buffer_t;
+
+typedef struct {
+    display_bridge_v9_diff_buffer_t buffers[DISPLAY_BRIDGE_V9_DIFF_BUFFER_COUNT];
+    uint32_t revision;
+} display_bridge_v9_diff_tracker_t;
 
 typedef struct esp_lv_adapter_display_bridge_v9 {
     esp_lv_adapter_display_bridge_t base;
@@ -116,9 +131,20 @@ typedef struct esp_lv_adapter_display_bridge_v9 {
     bool double_wait_active;
     bool frame_buf_submit_pending;
     SemaphoreHandle_t double_wait_sem;
+    portMUX_TYPE notify_lock;
+    SemaphoreHandle_t flush_wait_sem;
+    SemaphoreHandle_t dummy_wait_sem;
     TaskHandle_t notify_task;
-    TaskHandle_t dummy_draw_wait_task;
-    uint32_t dummy_draw_wait_mask;
+    TaskHandle_t flush_notify_task;
+    display_bridge_dummy_transfer_t dummy_transfer;
+    uint8_t *te_stage_buf;
+    size_t te_stage_capacity;
+    size_t te_stage_used;
+    uint16_t te_stage_area_count;
+    uint16_t te_transfer_rows;
+    bool te_stage_acquired;
+    bool te_stage_initialized;
+    display_bridge_te_bounce_t te_bounce;
     bool dummy_draw;
     int block_size_small;
     int block_size_large;
@@ -129,15 +155,13 @@ typedef struct esp_lv_adapter_display_bridge_v9 {
 
     /* --- Pipeline buffer management (owned by bridge, inited by display_bridge_pipeline_init_from_cfg) --- */
     esp_lv_adapter_display_pipeline_t pipeline;
+    display_bridge_v9_diff_tracker_t diff_tracker;
 } esp_lv_adapter_display_bridge_v9_t;
 
 #if CONFIG_SOC_PPA_SUPPORTED || CONFIG_SOC_DMA2D_SUPPORTED
 typedef struct display_bridge_v9_hw_resource {
     size_t data_cache_line_size;
-#if CONFIG_SOC_PPA_SUPPORTED
-    ppa_client_handle_t ppa_handle;
-#endif
-    /* DMA2D resources live in the shared singleton (display_bridge_get_hw_resource) */
+    /* DMA2D and PPA clients live in the shared hardware singleton. */
 } display_bridge_v9_hw_resource_t;
 #endif
 
@@ -177,6 +201,280 @@ static inline esp_lv_adapter_rotation_t bridge_rotation(const esp_lv_adapter_dis
 static inline uint8_t bridge_color_bytes(const esp_lv_adapter_display_bridge_v9_t *impl)
 {
     return impl->runtime.color_bytes;
+}
+
+static inline bool bridge_should_swap_rgb565(const esp_lv_adapter_display_bridge_v9_t *impl, lv_display_t *disp)
+{
+    const esp_lv_adapter_display_profile_t *profile = &impl->cfg.base.profile;
+    return profile->interface == ESP_LV_ADAPTER_PANEL_IF_OTHER && !profile->disable_rgb565_swap &&
+               lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565;
+}
+
+static uint8_t display_bridge_v9_diff_buffer_index(const esp_lv_adapter_display_bridge_v9_t *impl,
+                                                   const void *buffer)
+{
+    uint8_t count = LV_MIN(impl->runtime.frame_buffer_count,
+                           (uint8_t)DISPLAY_BRIDGE_V9_DIFF_BUFFER_COUNT);
+    for (uint8_t index = 0; index < count; ++index) {
+        if (impl->runtime.frame_buffers[index] == buffer) {
+            return index;
+        }
+    }
+    return UINT8_MAX;
+}
+
+static void display_bridge_v9_diff_reset_to(esp_lv_adapter_display_bridge_v9_t *impl,
+                                            uint8_t current_index)
+{
+    memset(&impl->diff_tracker, 0, sizeof(impl->diff_tracker));
+    if (current_index < DISPLAY_BRIDGE_V9_DIFF_BUFFER_COUNT) {
+        impl->diff_tracker.buffers[current_index].valid = true;
+    }
+}
+
+static void display_bridge_v9_diff_reset(esp_lv_adapter_display_bridge_v9_t *impl)
+{
+    display_bridge_v9_diff_reset_to(
+        impl, display_bridge_v9_diff_buffer_index(impl, impl->disp_fb));
+}
+
+static bool display_bridge_v9_diff_rect_valid(const lv_area_t *rect)
+{
+    return rect->x2 >= rect->x1 && rect->y2 >= rect->y1;
+}
+
+static void display_bridge_v9_diff_area_to_physical(
+    const esp_lv_adapter_display_bridge_v9_t *impl,
+    const lv_area_t *logical,
+    lv_area_t *physical)
+{
+    const esp_lv_adapter_rotation_t rotation = bridge_rotation(impl);
+    if (rotation == ESP_LV_ADAPTER_ROTATE_0) {
+        *physical = *logical;
+        return;
+    }
+
+    int x1 = 0;
+    int y1 = 0;
+    int x2 = 0;
+    int y2 = 0;
+    display_coord_to_phy(logical->x1, logical->y1, &x1, &y1,
+                         rotation, bridge_h_res(impl), bridge_v_res(impl));
+    display_coord_to_phy(logical->x2, logical->y2, &x2, &y2,
+                         rotation, bridge_h_res(impl), bridge_v_res(impl));
+
+    physical->x1 = LV_MIN(x1, x2);
+    physical->y1 = LV_MIN(y1, y2);
+    physical->x2 = LV_MAX(x1, x2);
+    physical->y2 = LV_MAX(y1, y2);
+}
+
+static bool display_bridge_v9_diff_capture_current(
+    const esp_lv_adapter_display_bridge_v9_t *impl,
+    const lv_display_t *disp,
+    lv_area_t *current,
+    uint16_t *current_count,
+    bool to_physical)
+{
+    *current_count = 0;
+    const esp_lv_adapter_rotation_t rotation = bridge_rotation(impl);
+    const bool rotated = to_physical && rotation != ESP_LV_ADAPTER_ROTATE_0;
+    const bool swapped = rotation == ESP_LV_ADAPTER_ROTATE_90 ||
+                         rotation == ESP_LV_ADAPTER_ROTATE_270;
+    const int32_t logical_w = rotated && swapped ?
+                              bridge_v_res(impl) : bridge_h_res(impl);
+    const int32_t logical_h = rotated && swapped ?
+                              bridge_h_res(impl) : bridge_v_res(impl);
+    uint16_t count = LV_MIN(disp->inv_p, (uint16_t)LV_INV_BUF_SIZE);
+    for (uint16_t index = 0; index < count; ++index) {
+        if (disp->inv_area_joined[index]) {
+            continue;
+        }
+        lv_area_t rect = disp->inv_areas[index];
+        rect.x1 = LV_MAX(rect.x1, 0);
+        rect.y1 = LV_MAX(rect.y1, 0);
+        rect.x2 = LV_MIN(rect.x2, logical_w - 1);
+        rect.y2 = LV_MIN(rect.y2, logical_h - 1);
+        if (rotated) {
+            display_bridge_v9_diff_area_to_physical(impl, &rect, &rect);
+            rect.x1 = LV_MAX(rect.x1, 0);
+            rect.y1 = LV_MAX(rect.y1, 0);
+            rect.x2 = LV_MIN(rect.x2, (int32_t)bridge_h_res(impl) - 1);
+            rect.y2 = LV_MIN(rect.y2, (int32_t)bridge_v_res(impl) - 1);
+        }
+        if (!display_bridge_v9_diff_rect_valid(&rect)) {
+            continue;
+        }
+        if (*current_count >= DISPLAY_BRIDGE_V9_DIFF_RECT_CAPACITY) {
+            *current_count = 0;
+            return false;
+        }
+        current[(*current_count)++] = rect;
+    }
+    return *current_count != 0;
+}
+
+static bool display_bridge_v9_diff_append(lv_area_t *rects,
+                                          uint16_t *count,
+                                          uint16_t capacity,
+                                          lv_area_t rect)
+{
+    if (!display_bridge_v9_diff_rect_valid(&rect)) {
+        return true;
+    }
+    if (*count >= capacity) {
+        return false;
+    }
+    rects[(*count)++] = rect;
+    return true;
+}
+
+static bool display_bridge_v9_diff_subtract_one(lv_area_t source,
+                                                lv_area_t cut,
+                                                lv_area_t *out,
+                                                uint16_t *out_count,
+                                                uint16_t capacity)
+{
+    lv_area_t overlap = {
+        .x1 = LV_MAX(source.x1, cut.x1),
+        .y1 = LV_MAX(source.y1, cut.y1),
+        .x2 = LV_MIN(source.x2, cut.x2),
+        .y2 = LV_MIN(source.y2, cut.y2),
+    };
+    if (!display_bridge_v9_diff_rect_valid(&overlap)) {
+        return display_bridge_v9_diff_append(out, out_count, capacity, source);
+    }
+
+    return display_bridge_v9_diff_append(out, out_count, capacity, (lv_area_t) {
+        source.x1, source.y1, source.x2, overlap.y1 - 1
+    }) &&
+    display_bridge_v9_diff_append(out, out_count, capacity, (lv_area_t) {
+        source.x1, overlap.y2 + 1, source.x2, source.y2
+    }) &&
+    display_bridge_v9_diff_append(out, out_count, capacity, (lv_area_t) {
+        source.x1, overlap.y1, overlap.x1 - 1, overlap.y2
+    }) &&
+    display_bridge_v9_diff_append(out, out_count, capacity, (lv_area_t) {
+        overlap.x2 + 1, overlap.y1, source.x2, overlap.y2
+    });
+}
+
+static void display_bridge_v9_diff_coalesce_exact(lv_area_t *rects,
+                                                  uint16_t *count)
+{
+    bool merged;
+    do {
+        merged = false;
+        for (uint16_t first = 0; first < *count && !merged; ++first) {
+            for (uint16_t second = first + 1; second < *count; ++second) {
+                lv_area_t *a = &rects[first];
+                const lv_area_t *b = &rects[second];
+                bool same_x_span = a->x1 == b->x1 && a->x2 == b->x2;
+                bool same_y_span = a->y1 == b->y1 && a->y2 == b->y2;
+                bool y_connected = a->y1 <= b->y2 + 1 && b->y1 <= a->y2 + 1;
+                bool x_connected = a->x1 <= b->x2 + 1 && b->x1 <= a->x2 + 1;
+                bool a_contains_b = a->x1 <= b->x1 && a->y1 <= b->y1 &&
+                                    a->x2 >= b->x2 && a->y2 >= b->y2;
+                bool b_contains_a = b->x1 <= a->x1 && b->y1 <= a->y1 &&
+                                    b->x2 >= a->x2 && b->y2 >= a->y2;
+
+                if ((!same_x_span || !y_connected) &&
+                        (!same_y_span || !x_connected) &&
+                        !a_contains_b && !b_contains_a) {
+                    continue;
+                }
+                a->x1 = LV_MIN(a->x1, b->x1);
+                a->y1 = LV_MIN(a->y1, b->y1);
+                a->x2 = LV_MAX(a->x2, b->x2);
+                a->y2 = LV_MAX(a->y2, b->y2);
+                rects[second] = rects[--(*count)];
+                merged = true;
+                break;
+            }
+        }
+    } while (merged);
+}
+
+static bool display_bridge_v9_diff_subtract(
+    const lv_area_t *pending,
+    uint16_t pending_count,
+    const lv_area_t *current,
+    uint16_t current_count,
+    lv_area_t *repair,
+    uint16_t *repair_count)
+{
+    if (pending_count > DISPLAY_BRIDGE_V9_REPAIR_CAPACITY) {
+        return false;
+    }
+    if (pending_count != 0) {
+        memcpy(repair, pending, pending_count * sizeof(*repair));
+    }
+    *repair_count = pending_count;
+    for (uint16_t cut = 0; cut < current_count; ++cut) {
+        uint16_t index = 0;
+        while (index < *repair_count) {
+            lv_area_t source = repair[index];
+            lv_area_t overlap = {
+                .x1 = LV_MAX(source.x1, current[cut].x1),
+                .y1 = LV_MAX(source.y1, current[cut].y1),
+                .x2 = LV_MIN(source.x2, current[cut].x2),
+                .y2 = LV_MIN(source.y2, current[cut].y2),
+            };
+            if (!display_bridge_v9_diff_rect_valid(&overlap)) {
+                ++index;
+                continue;
+            }
+
+            repair[index] = repair[--(*repair_count)];
+            if (!display_bridge_v9_diff_subtract_one(
+                        source, current[cut], repair, repair_count,
+                        DISPLAY_BRIDGE_V9_REPAIR_CAPACITY)) {
+                *repair_count = 0;
+                return false;
+            }
+        }
+    }
+    display_bridge_v9_diff_coalesce_exact(repair, repair_count);
+    return true;
+}
+
+static void display_bridge_v9_diff_commit(
+    esp_lv_adapter_display_bridge_v9_t *impl,
+    uint8_t target_index,
+    const lv_area_t *current,
+    uint16_t current_count)
+{
+    if (impl->diff_tracker.revision == UINT32_MAX) {
+        memset(&impl->diff_tracker, 0, sizeof(impl->diff_tracker));
+    }
+    uint32_t revision = ++impl->diff_tracker.revision;
+    uint8_t count = LV_MIN(impl->runtime.frame_buffer_count,
+                           (uint8_t)DISPLAY_BRIDGE_V9_DIFF_BUFFER_COUNT);
+    for (uint8_t index = 0; index < count; ++index) {
+        display_bridge_v9_diff_buffer_t *state =
+            &impl->diff_tracker.buffers[index];
+        if (index == target_index || !state->valid) {
+            continue;
+        }
+        uint16_t pending_count = state->pending_count;
+        for (uint16_t rect = 0; rect < current_count; ++rect) {
+            if (!display_pending_regions_add(
+                        state->pending, &pending_count,
+                        DISPLAY_BRIDGE_V9_DIFF_RECT_CAPACITY, current[rect])) {
+                state->valid = false;
+                state->pending_count = 0;
+                break;
+            }
+        }
+        if (state->valid) {
+            state->pending_count = pending_count;
+        }
+    }
+    impl->diff_tracker.buffers[target_index] =
+    (display_bridge_v9_diff_buffer_t) {
+        .revision = revision,
+        .valid = true,
+    };
 }
 
 #if CONFIG_SOC_PPA_SUPPORTED
@@ -252,19 +550,9 @@ static inline bool bridge_mode_uses_buf_switch_release(esp_lv_adapter_tear_avoid
 
 static inline bool bridge_mode_needs_submit_gated_frame_complete(const esp_lv_adapter_display_bridge_v9_t *impl)
 {
-    if (!impl) {
-        return false;
-    }
-
-    const esp_lv_adapter_tear_avoid_mode_t mode = impl->cfg.base.tear_avoid_mode;
-
-    if (mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL ||
-            mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL) {
-        return false;
-    }
-
-    return impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_MIPI_DSI &&
-           bridge_mode_uses_buf_switch_release(mode);
+    return impl && impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_MIPI_DSI &&
+           bridge_rotation(impl) == ESP_LV_ADAPTER_ROTATE_0 &&
+           bridge_mode_uses_double_switch_wait(impl->cfg.base.tear_avoid_mode);
 }
 
 static inline void display_bridge_v9_mark_frame_buf_submit(esp_lv_adapter_display_bridge_v9_t *impl)
@@ -315,18 +603,74 @@ static esp_err_t display_bridge_v9_blit_full_frame(esp_lv_adapter_display_bridge
     return ret;
 }
 
-static TaskHandle_t display_bridge_v9_get_notify_task(esp_lv_adapter_display_bridge_v9_t *impl)
+static esp_err_t display_bridge_v9_blit_pipeline_frame(esp_lv_adapter_display_bridge_v9_t *impl,
+                                                       void *frame_buffer,
+                                                       bool record_flush_post,
+                                                       SemaphoreHandle_t wake)
+{
+    if (record_flush_post) {
+        display_bridge_vsync_record_flush_post(&impl->vsync_timing);
+    }
+    const bool publish_pending = impl->cfg.base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_FULL &&
+                                 bridge_rotation(impl) == ESP_LV_ADAPTER_ROTATE_0;
+    return display_bridge_pipeline_blit(&impl->pipeline, impl->panel, &impl->runtime,
+                                        &impl->disp_fb, publish_pending ? &impl->pending_fb : NULL,
+                                        frame_buffer,
+                                        impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_RGB,
+                                        wake);
+}
+
+static BaseType_t IRAM_ATTR display_bridge_v9_notify_waiters(esp_lv_adapter_display_bridge_v9_t *impl,
+                                                             BaseType_t need_yield)
 {
     if (!impl) {
-        return NULL;
+        return need_yield;
     }
 
-    if (impl->notify_task) {
-        return impl->notify_task;
+    /* Wake bridge semaphores while the waiter is still registered. Do not
+     * give the caller's task notification: pipeline waits no longer use it.
+     * With no waiter, or when the waiter is the adapter task, keep the
+     * existing VSYNC kick on the adapter task. */
+    portENTER_CRITICAL_ISR(&impl->notify_lock);
+    TaskHandle_t dummy_task = impl->notify_task;
+    TaskHandle_t flush_task = impl->flush_notify_task;
+    if (dummy_task && impl->dummy_wait_sem) {
+        xSemaphoreGiveFromISR(impl->dummy_wait_sem, &need_yield);
     }
-
+    if (flush_task && impl->flush_wait_sem) {
+        xSemaphoreGiveFromISR(impl->flush_wait_sem, &need_yield);
+    }
     esp_lv_adapter_context_t *ctx = esp_lv_adapter_get_context();
-    return ctx ? ctx->task : NULL;
+    TaskHandle_t adapter_task = (ctx != NULL) ? ctx->task : NULL;
+    if (adapter_task != NULL &&
+            ((dummy_task == NULL && flush_task == NULL) ||
+             adapter_task == dummy_task || adapter_task == flush_task)) {
+        vTaskNotifyGiveFromISR(adapter_task, &need_yield);
+    }
+    portEXIT_CRITICAL_ISR(&impl->notify_lock);
+
+    return need_yield;
+}
+
+static void display_bridge_v9_free_wait_sems(esp_lv_adapter_display_bridge_v9_t *impl)
+{
+    if (!impl) {
+        return;
+    }
+
+    portENTER_CRITICAL(&impl->notify_lock);
+    SemaphoreHandle_t flush_sem = impl->flush_wait_sem;
+    SemaphoreHandle_t dummy_sem = impl->dummy_wait_sem;
+    impl->flush_wait_sem = NULL;
+    impl->dummy_wait_sem = NULL;
+    portEXIT_CRITICAL(&impl->notify_lock);
+
+    if (flush_sem) {
+        vSemaphoreDeleteWithCaps(flush_sem);
+    }
+    if (dummy_sem) {
+        vSemaphoreDeleteWithCaps(dummy_sem);
+    }
 }
 
 static esp_err_t display_bridge_v9_configure_double_wait_resource(esp_lv_adapter_display_bridge_v9_t *impl)
@@ -450,7 +794,7 @@ static bool IRAM_ATTR display_bridge_v9_complete_double_wait_isr(esp_lv_adapter_
     bool notify = false;
 
     portENTER_CRITICAL_ISR(&impl->double_sync_lock);
-    if (impl->double_wait_active && impl->switch_seq > impl->double_wait_switch_seq) {
+    if (impl->double_wait_active && impl->switch_seq != impl->double_wait_switch_seq) {
         impl->double_wait_active = false;
         notify = true;
     }
@@ -605,22 +949,22 @@ static esp_err_t display_bridge_v9_dummy_draw_blit(esp_lv_adapter_display_bridge
                                                    int y_end,
                                                    const void *frame_buffer,
                                                    bool wait);
+static esp_err_t display_bridge_v9_wait_dummy_draw_done(esp_lv_adapter_display_bridge_t *bridge, int32_t timeout_ms);
 static void *display_bridge_v9_dummy_draw_get_free_buf(esp_lv_adapter_display_bridge_t *bridge);
 static esp_err_t display_bridge_v9_dummy_draw_flush_buf(esp_lv_adapter_display_bridge_t *bridge,
                                                         void *frame_buffer);
 static bool display_bridge_v9_handle_vsync(esp_lv_adapter_display_bridge_v9_t *impl);
 static bool display_bridge_v9_handle_frame_buf_complete(esp_lv_adapter_display_bridge_v9_t *impl);
-static void display_bridge_v9_register_vsync(esp_lv_adapter_display_bridge_v9_t *impl);
+static esp_err_t display_bridge_v9_register_vsync(esp_lv_adapter_display_bridge_v9_t *impl);
 static void display_bridge_v9_unregister_vsync(esp_lv_adapter_display_bridge_v9_t *impl);
 static bool display_bridge_v9_handle_color_trans_done(esp_lv_adapter_display_bridge_v9_t *impl);
 static bool display_bridge_v9_handle_frame_done(esp_lv_adapter_display_bridge_v9_t *impl);
 static bool display_bridge_v9_notify_color_trans_done_from_isr(esp_lv_adapter_display_bridge_t *bridge);
 static bool display_bridge_v9_notify_frame_done_from_isr(esp_lv_adapter_display_bridge_t *bridge);
+static bool display_bridge_v9_notify_frame_buf_complete_from_isr(esp_lv_adapter_display_bridge_t *bridge);
 static void display_bridge_v9_wait_for_buf_switch(esp_lv_adapter_display_bridge_v9_t *impl);
 static bool display_bridge_v9_has_pending_submit(esp_lv_adapter_display_bridge_v9_t *impl);
-static inline void display_bridge_v9_signal_dummy_draw_event(esp_lv_adapter_display_bridge_v9_t *impl,
-                                                             uint32_t event_bit,
-                                                             BaseType_t *need_yield);
+static inline void display_bridge_v9_complete_dummy_transfer(esp_lv_adapter_display_bridge_v9_t *impl, BaseType_t *need_yield);
 
 #if CONFIG_SOC_MIPI_DSI_SUPPORTED
 static bool display_bridge_v9_on_mipi_color_trans_done(esp_lcd_panel_handle_t panel,
@@ -689,13 +1033,14 @@ static void display_bridge_v9_flush_partial_rotate(esp_lv_adapter_display_bridge
                                                    const lv_area_t *area,
                                                    uint8_t *color_map);
 
-static void rotate_copy_strided_region(const void *src,
+static bool rotate_copy_strided_region(const void *src,
                                        void *dst_fb,
                                        uint16_t lv_x_start,
                                        uint16_t lv_y_start,
                                        uint16_t lv_x_end,
                                        uint16_t lv_y_end,
                                        uint16_t src_stride_px,
+                                       bool swap_rgb565,
                                        esp_lv_adapter_display_bridge_v9_t *impl);
 
 static void rotate_copy_region(esp_lv_adapter_display_bridge_v9_t *impl,
@@ -713,8 +1058,19 @@ static void rotate_copy_region(esp_lv_adapter_display_bridge_v9_t *impl,
                                uint8_t color_bytes);
 
 /* Helper functions */
-static void copy_unrendered_area_from_front_to_back(lv_display_t *disp_refr,
-                                                    esp_lv_adapter_display_bridge_v9_t *impl);
+static void copy_diff_repair_from_front_to_back(
+    esp_lv_adapter_display_bridge_v9_t *impl,
+    const lv_area_t *repair,
+    uint16_t repair_count);
+
+static bool display_bridge_v9_prepare_partial_back_buffer(
+    esp_lv_adapter_display_bridge_v9_t *impl,
+    lv_display_t *disp_refr,
+    bool dirty_to_physical,
+    lv_area_t *current,
+    uint16_t *current_count,
+    uint8_t *target_index,
+    bool *reset_tracker);
 
 static void flush_dirty_save(esp_lv_adapter_display_dirty_region_t *dirty_area);
 
@@ -761,16 +1117,10 @@ esp_lv_adapter_display_bridge_t *esp_lv_adapter_display_bridge_v9_create(const e
 #endif
 
 #if CONFIG_SOC_DMA2D_SUPPORTED
-    ESP_RETURN_ON_FALSE(display_bridge_get_hw_resource() != NULL, NULL, TAG, "Acquire DMA2D resource failed");
-#endif
-
-#if CONFIG_SOC_PPA_SUPPORTED
-    if (hw_resource.ppa_handle == NULL) {
-        ppa_client_config_t ppa_srm_config = {
-            .oper_type = PPA_OPERATION_SRM,
-            .max_pending_trans_num = LVGL_PORT_PPA_MAX_PENDING_TRANS,
-        };
-        ESP_ERROR_CHECK(ppa_register_client(&ppa_srm_config, &hw_resource.ppa_handle));
+    if (!display_bridge_get_hw_resource()) {
+        ESP_LOGE(TAG, "Acquire display hardware resource failed");
+        free(impl);
+        return NULL;
     }
 #endif
 
@@ -779,6 +1129,7 @@ esp_lv_adapter_display_bridge_t *esp_lv_adapter_display_bridge_v9_create(const e
     impl->base.set_dummy_draw = display_bridge_v9_set_dummy_draw;
     impl->base.set_dummy_draw_callbacks = display_bridge_v9_set_dummy_draw_callbacks;
     impl->base.dummy_draw_blit = display_bridge_v9_dummy_draw_blit;
+    impl->base.wait_dummy_draw_done = display_bridge_v9_wait_dummy_draw_done;
     impl->base.dummy_draw_get_free_buf = display_bridge_v9_dummy_draw_get_free_buf;
     impl->base.dummy_draw_flush_buf = display_bridge_v9_dummy_draw_flush_buf;
     impl->base.update_panel = display_bridge_v9_update_panel;
@@ -786,19 +1137,31 @@ esp_lv_adapter_display_bridge_t *esp_lv_adapter_display_bridge_v9_create(const e
     impl->base.set_draw_bitmap_callbacks = display_bridge_v9_set_draw_bitmap_callbacks;
     impl->base.notify_color_trans_done_from_isr = display_bridge_v9_notify_color_trans_done_from_isr;
     impl->base.notify_frame_done_from_isr = display_bridge_v9_notify_frame_done_from_isr;
+    impl->base.notify_frame_buf_complete_from_isr = display_bridge_v9_notify_frame_buf_complete_from_isr;
     impl->cfg = *cfg;
     impl->panel = cfg->base.panel;
     impl->dummy_draw = cfg->dummy_draw_enabled;
     impl->double_sync_lock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+    memset(&impl->dummy_transfer, 0, sizeof(impl->dummy_transfer));
     impl->double_wait_sem = NULL;
     impl->frame_buf_submit_pending = false;
     if (display_bridge_v9_configure_double_wait_resource(impl) != ESP_OK) {
-        free(impl);
+        display_bridge_common_destroy(&impl->base);
         return NULL;
     }
+    impl->notify_lock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
     impl->notify_task = NULL;
-    impl->dummy_draw_wait_task = NULL;
-    impl->dummy_draw_wait_mask = 0;
+    impl->flush_notify_task = NULL;
+    impl->flush_wait_sem = xSemaphoreCreateBinaryWithCaps(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    impl->dummy_wait_sem = xSemaphoreCreateBinaryWithCaps(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!impl->flush_wait_sem || !impl->dummy_wait_sem) {
+        display_bridge_v9_free_wait_sems(impl);
+        if (impl->double_wait_sem) {
+            vSemaphoreDeleteWithCaps(impl->double_wait_sem);
+        }
+        display_bridge_common_destroy(&impl->base);
+        return NULL;
+    }
     impl->idf_callback_registration_enabled = cfg->idf_callback_registration_enabled;
     impl->cache_line_size = display_bridge_get_cache_line_size();
     display_bridge_get_block_sizes(&impl->block_size_small, &impl->block_size_large);
@@ -814,11 +1177,31 @@ esp_lv_adapter_display_bridge_t *esp_lv_adapter_display_bridge_v9_create(const e
 
     /* Use common function for runtime info initialization */
     if (display_bridge_init_runtime_info(&impl->runtime, cfg) != ESP_OK) {
+        display_bridge_v9_free_wait_sems(impl);
         if (impl->double_wait_sem) {
             vSemaphoreDeleteWithCaps(impl->double_wait_sem);
         }
-        free(impl);
+        display_bridge_common_destroy(&impl->base);
         return NULL;
+    }
+
+    if (esp_lv_adapter_te_sync_is_async(cfg->te_ctx)) {
+        if (!cfg->draw_buf_secondary || !cfg->draw_buf_pixels || !impl->runtime.color_bytes) {
+            ESP_LOGE(TAG, "Async TE pipeline requires a full-size staging buffer");
+            display_bridge_v9_free_wait_sems(impl);
+            if (impl->double_wait_sem) {
+                vSemaphoreDeleteWithCaps(impl->double_wait_sem);
+            }
+            display_bridge_common_destroy(&impl->base);
+            return NULL;
+        }
+        impl->te_stage_buf = cfg->draw_buf_secondary;
+        impl->te_stage_capacity = cfg->draw_buf_pixels * impl->runtime.color_bytes;
+        display_bridge_te_bounce_alloc(&impl->te_bounce,
+                                       cfg->base.te_sync.bounce_buffer_enabled ?
+                                       LV_MIN(cfg->base.te_sync.bounce_buffer_rows, bridge_v_res(impl)) : 0,
+                                       (size_t)bridge_h_res(impl) * impl->runtime.color_bytes,
+                                       impl->cache_line_size);
     }
 
     /* Configure VSYNC jitter shield: Specifically for MIPI DSI panels
@@ -836,19 +1219,23 @@ esp_lv_adapter_display_bridge_t *esp_lv_adapter_display_bridge_v9_create(const e
                                                              &impl->disp_fb, &impl->draw_fb);
     if (pipeline_ret == -1) {
         ESP_LOGE(TAG, "pipeline init failed");
+        display_bridge_v9_free_wait_sems(impl);
         if (impl->double_wait_sem) {
             vSemaphoreDeleteWithCaps(impl->double_wait_sem);
         }
-        free(impl);
+        display_bridge_te_bounce_free(&impl->te_bounce);
+        display_bridge_common_destroy(&impl->base);
         return NULL;
     }
 
     display_dirty_region_reset(&impl->dirty);
+    display_bridge_v9_diff_reset(impl);
     display_bridge_v9_prime_double_buffers(impl);
 
     if (impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER &&
             impl->runtime.rotation != ESP_LV_ADAPTER_ROTATE_0 &&
-            impl->cfg.base.profile.mono_layout == ESP_LV_ADAPTER_MONO_LAYOUT_NONE) {
+            impl->cfg.base.profile.mono_layout == ESP_LV_ADAPTER_MONO_LAYOUT_NONE &&
+            !esp_lv_adapter_te_sync_is_async(impl->cfg.te_ctx)) {
         ESP_LOGW(TAG, "rotation=%d configured on panel interface OTHER; adapter will not apply"
                  " rotation. Configure the LCD panel orientation during panel initialization.",
                  impl->runtime.rotation);
@@ -859,14 +1246,25 @@ esp_lv_adapter_display_bridge_t *esp_lv_adapter_display_bridge_v9_create(const e
         if (impl->pipeline.elems) {
             free(impl->pipeline.elems);
         }
+        display_bridge_v9_free_wait_sems(impl);
         if (impl->double_wait_sem) {
             vSemaphoreDeleteWithCaps(impl->double_wait_sem);
         }
-        free(impl);
+        display_bridge_te_bounce_free(&impl->te_bounce);
+        display_bridge_common_destroy(&impl->base);
         return NULL;
     }
 
-    display_bridge_v9_register_vsync(impl);
+    if (display_bridge_v9_register_vsync(impl) != ESP_OK) {
+        free(impl->pipeline.elems);
+        display_bridge_v9_free_wait_sems(impl);
+        if (impl->double_wait_sem) {
+            vSemaphoreDeleteWithCaps(impl->double_wait_sem);
+        }
+        display_bridge_te_bounce_free(&impl->te_bounce);
+        display_bridge_common_destroy(&impl->base);
+        return NULL;
+    }
 
     return &impl->base;
 #endif
@@ -893,6 +1291,7 @@ static void display_bridge_v9_destroy(esp_lv_adapter_display_bridge_t *bridge)
 
     /* Clear VSync callbacks and free pipeline (owned by bridge) */
     if (impl) {
+        display_bridge_te_bounce_free(&impl->te_bounce);
         display_bridge_v9_unregister_vsync(impl);
         if (impl->pipeline.elems) {
             free(impl->pipeline.elems);
@@ -903,6 +1302,7 @@ static void display_bridge_v9_destroy(esp_lv_adapter_display_bridge_t *bridge)
             vSemaphoreDeleteWithCaps(impl->double_wait_sem);
             impl->double_wait_sem = NULL;
         }
+        display_bridge_v9_free_wait_sems(impl);
     }
 
     /* Use unified destroy implementation for v8/v9 compatibility */
@@ -937,6 +1337,7 @@ static esp_err_t display_bridge_v9_update_panel(esp_lv_adapter_display_bridge_t 
     /* Update configuration */
     impl->cfg = *cfg;
     impl->double_sync_lock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+    memset(&impl->dummy_transfer, 0, sizeof(impl->dummy_transfer));
     impl->pending_fb = NULL;
     impl->switch_seq = 0;
     impl->double_wait_switch_seq = 0;
@@ -948,6 +1349,22 @@ static esp_err_t display_bridge_v9_update_panel(esp_lv_adapter_display_bridge_t 
 
     ESP_RETURN_ON_ERROR(display_bridge_init_runtime_info(&impl->runtime, cfg), TAG,
                         "runtime info initialization failed");
+
+    display_bridge_te_bounce_free(&impl->te_bounce);
+    impl->te_stage_buf = NULL;
+    impl->te_stage_capacity = 0;
+    impl->te_stage_initialized = false;
+    if (esp_lv_adapter_te_sync_is_async(cfg->te_ctx)) {
+        ESP_RETURN_ON_FALSE(cfg->draw_buf_secondary && cfg->draw_buf_pixels && impl->runtime.color_bytes,
+                            ESP_ERR_INVALID_ARG, TAG, "Async TE pipeline requires a full-size staging buffer");
+        impl->te_stage_buf = cfg->draw_buf_secondary;
+        impl->te_stage_capacity = cfg->draw_buf_pixels * impl->runtime.color_bytes;
+        display_bridge_te_bounce_alloc(&impl->te_bounce,
+                                       cfg->base.te_sync.bounce_buffer_enabled ?
+                                       LV_MIN(cfg->base.te_sync.bounce_buffer_rows, bridge_v_res(impl)) : 0,
+                                       (size_t)bridge_h_res(impl) * impl->runtime.color_bytes,
+                                       impl->cache_line_size);
+    }
 
     /* Configure VSYNC jitter shield: Specifically for MIPI DSI panels
        in double-buffered modes to prevent visual artifacts due to race conditions. */
@@ -966,19 +1383,17 @@ static esp_err_t display_bridge_v9_update_panel(esp_lv_adapter_display_bridge_t 
                                                              &impl->disp_fb, &impl->draw_fb);
     if (pipeline_ret == -1) {
         ESP_LOGE(TAG, "pipeline re-init failed (update_panel)");
+        display_bridge_te_bounce_free(&impl->te_bounce);
         return ESP_ERR_NO_MEM;
     }
 
     /* Reset dirty region tracking */
     display_dirty_region_reset(&impl->dirty);
+    display_bridge_v9_diff_reset(impl);
     display_bridge_v9_prime_double_buffers(impl);
 
     /* Re-register VSYNC callbacks for new panel */
-    if (cfg->base.panel) {
-        display_bridge_v9_register_vsync(impl);
-    }
-
-    return ESP_OK;
+    return impl->panel ? display_bridge_v9_register_vsync(impl) : ESP_OK;
 }
 
 /**********************
@@ -988,10 +1403,10 @@ static esp_err_t display_bridge_v9_update_panel(esp_lv_adapter_display_bridge_t 
 /**
  * @brief Main flush entry point
  */
-static void display_bridge_v9_flush_entry(esp_lv_adapter_display_bridge_t *bridge,
-                                          void *disp_ref,
-                                          const lv_area_t *area,
-                                          uint8_t *color_map)
+static void display_bridge_v9_flush_entry_inner(esp_lv_adapter_display_bridge_t *bridge,
+                                                void *disp_ref,
+                                                const lv_area_t *area,
+                                                uint8_t *color_map)
 {
     esp_lv_adapter_display_bridge_v9_t *impl = (esp_lv_adapter_display_bridge_v9_t *)bridge;
     lv_display_t *disp = (lv_display_t *)disp_ref;
@@ -1116,6 +1531,39 @@ static void display_bridge_v9_flush_entry(esp_lv_adapter_display_bridge_t *bridg
 }
 
 /**
+ * @brief LVGL v9 flush entry.
+ *
+ * Pipeline waits block on flush_wait_sem. The frame-complete ISR gives that
+ * semaphore and does not clear or increment the calling task's notification
+ * index 0. Dummy draw returns before any pipeline wait, so it does not
+ * register a flush waiter. notify_lock covers registration and the ISR give.
+ */
+static void display_bridge_v9_flush_entry(esp_lv_adapter_display_bridge_t *bridge,
+                                          void *disp_ref,
+                                          const lv_area_t *area,
+                                          uint8_t *color_map)
+{
+    esp_lv_adapter_display_bridge_v9_t *impl = (esp_lv_adapter_display_bridge_v9_t *)bridge;
+    TaskHandle_t prev_flush_notify = NULL;
+    const bool arm_flush_notify = (impl != NULL && !impl->dummy_draw);
+
+    if (arm_flush_notify) {
+        portENTER_CRITICAL(&impl->notify_lock);
+        prev_flush_notify = impl->flush_notify_task;
+        impl->flush_notify_task = xTaskGetCurrentTaskHandle();
+        portEXIT_CRITICAL(&impl->notify_lock);
+    }
+
+    display_bridge_v9_flush_entry_inner(bridge, disp_ref, area, color_map);
+
+    if (arm_flush_notify) {
+        portENTER_CRITICAL(&impl->notify_lock);
+        impl->flush_notify_task = prev_flush_notify;
+        portEXIT_CRITICAL(&impl->notify_lock);
+    }
+}
+
+/**
  * @brief Set dummy draw mode
  */
 static void display_bridge_v9_set_dummy_draw(esp_lv_adapter_display_bridge_t *bridge, bool enable)
@@ -1128,9 +1576,6 @@ static void display_bridge_v9_set_dummy_draw(esp_lv_adapter_display_bridge_t *br
     const bool was_enabled = impl->dummy_draw;
     impl->dummy_draw = enable;
     if (!enable) {
-        impl->dummy_draw_wait_task = NULL;
-        impl->dummy_draw_wait_mask = 0;
-
         /* On real disable, align buf_act to the free buffer; skip the setup call. */
         lv_display_t *disp = impl->cfg.lv_disp;
         if (was_enabled && disp &&
@@ -1198,29 +1643,19 @@ static esp_err_t display_bridge_v9_dummy_draw_blit(esp_lv_adapter_display_bridge
     if (!impl || !frame_buffer || !impl->panel) {
         return ESP_ERR_INVALID_ARG;
     }
-
     if (x_start < 0 || y_start < 0 || x_end <= x_start || y_end <= y_start) {
         return ESP_ERR_INVALID_ARG;
     }
-
-    uint32_t wait_mask = wait ? ESP_LV_ADAPTER_DUMMY_DRAW_EVT_COLOR_DONE : 0;
-
     if (!impl->dummy_draw) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (wait_mask != 0) {
-        if (impl->dummy_draw_wait_task) {
-            return ESP_ERR_INVALID_STATE;
-        }
-        impl->dummy_draw_wait_task = xTaskGetCurrentTaskHandle();
-        impl->dummy_draw_wait_mask = wait_mask;
-    } else {
-        impl->dummy_draw_wait_task = NULL;
-        impl->dummy_draw_wait_mask = 0;
+    uint32_t ticket = 0;
+    esp_err_t ret = display_bridge_dummy_transfer_begin(&impl->dummy_transfer,
+                                                        &impl->double_sync_lock, &ticket);
+    if (ret != ESP_OK) {
+        return ret;
     }
-
-    esp_err_t ret;
     if (impl->cfg.draw_bitmap_cbs.custom_draw_bitmap) {
         ret = impl->cfg.draw_bitmap_cbs.custom_draw_bitmap(impl->cfg.lv_disp, impl->panel,
                                                            x_start, y_start, x_end, y_end,
@@ -1229,26 +1664,21 @@ static esp_err_t display_bridge_v9_dummy_draw_blit(esp_lv_adapter_display_bridge
         ret = display_lcd_blit_area(impl->panel, x_start, y_start, x_end, y_end, frame_buffer);
     }
     if (ret != ESP_OK) {
+        display_bridge_dummy_transfer_cancel(&impl->dummy_transfer, &impl->double_sync_lock, ticket);
         ESP_LOGE(TAG, "Blit area failed: %s", esp_err_to_name(ret));
-        impl->dummy_draw_wait_task = NULL;
-        impl->dummy_draw_wait_mask = 0;
         return ret;
     }
+    return wait ? display_bridge_dummy_transfer_wait(&impl->dummy_transfer,
+                                                     &impl->double_sync_lock, ticket, -1)
+           : ESP_OK;
+}
 
-    if (wait_mask == 0) {
-        return ESP_OK;
-    }
-
-    uint32_t pending = wait_mask;
-    while (pending != 0) {
-        uint32_t events = 0;
-        (void)xTaskNotifyWait(0, wait_mask, &events, portMAX_DELAY);
-        pending &= ~events;
-    }
-
-    impl->dummy_draw_wait_task = NULL;
-    impl->dummy_draw_wait_mask = 0;
-    return ESP_OK;
+static esp_err_t display_bridge_v9_wait_dummy_draw_done(esp_lv_adapter_display_bridge_t *bridge,
+                                                        int32_t timeout_ms)
+{
+    esp_lv_adapter_display_bridge_v9_t *impl = (esp_lv_adapter_display_bridge_v9_t *)bridge;
+    return display_bridge_dummy_transfer_wait_idle(&impl->dummy_transfer,
+                                                   &impl->double_sync_lock, timeout_ms);
 }
 
 static void *display_bridge_v9_dummy_draw_get_free_buf(esp_lv_adapter_display_bridge_t *bridge)
@@ -1281,23 +1711,26 @@ static esp_err_t display_bridge_v9_dummy_publish_double_wait(esp_lv_adapter_disp
 static esp_err_t display_bridge_v9_dummy_publish_triple_pending(esp_lv_adapter_display_bridge_v9_t *impl,
                                                                 void *frame_buffer)
 {
-    TaskHandle_t prev_notify = impl->notify_task;
-    impl->notify_task = xTaskGetCurrentTaskHandle();
+    TaskHandle_t prev_notify;
 
-    esp_err_t ret = display_bridge_v9_blit_full_frame(impl, frame_buffer, true);
+    portENTER_CRITICAL(&impl->notify_lock);
+    prev_notify = impl->notify_task;
+    impl->notify_task = xTaskGetCurrentTaskHandle();
+    portEXIT_CRITICAL(&impl->notify_lock);
+
+    esp_err_t ret = display_bridge_v9_blit_pipeline_frame(impl, frame_buffer, true, impl->dummy_wait_sem);
     if (ret != ESP_OK) {
+        portENTER_CRITICAL(&impl->notify_lock);
         impl->notify_task = prev_notify;
+        portEXIT_CRITICAL(&impl->notify_lock);
         return ret;
     }
 
-    portENTER_CRITICAL(&impl->pipeline.lock);
-    impl->pending_fb = frame_buffer;
-    portEXIT_CRITICAL(&impl->pipeline.lock);
-
-    display_bridge_pipeline_mark_buf_busy(&impl->pipeline, impl->disp_fb);
-
-    struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline);
+    struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline,
+                                                                              impl->dummy_wait_sem);
+    portENTER_CRITICAL(&impl->notify_lock);
     impl->notify_task = prev_notify;
+    portEXIT_CRITICAL(&impl->notify_lock);
 
     if (!next) {
         return ESP_ERR_NOT_FOUND;
@@ -1310,25 +1743,36 @@ static esp_err_t display_bridge_v9_dummy_publish_triple_pending(esp_lv_adapter_d
 static esp_err_t display_bridge_v9_dummy_publish_pipeline(esp_lv_adapter_display_bridge_v9_t *impl,
                                                           void *frame_buffer)
 {
-    TaskHandle_t prev_notify = impl->notify_task;
-    impl->notify_task = xTaskGetCurrentTaskHandle();
+    TaskHandle_t prev_notify;
 
-    esp_err_t ret = display_bridge_v9_blit_full_frame(impl, frame_buffer, true);
+    portENTER_CRITICAL(&impl->notify_lock);
+    prev_notify = impl->notify_task;
+    impl->notify_task = xTaskGetCurrentTaskHandle();
+    portEXIT_CRITICAL(&impl->notify_lock);
+
+    esp_err_t ret = display_bridge_v9_blit_pipeline_frame(impl, frame_buffer, true, impl->dummy_wait_sem);
     if (ret != ESP_OK) {
+        portENTER_CRITICAL(&impl->notify_lock);
         impl->notify_task = prev_notify;
+        portEXIT_CRITICAL(&impl->notify_lock);
         return ret;
     }
 
-    display_bridge_pipeline_mark_buf_busy(&impl->pipeline, impl->disp_fb);
-
-    struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline);
+    struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline,
+                                                                              impl->dummy_wait_sem);
+    portENTER_CRITICAL(&impl->notify_lock);
     impl->notify_task = prev_notify;
+    portEXIT_CRITICAL(&impl->notify_lock);
 
     if (!next) {
         return ESP_ERR_NOT_FOUND;
     }
     impl->disp_fb = frame_buffer;
     impl->draw_fb = next->buffer;
+    if (impl->cfg.base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL ||
+            impl->cfg.base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL) {
+        display_bridge_v9_diff_reset(impl);
+    }
     return ESP_OK;
 }
 
@@ -1343,6 +1787,11 @@ static esp_err_t display_bridge_v9_dummy_draw_flush_buf(esp_lv_adapter_display_b
     const esp_lv_adapter_tear_avoid_mode_t mode = impl->cfg.base.tear_avoid_mode;
     if (!bridge_mode_uses_buf_switch_release(mode)) {
         return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    esp_err_t ret = display_bridge_v9_wait_dummy_draw_done(bridge, -1);
+    if (ret != ESP_OK) {
+        return ret;
     }
 
     if (impl->draw_fb != frame_buffer) {
@@ -1376,10 +1825,9 @@ static void rounder_event_cb(lv_event_t *e)
         if (impl->cfg.rounder_cb) {
             impl->cfg.rounder_cb(area, impl->cfg.rounder_user_data);
         }
-        /* Align area for encrypted external-RAM DMA. Checks source (draw_buf_primary)
-         * and dest (draw_fb, stride-aligned only — unaligned stride falls back to CPU copy). */
+        /* Align source and panel framebuffer windows when stride permits. */
         if (display_bridge_dma2d_buffer_needs_alignment(impl->cfg.draw_buf_primary) ||
-                display_bridge_dma2d_x_rounding_sufficient(impl->draw_fb, bridge_h_res(impl), color_bytes)) {
+                display_bridge_dma2d_x_rounding_sufficient(impl->draw_fb ? impl->draw_fb : impl->runtime.frame_buffers[0], bridge_h_res(impl), color_bytes)) {
             int hor_res = impl->cfg.lv_disp ? (int)lv_display_get_horizontal_resolution(impl->cfg.lv_disp) : 0;
             display_bridge_align_area_for_enc_dma(area, hor_res, color_bytes);
         }
@@ -1408,7 +1856,7 @@ static void display_bridge_v9_set_area_rounder(esp_lv_adapter_display_bridge_t *
      * enable DMA and the flush path already falls back to CPU copy. */
     const bool need_dma2d_rounder =
         display_bridge_dma2d_buffer_needs_alignment(impl->cfg.draw_buf_primary) ||
-        display_bridge_dma2d_x_rounding_sufficient(impl->draw_fb,
+        display_bridge_dma2d_x_rounding_sufficient(impl->draw_fb ? impl->draw_fb : impl->runtime.frame_buffers[0],
                                                    bridge_h_res(impl),
                                                    bridge_color_bytes(impl));
 
@@ -1439,21 +1887,13 @@ static void display_bridge_v9_set_draw_bitmap_callbacks(esp_lv_adapter_display_b
  *   DUMMY DRAW EVENTS
  **********************/
 
-static inline void display_bridge_v9_signal_dummy_draw_event(esp_lv_adapter_display_bridge_v9_t *impl,
-                                                             uint32_t event_bit,
+static inline void display_bridge_v9_complete_dummy_transfer(esp_lv_adapter_display_bridge_v9_t *impl,
                                                              BaseType_t *need_yield)
 {
-    if (!impl) {
-        return;
+    if (impl && impl->dummy_draw &&
+            display_bridge_dummy_transfer_done(&impl->dummy_transfer, &impl->double_sync_lock)) {
+        *need_yield = pdTRUE;
     }
-    if (!(impl->dummy_draw_wait_mask & event_bit)) {
-        return;
-    }
-    TaskHandle_t task = impl->dummy_draw_wait_task;
-    if (!task) {
-        return;
-    }
-    xTaskNotifyFromISR(task, event_bit, eSetBits, need_yield);
 }
 
 static bool display_bridge_v9_has_pending_submit(esp_lv_adapter_display_bridge_v9_t *impl)
@@ -1476,11 +1916,11 @@ static void display_bridge_v9_wait_for_buf_switch(esp_lv_adapter_display_bridge_
     }
 
     for (;;) {
-        ulTaskNotifyValueClear(NULL, ULONG_MAX);
+        display_bridge_waiter_drain(impl->flush_wait_sem);
         if (!display_bridge_v9_has_pending_submit(impl)) {
             break;
         }
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        display_bridge_waiter_take(impl->flush_wait_sem);
     }
 }
 
@@ -1519,13 +1959,7 @@ static bool IRAM_ATTR display_bridge_v9_handle_vsync(esp_lv_adapter_display_brid
     return (need_yield == pdTRUE);
 }
 
-/*
- * Shared frame-buffer-switch ISR handler. Its only callers are the MIPI DSI and
- * RGB frame-complete callbacks, both compiled out on SoCs that have neither
- * controller; mark it unused so such targets stay warning-clean (the linker
- * garbage-collects it). Keeping it interface-agnostic avoids wrapping pure logic
- * in panel-type macros.
- */
+/* Shared by native panel callbacks and external completion forwarding. */
 static bool IRAM_ATTR __attribute__((unused))
 display_bridge_v9_handle_frame_buf_complete(esp_lv_adapter_display_bridge_v9_t *impl)
 {
@@ -1535,47 +1969,27 @@ display_bridge_v9_handle_frame_buf_complete(esp_lv_adapter_display_bridge_v9_t *
 
     BaseType_t need_yield = pdFALSE;
 
-    display_bridge_v9_signal_dummy_draw_event(impl, ESP_LV_ADAPTER_DUMMY_DRAW_EVT_FRAME_DONE, &need_yield);
-
     const esp_lv_adapter_tear_avoid_mode_t mode = impl->cfg.base.tear_avoid_mode;
     if (!bridge_mode_uses_buf_switch_release(mode)) {
         return (need_yield == pdTRUE);
     }
 
-    bool switched = true;
-    if (mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_FULL &&
-            !bridge_mode_uses_rotated_nonpartial_pipeline_release(impl)) {
-        switched = false;
-        portENTER_CRITICAL_ISR(&impl->pipeline.lock);
-        if (impl->pending_fb) {
-            impl->disp_fb = impl->pending_fb;
-            impl->pending_fb = NULL;
-            switched = true;
+    const bool pipeline_release = bridge_mode_uses_rotated_nonpartial_pipeline_release(impl) ||
+                                  mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_FULL ||
+                                  mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL ||
+                                  mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL;
+    if (pipeline_release) {
+        const bool publish_pending = mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_FULL &&
+                                     !bridge_mode_uses_rotated_nonpartial_pipeline_release(impl);
+        if (!display_bridge_pipeline_release_buf_isr(&impl->pipeline, &impl->disp_fb,
+                                                     publish_pending ? &impl->pending_fb : NULL)) {
+            return (need_yield == pdTRUE);
         }
-        portEXIT_CRITICAL_ISR(&impl->pipeline.lock);
-    }
-
-    if (!switched) {
-        return false;
-    }
-
-    if (!display_bridge_v9_consume_frame_buf_submit_isr(impl)) {
-        return false;
-    }
-
-    impl->switch_seq++;
-
-    if (bridge_mode_uses_rotated_nonpartial_pipeline_release(impl) ||
-            mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_FULL ||
-            mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL ||
-            mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_PARTIAL) {
-        display_bridge_pipeline_release_buf_isr(&impl->pipeline);
-
-        TaskHandle_t notify_task = display_bridge_v9_get_notify_task(impl);
-        if (notify_task) {
-            vTaskNotifyGiveFromISR(notify_task, &need_yield);
-        }
-    } else {
+        need_yield = display_bridge_v9_notify_waiters(impl, need_yield);
+    } else if (display_bridge_v9_consume_frame_buf_submit_isr(impl)) {
+        portENTER_CRITICAL_ISR(&impl->double_sync_lock);
+        ++impl->switch_seq;
+        portEXIT_CRITICAL_ISR(&impl->double_sync_lock);
         bool double_ready = display_bridge_v9_complete_double_wait_isr(impl);
         if (double_ready && impl->double_wait_sem) {
             xSemaphoreGiveFromISR(impl->double_wait_sem, &need_yield);
@@ -1591,9 +2005,16 @@ static bool IRAM_ATTR display_bridge_v9_handle_color_trans_done(esp_lv_adapter_d
         return false;
     }
 
+    if (impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_RGB) {
+        display_bridge_pipeline_color_done(&impl->pipeline);
+    }
     BaseType_t need_yield = pdFALSE;
-    display_bridge_v9_signal_dummy_draw_event(impl, ESP_LV_ADAPTER_DUMMY_DRAW_EVT_COLOR_DONE, &need_yield);
     if ((impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER) && impl->cfg.te_ctx) {
+        if (esp_lv_adapter_te_sync_is_async(impl->cfg.te_ctx)) {
+            bool te_worker = esp_lv_adapter_te_sync_notify_tx_done_from_isr(impl->cfg.te_ctx);
+            display_bridge_v9_complete_dummy_transfer(impl, &need_yield);
+            return te_worker || (need_yield == pdTRUE);
+        }
         esp_lv_adapter_te_sync_record_tx_done(impl->cfg.te_ctx);
     }
 
@@ -1602,6 +2023,8 @@ static bool IRAM_ATTR display_bridge_v9_handle_color_trans_done(esp_lv_adapter_d
             (impl->cfg.base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE)) {
         vsync = display_bridge_v9_handle_vsync(impl);
     }
+
+    display_bridge_v9_complete_dummy_transfer(impl, &need_yield);
 
     return vsync || (need_yield == pdTRUE);
 }
@@ -1612,10 +2035,7 @@ static bool IRAM_ATTR display_bridge_v9_handle_frame_done(esp_lv_adapter_display
         return false;
     }
 
-    BaseType_t need_yield = pdFALSE;
-    display_bridge_v9_signal_dummy_draw_event(impl, ESP_LV_ADAPTER_DUMMY_DRAW_EVT_FRAME_DONE, &need_yield);
-    bool vsync = display_bridge_v9_handle_vsync(impl);
-    return vsync || (need_yield == pdTRUE);
+    return display_bridge_v9_handle_vsync(impl);
 }
 
 static bool IRAM_ATTR display_bridge_v9_notify_color_trans_done_from_isr(esp_lv_adapter_display_bridge_t *bridge)
@@ -1630,6 +2050,13 @@ static bool IRAM_ATTR display_bridge_v9_notify_frame_done_from_isr(esp_lv_adapte
     esp_lv_adapter_display_bridge_v9_t *impl = (esp_lv_adapter_display_bridge_v9_t *)bridge;
 
     return display_bridge_v9_handle_frame_done(impl);
+}
+
+static bool IRAM_ATTR display_bridge_v9_notify_frame_buf_complete_from_isr(esp_lv_adapter_display_bridge_t *bridge)
+{
+    esp_lv_adapter_display_bridge_v9_t *impl = (esp_lv_adapter_display_bridge_v9_t *)bridge;
+
+    return display_bridge_v9_handle_frame_buf_complete(impl);
 }
 
 #if CONFIG_SOC_MIPI_DSI_SUPPORTED
@@ -1647,11 +2074,11 @@ static bool IRAM_ATTR display_bridge_v9_on_mipi_color_trans_done(esp_lcd_panel_h
     }
 
     BaseType_t need_yield = pdFALSE;
-    display_bridge_v9_signal_dummy_draw_event(impl, ESP_LV_ADAPTER_DUMMY_DRAW_EVT_COLOR_DONE, &need_yield);
     bool vsync = false;
     if (impl->cfg.base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE) {
         vsync = display_bridge_v9_handle_vsync(impl);
     }
+    display_bridge_v9_complete_dummy_transfer(impl, &need_yield);
     return vsync || (need_yield == pdTRUE);
 }
 
@@ -1685,12 +2112,13 @@ static bool IRAM_ATTR display_bridge_v9_on_rgb_color_trans_done(esp_lcd_panel_ha
         return false;
     }
 
+    display_bridge_pipeline_color_done(&impl->pipeline);
     BaseType_t need_yield = pdFALSE;
-    display_bridge_v9_signal_dummy_draw_event(impl, ESP_LV_ADAPTER_DUMMY_DRAW_EVT_COLOR_DONE, &need_yield);
     bool vsync = false;
     if (impl->cfg.base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE) {
         vsync = display_bridge_v9_handle_vsync(impl);
     }
+    display_bridge_v9_complete_dummy_transfer(impl, &need_yield);
     return vsync || (need_yield == pdTRUE);
 }
 
@@ -1727,32 +2155,36 @@ static bool IRAM_ATTR display_bridge_v9_on_io_color_trans_done(esp_lcd_panel_io_
     }
 
     BaseType_t need_yield = pdFALSE;
-    display_bridge_v9_signal_dummy_draw_event(impl, ESP_LV_ADAPTER_DUMMY_DRAW_EVT_COLOR_DONE, &need_yield);
     if (impl->cfg.base.tear_avoid_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC) {
-        TaskHandle_t notify_task = display_bridge_v9_get_notify_task(impl);
-        if (notify_task) {
-            vTaskNotifyGiveFromISR(notify_task, &need_yield);
+        if (esp_lv_adapter_te_sync_is_async(impl->cfg.te_ctx)) {
+            bool te_worker = esp_lv_adapter_te_sync_notify_tx_done_from_isr(impl->cfg.te_ctx);
+            display_bridge_v9_complete_dummy_transfer(impl, &need_yield);
+            return te_worker || (need_yield == pdTRUE);
         }
+        need_yield = display_bridge_v9_notify_waiters(impl, need_yield);
+        display_bridge_v9_complete_dummy_transfer(impl, &need_yield);
         return (need_yield == pdTRUE);
     }
     bool vsync = display_bridge_v9_handle_vsync(impl);
+    display_bridge_v9_complete_dummy_transfer(impl, &need_yield);
     return vsync || (need_yield == pdTRUE);
 }
 
 /**
  * @brief Register VSync callbacks based on panel interface type
  */
-static void display_bridge_v9_register_vsync(esp_lv_adapter_display_bridge_v9_t *impl)
+static esp_err_t display_bridge_v9_register_vsync(esp_lv_adapter_display_bridge_v9_t *impl)
 {
     if (!impl || !impl->panel) {
-        return;
+        return ESP_ERR_INVALID_ARG;
     }
 
     if (impl->idf_callbacks_registered || !impl->idf_callback_registration_enabled) {
-        return;
+        return ESP_OK;
     }
 
     bool registered = false;
+    esp_err_t ret = ESP_ERR_NOT_SUPPORTED;
     switch (impl->cfg.base.profile.interface) {
     case ESP_LV_ADAPTER_PANEL_IF_MIPI_DSI:
 #if CONFIG_SOC_MIPI_DSI_SUPPORTED
@@ -1760,20 +2192,17 @@ static void display_bridge_v9_register_vsync(esp_lv_adapter_display_bridge_v9_t 
         const esp_lv_adapter_tear_avoid_mode_t mode = impl->cfg.base.tear_avoid_mode;
         esp_lcd_dpi_panel_event_callbacks_t cbs = {
             .on_color_trans_done = display_bridge_v9_on_mipi_color_trans_done,
-            /*
-             * The DPI "frame buffer reusable" event was renamed from `on_refresh_done` to
-             * `on_frame_buf_complete` (union alias) by IDF "feat(lcd): support buffer switch interrupt".
-             * The new name is backported to release/v5.5, v6.1 and v6.2, but NOT to release/v6.0.
-             * Use the legacy field name only on the v6.0.x branch; drop this guard once v6.0 backports it.
-             */
-#if ESP_IDF_VERSION_MAJOR == 6 && ESP_IDF_VERSION_MINOR == 0
-            .on_refresh_done = (bridge_mode_uses_buf_switch_release(mode) || impl->dummy_draw) ? display_bridge_v9_on_mipi_frame_buf_complete : NULL,
-#else
+#ifdef ESP_LCD_DPI_HAS_FRAME_BUF_COMPLETE_CB
             .on_frame_buf_complete = (bridge_mode_uses_buf_switch_release(mode) || impl->dummy_draw) ? display_bridge_v9_on_mipi_frame_buf_complete : NULL,
+#else
+            .on_refresh_done = (bridge_mode_uses_buf_switch_release(mode) || impl->dummy_draw) ? display_bridge_v9_on_mipi_frame_buf_complete : NULL,
 #endif
         };
 
-        esp_err_t ret = esp_lcd_dpi_panel_register_event_callbacks(impl->panel, &cbs, impl);
+#ifndef ESP_LCD_DPI_HAS_FRAME_BUF_COMPLETE_CB
+        ESP_LOGW(TAG, "on_frame_buf_complete unavailable; buffer-switch release and dummy-draw may not function on MIPI DSI");
+#endif
+        ret = esp_lcd_dpi_panel_register_event_callbacks(impl->panel, &cbs, impl);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "MIPI DSI callback registration failed (%d)", ret);
         } else {
@@ -1792,7 +2221,7 @@ static void display_bridge_v9_register_vsync(esp_lv_adapter_display_bridge_v9_t 
             .on_frame_buf_complete = display_bridge_v9_on_rgb_frame_complete,
         };
 
-        esp_err_t ret = esp_lcd_rgb_panel_register_event_callbacks(impl->panel, &cbs, impl);
+        ret = esp_lcd_rgb_panel_register_event_callbacks(impl->panel, &cbs, impl);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "register panel callbacks failed (%d)", ret);
         } else {
@@ -1806,14 +2235,14 @@ static void display_bridge_v9_register_vsync(esp_lv_adapter_display_bridge_v9_t 
     default: {
         esp_lcd_panel_io_handle_t panel_io = impl->cfg.base.panel_io;
         if (!panel_io) {
-            ESP_LOGW(TAG, "panel_io handle missing, skip IO callbacks");
+            ret = ESP_ERR_INVALID_ARG;
             break;
         }
 
         esp_lcd_panel_io_callbacks_t cbs = {
             .on_color_trans_done = display_bridge_v9_on_io_color_trans_done,
         };
-        esp_err_t ret = esp_lcd_panel_io_register_event_callbacks(panel_io, &cbs, impl);
+        ret = esp_lcd_panel_io_register_event_callbacks(panel_io, &cbs, impl);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "register panel IO callbacks failed (%d)", ret);
         } else {
@@ -1824,6 +2253,7 @@ static void display_bridge_v9_register_vsync(esp_lv_adapter_display_bridge_v9_t 
     }
 
     impl->idf_callbacks_registered = registered;
+    return ret;
 }
 
 static void display_bridge_v9_unregister_vsync(esp_lv_adapter_display_bridge_v9_t *impl)
@@ -1893,6 +2323,241 @@ static void display_bridge_v9_unregister_vsync(esp_lv_adapter_display_bridge_v9_
  *   FLUSH IMPLEMENTATIONS
  **********************/
 
+static void display_bridge_v9_te_stage_transfer(const esp_lv_adapter_display_bridge_v9_t *impl,
+                                                size_t transfer_index, lv_area_t *area,
+                                                size_t *data_offset, size_t *data_size)
+{
+    size_t y = transfer_index * impl->te_transfer_rows;
+    size_t rows = LV_MIN(impl->te_transfer_rows, bridge_v_res(impl) - y);
+    size_t row_bytes = bridge_h_res(impl) * bridge_color_bytes(impl);
+    *area = (lv_area_t) {
+        .x1 = 0,
+        .y1 = (lv_coord_t)y,
+        .x2 = (lv_coord_t)bridge_h_res(impl) - 1,
+        .y2 = (lv_coord_t)(y + rows - 1),
+    };
+    if (data_offset) {
+        *data_offset = y * row_bytes;
+    }
+    if (data_size) {
+        *data_size = rows * row_bytes;
+    }
+}
+
+static esp_err_t display_bridge_v9_te_stage_prepare_tx(void *user_ctx, size_t transfer_index)
+{
+    esp_lv_adapter_display_bridge_v9_t *impl = (esp_lv_adapter_display_bridge_v9_t *)user_ctx;
+    ESP_RETURN_ON_FALSE(transfer_index < impl->te_stage_area_count,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid staged TE prepare index");
+    if (!impl->te_bounce.count) {
+        return ESP_OK;
+    }
+
+    lv_area_t area;
+    size_t data_offset;
+    size_t data_size;
+    display_bridge_v9_te_stage_transfer(impl, transfer_index, &area, &data_offset, &data_size);
+    ESP_RETURN_ON_FALSE(data_size <= impl->te_bounce.capacity,
+                        ESP_ERR_INVALID_SIZE, TAG, "staged TE transfer exceeds bounce buffer");
+    uint8_t *bounce = impl->te_bounce.buffers[transfer_index % impl->te_bounce.count];
+#if SOC_DMA2D_SUPPORTED
+    return display_bridge_copy_to_dma_buffer(
+               impl->te_stage_buf + data_offset, bounce,
+               (size_t)lv_area_get_width(&area), (size_t)lv_area_get_height(&area),
+               bridge_color_bytes(impl), impl->cache_line_size,
+               &impl->te_bounce.dma2d_copy_state);
+#else
+    memcpy(bounce, impl->te_stage_buf + data_offset, data_size);
+    display_cache_msync_range(bounce, data_size, impl->cache_line_size);
+    return ESP_OK;
+#endif
+}
+
+static esp_err_t display_bridge_v9_te_stage_start_tx(void *user_ctx, size_t transfer_index)
+{
+    esp_lv_adapter_display_bridge_v9_t *impl = (esp_lv_adapter_display_bridge_v9_t *)user_ctx;
+    ESP_RETURN_ON_FALSE(transfer_index < impl->te_stage_area_count,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid staged TE transfer index");
+    lv_area_t area;
+    size_t data_offset;
+    display_bridge_v9_te_stage_transfer(impl, transfer_index, &area, &data_offset, NULL);
+    uint8_t *pixels = impl->te_bounce.count ?
+                      impl->te_bounce.buffers[transfer_index % impl->te_bounce.count] :
+                      impl->te_stage_buf + data_offset;
+
+    esp_err_t ret = esp_lcd_panel_draw_bitmap(impl->panel, area.x1, area.y1, area.x2 + 1, area.y2 + 1, pixels);
+    if (ret != ESP_OK) {
+        /* Drain queued segments before returning buffer ownership. */
+        esp_err_t drain_ret = esp_lcd_panel_io_tx_param(impl->cfg.base.panel_io, -1, NULL, 0);
+        if (drain_ret != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to drain TE transfers: %s", esp_err_to_name(drain_ret));
+            abort();
+        }
+    }
+    return ret;
+}
+
+static void display_bridge_v9_te_stage_done(void *user_ctx)
+{
+    esp_lv_adapter_display_bridge_v9_t *impl = (esp_lv_adapter_display_bridge_v9_t *)user_ctx;
+    impl->te_stage_used = 0;
+    impl->te_stage_area_count = 0;
+}
+
+static esp_err_t display_bridge_v9_te_stage_build_full_transfers(esp_lv_adapter_display_bridge_v9_t *impl)
+{
+    size_t color_bytes = bridge_color_bytes(impl);
+    size_t width = bridge_h_res(impl);
+    size_t height = bridge_v_res(impl);
+    size_t row_bytes = width * color_bytes;
+    size_t rows_per_transfer = height;
+    if (impl->cfg.base.te_sync.bounce_buffer_enabled) {
+        rows_per_transfer = impl->te_bounce.count ?
+                            impl->te_bounce.capacity / row_bytes :
+                            LV_MIN(DISPLAY_BRIDGE_V9_TE_TRANSFER_ROWS, height);
+    }
+
+    impl->te_transfer_rows = rows_per_transfer;
+    impl->te_stage_area_count = (height + rows_per_transfer - 1U) / rows_per_transfer;
+    impl->te_stage_used = row_bytes * height;
+    ESP_RETURN_ON_FALSE(impl->te_stage_used <= impl->te_stage_capacity,
+                        ESP_ERR_INVALID_SIZE, TAG, "Async full TE frame exceeds staging buffer");
+    return ESP_OK;
+}
+
+static esp_err_t display_bridge_v9_te_stage_merge_area(esp_lv_adapter_display_bridge_v9_t *impl,
+                                                       lv_display_t *disp,
+                                                       const lv_area_t *area,
+                                                       const uint8_t *color_map)
+{
+    const size_t color_bytes = bridge_color_bytes(impl);
+    const size_t width = (size_t)lv_area_get_width(area);
+    const size_t height = (size_t)lv_area_get_height(area);
+    const size_t src_stride = disp->buf_act->header.stride;
+    const size_t logical_width = (size_t)lv_display_get_horizontal_resolution(disp);
+    const size_t physical_width = bridge_h_res(impl);
+    const size_t physical_height = bridge_v_res(impl);
+    const size_t dst_stride = physical_width * color_bytes;
+    const size_t row_bytes = width * color_bytes;
+    ESP_RETURN_ON_FALSE(dst_stride * physical_height <= impl->te_stage_capacity, ESP_ERR_INVALID_SIZE, TAG,
+                        "Async full TE area exceeds staging buffer");
+
+    const bool swap_rgb565 = bridge_should_swap_rgb565(impl, disp);
+    if (bridge_rotation(impl) != ESP_LV_ADAPTER_ROTATE_0) {
+        ESP_RETURN_ON_FALSE(src_stride == logical_width * color_bytes, ESP_ERR_NOT_SUPPORTED, TAG,
+                            "Async TE rotation requires a packed full-screen buffer");
+        const uint8_t *src = color_map +
+                             ((size_t)area->y1 * logical_width + area->x1) * color_bytes;
+        const bool used_ppa = rotate_copy_strided_region(src, impl->te_stage_buf,
+                                                         area->x1, area->y1, area->x2, area->y2,
+                                                         logical_width, swap_rgb565, impl);
+#if CONFIG_SOC_PPA_SUPPORTED
+        if (!used_ppa) {
+            lv_area_t physical;
+            display_bridge_v9_diff_area_to_physical(impl, area, &physical);
+            size_t physical_row_width = (size_t)lv_area_get_width(&physical);
+            for (int32_t y = physical.y1; y <= physical.y2; ++y) {
+                uint8_t *row = impl->te_stage_buf + ((size_t)y * physical_width + physical.x1) * color_bytes;
+                /* A later SRM can invalidate rows containing this CPU-written area. */
+                display_cache_msync_range(row, physical_row_width * color_bytes, impl->cache_line_size);
+            }
+        }
+#else
+        (void)used_ppa;
+#endif
+        return ESP_OK;
+    }
+
+    const size_t end_offset = (size_t)area->y2 * dst_stride + ((size_t)area->x2 + 1U) * color_bytes;
+    ESP_RETURN_ON_FALSE(end_offset <= impl->te_stage_capacity, ESP_ERR_INVALID_SIZE, TAG,
+                        "Async full TE area exceeds staging buffer");
+
+    const uint8_t *src = color_map + (size_t)area->y1 * src_stride + (size_t)area->x1 * color_bytes;
+    uint8_t *dst = impl->te_stage_buf + (size_t)area->y1 * dst_stride + (size_t)area->x1 * color_bytes;
+    for (size_t row = 0; row < height; row++) {
+        uint8_t *dst_row = dst + row * dst_stride;
+        if (swap_rgb565) {
+            display_rgb565_swap_copy((uint16_t *)dst_row,
+                                     (const uint16_t *)(src + row * src_stride), width);
+        } else {
+            memcpy(dst_row, src + row * src_stride, row_bytes);
+        }
+    }
+    return ESP_OK;
+}
+
+static void display_bridge_v9_flush_te_async_full(esp_lv_adapter_display_bridge_v9_t *impl,
+                                                  lv_display_t *disp,
+                                                  const lv_area_t *area,
+                                                  uint8_t *color_map)
+{
+    if (!impl->te_stage_acquired) {
+        esp_err_t ret = esp_lv_adapter_te_sync_acquire_stage(impl->cfg.te_ctx);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Acquire TE staging buffer failed: %s", esp_err_to_name(ret));
+            display_manager_flush_ready(disp);
+            return;
+        }
+        impl->te_stage_acquired = true;
+    }
+
+    if (impl->te_stage_initialized &&
+            display_bridge_v9_te_stage_merge_area(impl, disp, area, color_map) != ESP_OK) {
+        ESP_LOGE(TAG, "Merge dirty area into async full TE staging buffer failed");
+        impl->te_stage_initialized = false;
+    }
+
+    if (!lv_display_flush_is_last(disp)) {
+        display_manager_flush_ready(disp);
+        return;
+    }
+
+    const lv_area_t full_area = {
+        .x1 = 0,
+        .y1 = 0,
+        .x2 = lv_display_get_horizontal_resolution(disp) - 1,
+        .y2 = lv_display_get_vertical_resolution(disp) - 1,
+    };
+    if (!impl->te_stage_initialized) {
+        if (display_bridge_v9_te_stage_merge_area(impl, disp, &full_area, color_map) != ESP_OK) {
+            ESP_LOGE(TAG, "Initialize async full TE staging buffer failed");
+            esp_lv_adapter_te_sync_release_stage(impl->cfg.te_ctx);
+            impl->te_stage_acquired = false;
+            display_manager_flush_ready(disp);
+            return;
+        }
+        impl->te_stage_initialized = true;
+    }
+
+    esp_err_t build_ret = display_bridge_v9_te_stage_build_full_transfers(impl);
+    if (build_ret != ESP_OK) {
+        ESP_LOGE(TAG, "Build async full TE transfers failed: %s", esp_err_to_name(build_ret));
+        esp_lv_adapter_te_sync_release_stage(impl->cfg.te_ctx);
+        impl->te_stage_acquired = false;
+        display_manager_flush_ready(disp);
+        return;
+    }
+    if (!impl->te_bounce.count) {
+        display_cache_msync_range(impl->te_stage_buf, impl->te_stage_used, impl->cache_line_size);
+    }
+
+    const esp_lv_adapter_te_sync_job_t job = {
+        .transfer_bytes = impl->te_stage_used,
+        .transfer_count = impl->te_stage_area_count,
+        .prepare_tx = impl->te_bounce.count ? display_bridge_v9_te_stage_prepare_tx : NULL,
+        .start_tx = display_bridge_v9_te_stage_start_tx,
+        .done = display_bridge_v9_te_stage_done,
+        .user_ctx = impl,
+    };
+    esp_err_t ret = esp_lv_adapter_te_sync_submit(impl->cfg.te_ctx, &job);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Submit async full TE frame failed: %s", esp_err_to_name(ret));
+        esp_lv_adapter_te_sync_release_stage(impl->cfg.te_ctx);
+    }
+    impl->te_stage_acquired = false;
+    display_manager_flush_ready(disp);
+}
+
 /**
  * @brief Remove stride alignment padding from LVGL v9 draw buffer in-place
  *
@@ -1944,8 +2609,7 @@ static void display_bridge_v9_flush_default(esp_lv_adapter_display_bridge_v9_t *
 
     compact_stride_to_packed(color_map, area, disp, bridge_color_bytes(impl));
 
-    if (impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER &&
-            lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565) {
+    if (bridge_should_swap_rgb565(impl, disp)) {
         lv_draw_sw_rgb565_swap(color_map, lv_area_get_size(area));
     }
 
@@ -1962,7 +2626,9 @@ static void display_bridge_v9_flush_default(esp_lv_adapter_display_bridge_v9_t *
             display_manager_flush_ready(disp);
         }
     } else {
-        esp_err_t ret = esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
+        esp_err_t ret = impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_MIPI_DSI ?
+                        display_lcd_blit_mipi_partial(panel_handle, &impl->runtime, area, color_map) :
+                        esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Draw bitmap failed: %s", esp_err_to_name(ret));
             display_manager_flush_ready(disp);
@@ -1978,6 +2644,11 @@ static void display_bridge_v9_flush_gpio_te(esp_lv_adapter_display_bridge_v9_t *
                                             const lv_area_t *area,
                                             uint8_t *color_map)
 {
+    if (esp_lv_adapter_te_sync_is_async(impl->cfg.te_ctx)) {
+        display_bridge_v9_flush_te_async_full(impl, disp, area, color_map);
+        return;
+    }
+
     esp_lcd_panel_handle_t panel_handle = impl->panel;
     const int offsetx1 = area->x1;
     const int offsetx2 = area->x2;
@@ -1986,8 +2657,7 @@ static void display_bridge_v9_flush_gpio_te(esp_lv_adapter_display_bridge_v9_t *
 
     compact_stride_to_packed(color_map, area, disp, bridge_color_bytes(impl));
 
-    if (impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER &&
-            lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565) {
+    if (bridge_should_swap_rgb565(impl, disp)) {
         lv_draw_sw_rgb565_swap(color_map, lv_area_get_size(area));
     }
 
@@ -2007,8 +2677,8 @@ static void display_bridge_v9_flush_gpio_te(esp_lv_adapter_display_bridge_v9_t *
         esp_lv_adapter_te_sync_record_tx_start(impl->cfg.te_ctx);
     }
 
-    /* Clear stale completion notifications before kicking off a new transfer. */
-    ulTaskNotifyValueClear(NULL, ULONG_MAX);
+    /* Drop a stale completion wakeup before kicking off a new transfer. */
+    display_bridge_waiter_drain(impl->flush_wait_sem);
     esp_err_t ret = esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Draw bitmap failed: %s", esp_err_to_name(ret));
@@ -2020,7 +2690,7 @@ static void display_bridge_v9_flush_gpio_te(esp_lv_adapter_display_bridge_v9_t *
     }
 
     /* Wait for transmission to complete */
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    display_bridge_waiter_take(impl->flush_wait_sem);
     if (impl->cfg.te_ctx) {
         esp_lv_adapter_te_sync_record_tx_done(impl->cfg.te_ctx);
     }
@@ -2060,17 +2730,11 @@ static void display_bridge_v9_flush_triple_full(esp_lv_adapter_display_bridge_v9
     /* DPI has one cur_fb_index: only one pending switch at a time. */
     display_bridge_v9_wait_for_buf_switch(impl);
 
-    esp_err_t ret = display_bridge_v9_blit_full_frame(impl, color_map, false);
+    esp_err_t ret = display_bridge_v9_blit_pipeline_frame(impl, color_map, false, impl->flush_wait_sem);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Blit failed: %s", esp_err_to_name(ret));
     } else {
-        /* Old front buffer stays busy until DMA switches to color_map. */
-        display_bridge_pipeline_mark_buf_busy(&impl->pipeline, impl->disp_fb);
-        portENTER_CRITICAL(&impl->pipeline.lock);
-        impl->pending_fb = color_map;
-        portEXIT_CRITICAL(&impl->pipeline.lock);
-
-        struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline);
+        struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline, impl->flush_wait_sem);
         if (!next) {
             display_manager_flush_ready(disp);
             return;
@@ -2147,9 +2811,7 @@ static void display_bridge_v9_flush_triple_diff(esp_lv_adapter_display_bridge_v9
                                                       color_bytes)) {
         size_t src_stride_px = src_stride / bytes_per_pixel;
 
-        display_cache_msync_range(color_map, (size_t)src_stride * rect_h, hw_resource.data_cache_line_size);
-
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
+#ifdef ESP_ASYNC_COLOR_CONVERT_AVAILABLE
         async_color_convert_request_t blit = {
             .src_buffer  = color_map,
             .dst_buffer  = impl->draw_fb,
@@ -2166,6 +2828,7 @@ static void display_bridge_v9_flush_triple_diff(esp_lv_adapter_display_bridge_v9
             DMA2D_PIXEL_FORMAT_FIELD(color_bytes),
         };
 #else
+        display_cache_msync_range(color_map, (size_t)src_stride * rect_h, hw_resource.data_cache_line_size);
         esp_async_fbcpy_trans_desc_t blit = {
             .src_buffer        = color_map,
             .dst_buffer        = impl->draw_fb,
@@ -2183,7 +2846,7 @@ static void display_bridge_v9_flush_triple_diff(esp_lv_adapter_display_bridge_v9
         };
 #endif
 
-        ESP_ERROR_CHECK(display_bridge_dma2d_copy_sync(&blit, portMAX_DELAY));
+        ESP_ERROR_CHECK(display_bridge_dma2d_copy_sync(&blit, color_bytes, portMAX_DELAY));
     } else {
         uint8_t *src = (uint8_t *)color_map;
         uint8_t *dst = (uint8_t *)impl->draw_fb + (area->y1 * lvgl_port_h_res + area->x1) * bytes_per_pixel;
@@ -2241,25 +2904,40 @@ static void display_bridge_v9_flush_triple_diff(esp_lv_adapter_display_bridge_v9
 
     if (lv_display_flush_is_last(disp)) {
         lv_display_t *disp_refr = lv_refr_get_disp_refreshing();
-        copy_unrendered_area_from_front_to_back(disp_refr, impl);
+        lv_area_t current[DISPLAY_BRIDGE_V9_DIFF_RECT_CAPACITY];
+        uint16_t current_count = 0;
+        uint8_t target_index = UINT8_MAX;
+        bool reset_tracker = false;
+
+        if (!display_bridge_v9_prepare_partial_back_buffer(
+                    impl, disp_refr, false, current, &current_count,
+                    &target_index, &reset_tracker)) {
+            display_manager_flush_ready(disp);
+            return;
+        }
 
 #if SOC_DMA2D_SUPPORTED
         display_cache_msync_framebuffer(impl->draw_fb, impl->runtime.frame_buffer_size);
         display_cache_msync_invalidate_framebuffer(impl->draw_fb, impl->runtime.frame_buffer_size);
 #endif
 
-        esp_err_t ret = display_bridge_v9_blit_full_frame(impl, impl->draw_fb, true);
+        esp_err_t ret = display_bridge_v9_blit_pipeline_frame(impl, impl->draw_fb, true, impl->flush_wait_sem);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Blit failed: %s", esp_err_to_name(ret));
         } else {
-            display_bridge_pipeline_mark_buf_busy(&impl->pipeline, impl->disp_fb);
-            struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline);
+            struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline, impl->flush_wait_sem);
             if (!next) {
                 display_manager_flush_ready(disp);
                 return;
             }
             impl->disp_fb = impl->draw_fb;
             impl->draw_fb = next->buffer;
+            if (reset_tracker) {
+                display_bridge_v9_diff_reset(impl);
+            } else {
+                display_bridge_v9_diff_commit(
+                    impl, target_index, current, current_count);
+            }
         }
 #if CONFIG_ESP_LVGL_ADAPTER_PARTIAL_AUX_IMG_CACHE
         lv_image_cache_drop(NULL);
@@ -2287,15 +2965,14 @@ static void display_bridge_v9_flush_direct_rotate(esp_lv_adapter_display_bridge_
     flush_dirty_save(&impl->dirty);
     flush_dirty_copy(impl, impl->draw_fb, color_map, &impl->dirty);
 
-    esp_err_t ret = display_bridge_v9_blit_full_frame(impl, impl->draw_fb, false);
+    esp_err_t ret = display_bridge_v9_blit_pipeline_frame(impl, impl->draw_fb, false, impl->flush_wait_sem);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Blit failed: %s", esp_err_to_name(ret));
         display_manager_flush_ready(disp);
         return;
     }
 
-    display_bridge_pipeline_mark_buf_busy(&impl->pipeline, impl->disp_fb);
-    struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline);
+    struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline, impl->flush_wait_sem);
     if (!next) {
         display_manager_flush_ready(disp);
         return;
@@ -2335,13 +3012,11 @@ static void display_bridge_v9_flush_full_rotate(esp_lv_adapter_display_bridge_v9
                        logical_w, logical_h, physical_w, physical_h,
                        bridge_rotation(impl), color_bytes);
 
-    esp_err_t ret = display_bridge_v9_blit_full_frame(impl, impl->draw_fb, false);
+    esp_err_t ret = display_bridge_v9_blit_pipeline_frame(impl, impl->draw_fb, false, impl->flush_wait_sem);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Blit failed: %s", esp_err_to_name(ret));
     } else {
-        display_bridge_pipeline_mark_buf_busy(&impl->pipeline, impl->disp_fb);
-
-        struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline);
+        struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline, impl->flush_wait_sem);
         if (next) {
             impl->disp_fb = impl->draw_fb;
             impl->draw_fb = next->buffer;
@@ -2378,36 +3053,47 @@ static void display_bridge_v9_flush_partial_rotate(esp_lv_adapter_display_bridge
                                area->x1, area->y1,
                                area->x2, area->y2,
                                src_stride_px,
+                               false,
                                impl);
 
     if (lv_display_flush_is_last(disp)) {
 
         lv_display_t *disp_refr = lv_refr_get_disp_refreshing();
-        copy_unrendered_area_from_front_to_back(disp_refr, impl);
+        lv_area_t current[DISPLAY_BRIDGE_V9_DIFF_RECT_CAPACITY];
+        uint16_t current_count = 0;
+        uint8_t target_index = UINT8_MAX;
+        bool reset_tracker = false;
 
-#if CONFIG_SOC_PPA_SUPPORTED
-        if (!hw_resource.ppa_handle) {
-            display_cache_msync_framebuffer(impl->draw_fb, impl->runtime.frame_buffer_size);
+        if (!display_bridge_v9_prepare_partial_back_buffer(
+                    impl, disp_refr, true, current, &current_count,
+                    &target_index, &reset_tracker)) {
+            display_manager_flush_ready(disp);
+            return;
         }
-#else
+
+        /* Rotation and diff repair may write through the CPU even with a PPA client. */
         display_cache_msync_framebuffer(impl->draw_fb, impl->runtime.frame_buffer_size);
-#endif
 #if SOC_DMA2D_SUPPORTED || CONFIG_SOC_PPA_SUPPORTED
         display_cache_msync_invalidate_framebuffer(impl->draw_fb, impl->runtime.frame_buffer_size);
 #endif
 
-        esp_err_t ret = display_bridge_v9_blit_full_frame(impl, impl->draw_fb, true);
+        esp_err_t ret = display_bridge_v9_blit_pipeline_frame(impl, impl->draw_fb, true, impl->flush_wait_sem);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Blit failed: %s", esp_err_to_name(ret));
         } else {
-            display_bridge_pipeline_mark_buf_busy(&impl->pipeline, impl->disp_fb);
-            struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline);
+            struct display_pipeline_buf *next = display_bridge_pipeline_wait_free_buf(&impl->pipeline, impl->flush_wait_sem);
             if (!next) {
                 display_manager_flush_ready(disp);
                 return;
             }
             impl->disp_fb = impl->draw_fb;
             impl->draw_fb = next->buffer;
+            if (reset_tracker) {
+                display_bridge_v9_diff_reset(impl);
+            } else {
+                display_bridge_v9_diff_commit(
+                    impl, target_index, current, current_count);
+            }
         }
 #if CONFIG_ESP_LVGL_ADAPTER_PARTIAL_AUX_IMG_CACHE
         lv_image_cache_drop(NULL);
@@ -2424,11 +3110,14 @@ static void display_bridge_v9_flush_partial_rotate(esp_lv_adapter_display_bridge
 
 /**
  * @brief Rotate and copy region with stride support (uses PPA if available)
+ * The CPU fallback also applies the requested byte swap.
+ * @return Whether PPA performed the rotation (CPU writes may need writeback).
  */
-static void IRAM_ATTR rotate_copy_strided_region(const void *src, void *dst_fb,
+static bool IRAM_ATTR rotate_copy_strided_region(const void *src, void *dst_fb,
                                                  uint16_t lv_x_start, uint16_t lv_y_start,
                                                  uint16_t lv_x_end,   uint16_t lv_y_end,
                                                  uint16_t src_stride_px,
+                                                 bool swap_rgb565,
                                                  esp_lv_adapter_display_bridge_v9_t *impl)
 {
     esp_lv_adapter_rotation_t rotation = bridge_rotation(impl);
@@ -2437,7 +3126,18 @@ static void IRAM_ATTR rotate_copy_strided_region(const void *src, void *dst_fb,
     uint8_t color_bytes = bridge_color_bytes(impl);
 
 #if CONFIG_SOC_PPA_SUPPORTED
-    if (hw_resource.ppa_handle && (color_bytes == 2 || color_bytes == 3)) {
+    const esp_lv_adapter_display_bridge_hw_resource_t *hw = display_bridge_peek_hw_resource();
+    ppa_client_handle_t ppa_handle = hw ? (ppa_client_handle_t)hw->ppa_handle : NULL;
+    size_t buffer_size = 0;
+    /* SRM macro-block accesses cannot satisfy strict external-memory alignment. */
+    if (ppa_handle && (color_bytes == 2 || color_bytes == 3) &&
+            lvgl_port_ppa_dimensions_supported(hor_res, ver_res) &&
+            lvgl_port_ppa_dimensions_supported(src_stride_px, (uint32_t)lv_y_end - lv_y_start + 1) &&
+            !display_bridge_dma2d_buffer_needs_alignment(src) &&
+            !display_bridge_dma2d_buffer_needs_alignment(dst_fb)) {
+        buffer_size = lvgl_port_ppa_output_buffer_size(dst_fb, (size_t)color_bytes * hor_res * ver_res);
+    }
+    if (buffer_size) {
         const size_t rect_w = lv_x_end - lv_x_start + 1;
         const size_t rect_h = lv_y_end - lv_y_start + 1;
 
@@ -2472,14 +3172,6 @@ static void IRAM_ATTR rotate_copy_strided_region(const void *src, void *dst_fb,
         }
 
         /* Configure and start PPA */
-        size_t buffer_size = heap_caps_get_allocated_size(dst_fb);
-        if (buffer_size == 0) {
-            buffer_size = (size_t)color_bytes * hor_res * ver_res;
-            size_t line_size = display_bridge_get_cache_line_size_by_addr(dst_fb);
-            if (line_size > 0) {
-                buffer_size = LVGL_PORT_PPA_ALIGN_UP(buffer_size, line_size);
-            }
-        }
         ppa_srm_oper_config_t oper_config = {
             .in.buffer          = src,
             .in.pic_w           = src_stride_px,
@@ -2502,11 +3194,11 @@ static void IRAM_ATTR rotate_copy_strided_region(const void *src, void *dst_fb,
                .scale_x            = PPA_SCALE_FACTOR_NO_SCALE,
                .scale_y            = PPA_SCALE_FACTOR_NO_SCALE,
                .rgb_swap           = PPA_SWAP_DISABLED,
-               .byte_swap          = PPA_SWAP_DISABLED,
+               .byte_swap          = swap_rgb565 && color_bytes == 2,
                .mode               = PPA_TRANS_MODE_BLOCKING,
         };
-        ESP_ERROR_CHECK(ppa_do_scale_rotate_mirror(hw_resource.ppa_handle, &oper_config));
-        return;
+        ESP_ERROR_CHECK(ppa_do_scale_rotate_mirror(ppa_handle, &oper_config));
+        return true;
     }
 #endif /* CONFIG_SOC_PPA_SUPPORTED */
 
@@ -2523,7 +3215,9 @@ static void IRAM_ATTR rotate_copy_strided_region(const void *src, void *dst_fb,
                                rotation,
                                color_bytes,
                                impl->block_size_small,
-                               impl->block_size_large);
+                               impl->block_size_large,
+                               swap_rgb565);
+    return false;
 }
 
 /**
@@ -2539,7 +3233,18 @@ static void IRAM_ATTR rotate_copy_region(esp_lv_adapter_display_bridge_v9_t *imp
                                          uint8_t color_bytes)
 {
 #if CONFIG_SOC_PPA_SUPPORTED
-    if (hw_resource.ppa_handle && (color_bytes == 2 || color_bytes == 3)) {
+    const esp_lv_adapter_display_bridge_hw_resource_t *hw = display_bridge_peek_hw_resource();
+    ppa_client_handle_t ppa_handle = hw ? (ppa_client_handle_t)hw->ppa_handle : NULL;
+    size_t buffer_size = 0;
+    /* SRM macro-block accesses cannot satisfy strict external-memory alignment. */
+    if (ppa_handle && (color_bytes == 2 || color_bytes == 3) &&
+            lvgl_port_ppa_dimensions_supported(dst_physical_w, dst_physical_h) &&
+            lvgl_port_ppa_dimensions_supported(src_logical_w, src_logical_h) &&
+            !display_bridge_dma2d_buffer_needs_alignment(from) &&
+            !display_bridge_dma2d_buffer_needs_alignment(to)) {
+        buffer_size = lvgl_port_ppa_output_buffer_size(to, (size_t)color_bytes * dst_physical_w * dst_physical_h);
+    }
+    if (buffer_size) {
         ppa_srm_rotation_angle_t ppa_rotation;
         int x_offset = 0, y_offset = 0;
         const uint16_t rect_w = x_end - x_start + 1;
@@ -2570,14 +3275,6 @@ static void IRAM_ATTR rotate_copy_region(esp_lv_adapter_display_bridge_v9_t *imp
         }
 
         /* Fill operation config for PPA rotation, without recalculating each time */
-        size_t buffer_size = heap_caps_get_allocated_size(to);
-        if (buffer_size == 0) {
-            buffer_size = (size_t)color_bytes * dst_physical_w * dst_physical_h;
-            size_t line_size = display_bridge_get_cache_line_size_by_addr(to);
-            if (line_size > 0) {
-                buffer_size = LVGL_PORT_PPA_ALIGN_UP(buffer_size, line_size);
-            }
-        }
         ppa_srm_oper_config_t oper_config = {
             .in.buffer = from,
             .in.pic_w = src_logical_w,
@@ -2603,12 +3300,14 @@ static void IRAM_ATTR rotate_copy_region(esp_lv_adapter_display_bridge_v9_t *imp
                .byte_swap = 0,
                .mode = PPA_TRANS_MODE_BLOCKING,
         };
-        ESP_ERROR_CHECK(ppa_do_scale_rotate_mirror(hw_resource.ppa_handle, &oper_config));
+        ESP_ERROR_CHECK(ppa_do_scale_rotate_mirror(ppa_handle, &oper_config));
         return;
     }
 #endif /* CONFIG_SOC_PPA_SUPPORTED */
 
-    display_rotate_copy_region(from,
+    const uint8_t *src = (const uint8_t *)from +
+                         ((size_t)y_start * src_logical_w + x_start) * color_bytes;
+    display_rotate_copy_region(src,
                                to,
                                x_start,
                                y_start,
@@ -2620,231 +3319,180 @@ static void IRAM_ATTR rotate_copy_region(esp_lv_adapter_display_bridge_v9_t *imp
                                rotation,
                                color_bytes,
                                impl->block_size_small,
-                               impl->block_size_large);
+                               impl->block_size_large,
+                               false);
 }
 
 /**********************
  *   HELPER FUNCTIONS
  **********************/
 
-/**
- * @brief Copy unrendered areas from front buffer to back buffer
- */
-static void copy_unrendered_area_from_front_to_back(lv_display_t *disp_refr, esp_lv_adapter_display_bridge_v9_t *impl)
+static void copy_diff_repair_from_front_to_back(
+    esp_lv_adapter_display_bridge_v9_t *impl,
+    const lv_area_t *repair,
+    uint16_t repair_count)
 {
-    uint16_t hor_res = bridge_h_res(impl);
-    uint16_t ver_res = bridge_v_res(impl);
-    uint8_t color_bytes = bridge_color_bytes(impl);
-    esp_lv_adapter_rotation_t rotation = bridge_rotation(impl);
+    const uint16_t hor_res = bridge_h_res(impl);
+    const uint8_t color_bytes = bridge_color_bytes(impl);
 
-    if (rotation != ESP_LV_ADAPTER_ROTATE_0) {
-        for (int i = 0; i < disp_refr->inv_p; i++) {
-            lv_area_t *a = &disp_refr->inv_areas[i];
-            int x1, y1, x2, y2;
-            display_coord_to_phy(a->x1, a->y1, &x1, &y1, rotation, hor_res, ver_res);
-            display_coord_to_phy(a->x2, a->y2, &x2, &y2, rotation, hor_res, ver_res);
-            a->x1 = LV_MIN(x1, x2);
-            a->x2 = LV_MAX(x1, x2);
-            a->y1 = LV_MIN(y1, y2);
-            a->y2 = LV_MAX(y1, y2);
-        }
-    }
-
-    typedef struct {
-        int x1, y1, x2, y2;
-    } rect_t;
-
-    /* Step-1: Build "unsynced" list = FullScreen – Union(dirty) */
-    rect_t unsync_rects[LV_INV_BUF_SIZE * 4 + 4];
-    int    unsync_cnt = 1;
-    unsync_rects[0] = (rect_t) {
-        0, 0, hor_res - 1, ver_res - 1
-    };
-
-    for (int i = 0; i < disp_refr->inv_p; i++) {
-        if (disp_refr->inv_area_joined[i]) {
-            continue; /* skip already-joined areas */
-        }
-
-        rect_t d = {
-            .x1 = disp_refr->inv_areas[i].x1,
-            .y1 = disp_refr->inv_areas[i].y1,
-            .x2 = disp_refr->inv_areas[i].x2,
-            .y2 = disp_refr->inv_areas[i].y2,
-        };
-
-        int j = 0;
-        while (j < unsync_cnt) {
-            rect_t r = unsync_rects[j];
-
-            /* no intersection => keep going */
-            bool overlap = !(d.x2 < r.x1 || d.x1 > r.x2 || d.y2 < r.y1 || d.y1 > r.y2);
-            if (!overlap) {
-                j++;
-                continue;
-            }
-
-            /* remove r from list */
-            for (int k = j; k < unsync_cnt - 1; k++) {
-                unsync_rects[k] = unsync_rects[k + 1];
-            }
-            unsync_cnt--;
-
-            /* split r − d (up to four rectangles) and push back */
-            if (d.y1 > r.y1) { /* top slice */
-                unsync_rects[unsync_cnt++] = (rect_t) {
-                    r.x1, r.y1, r.x2, d.y1 - 1
-                };
-            }
-            if (d.y2 < r.y2) { /* bottom slice */
-                unsync_rects[unsync_cnt++] = (rect_t) {
-                    r.x1, d.y2 + 1, r.x2, r.y2
-                };
-            }
-
-            int overlap_y1 = LV_MAX(r.y1, d.y1);
-            int overlap_y2 = LV_MIN(r.y2, d.y2);
-
-            if (d.x1 > r.x1) { /* left slice */
-                unsync_rects[unsync_cnt++] = (rect_t) {
-                    r.x1, overlap_y1, d.x1 - 1, overlap_y2
-                };
-            }
-            if (d.x2 < r.x2) { /* right slice */
-                unsync_rects[unsync_cnt++] = (rect_t) {
-                    d.x2 + 1, overlap_y1, r.x2, overlap_y2
-                };
-            }
-        }
-    }
-
-    if (unsync_cnt == 0) {
-        return; /* whole screen was rendered this frame */
-    }
-
-    /* Step-2: Merge rectangles which share one axis span to reduce copy */
-    bool merged;
-    do {
-        merged = false;
-        for (int i = 0; i < unsync_cnt; i++) {
-            for (int j = i + 1; j < unsync_cnt; j++) {
-                rect_t *a = &unsync_rects[i];
-                rect_t *b = &unsync_rects[j];
-
-                /* Horizontal merge: identical vertical span, x ranges touch/overlap */
-                if (a->y1 == b->y1 && a->y2 == b->y2 &&
-                        b->x1 <= a->x2 + 1 && b->x2 >= a->x1 - 1) {
-                    a->x1 = LV_MIN(a->x1, b->x1);
-                    a->x2 = LV_MAX(a->x2, b->x2);
-
-                    for (int k = j; k < unsync_cnt - 1; k++) {
-                        unsync_rects[k] = unsync_rects[k + 1];
-                    }
-                    unsync_cnt--;
-                    merged = true;
-                    goto MERGE_RESTART; /* restart outer loops */
-                }
-
-                /* Vertical merge: identical horizontal span, y ranges touch/overlap */
-                if (a->x1 == b->x1 && a->x2 == b->x2 &&
-                        b->y1 <= a->y2 + 1 && b->y2 >= a->y1 - 1) {
-                    a->y1 = LV_MIN(a->y1, b->y1);
-                    a->y2 = LV_MAX(a->y2, b->y2);
-
-                    for (int k = j; k < unsync_cnt - 1; k++) {
-                        unsync_rects[k] = unsync_rects[k + 1];
-                    }
-                    unsync_cnt--;
-                    merged = true;
-                    goto MERGE_RESTART;
-                }
-            }
-        }
-MERGE_RESTART:;
-    } while (merged);
-
-    /* Step-3: Copy using DMA2D when available, fallback to CPU memcpy */
 #if SOC_DMA2D_SUPPORTED
-
-    if (unsync_cnt > 0) {
-        display_cache_msync_framebuffer(impl->disp_fb, impl->runtime.frame_buffer_size);
+    const uint16_t ver_res = bridge_v_res(impl);
+#ifndef ESP_ASYNC_COLOR_CONVERT_AVAILABLE
+    /* Legacy fbcpy does not synchronize pixel buffers. The color-convert
+     * driver synchronizes each source window before its DMA transfer. */
+    if (repair_count != 0) {
+        display_cache_msync_framebuffer(impl->disp_fb,
+                                        impl->runtime.frame_buffer_size);
     }
+#endif
+#endif
 
-    for (int idx = 0; idx < unsync_cnt; idx++) {
-        rect_t r = unsync_rects[idx];
-        size_t copy_w_px = r.x2 - r.x1 + 1;
-        size_t copy_h_px = r.y2 - r.y1 + 1;
+    for (uint16_t index = 0; index < repair_count; ++index) {
+        lv_area_t rect = repair[index];
+        size_t copy_w_px = (size_t)(rect.x2 - rect.x1 + 1);
+        size_t copy_h_px = (size_t)(rect.y2 - rect.y1 + 1);
 
-        int offset_x = r.x1;
-        if (display_bridge_dma2d_window_is_compatible(impl->disp_fb, hor_res, offset_x, copy_w_px, color_bytes) &&
-                display_bridge_dma2d_window_is_compatible(impl->draw_fb, hor_res, offset_x, copy_w_px, color_bytes)) {
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 2, 0)
-            async_color_convert_request_t tr = {
-                .src_buffer  = impl->disp_fb,
-                .dst_buffer  = impl->draw_fb,
-                .src_stride  = hor_res,
-                .src_height  = ver_res,
-                .dst_stride  = hor_res,
-                .dst_height  = ver_res,
-                .src_x       = offset_x,
-                .src_y       = r.y1,
-                .dst_x       = offset_x,
-                .dst_y       = r.y1,
-                .copy_width  = copy_w_px,
+#if SOC_DMA2D_SUPPORTED
+        if (display_bridge_dma2d_window_is_compatible(
+                    impl->disp_fb, hor_res, rect.x1, copy_w_px, color_bytes) &&
+                display_bridge_dma2d_window_is_compatible(
+                    impl->draw_fb, hor_res, rect.x1, copy_w_px,
+                    color_bytes)) {
+#ifdef ESP_ASYNC_COLOR_CONVERT_AVAILABLE
+            async_color_convert_request_t transfer = {
+                .src_buffer = impl->disp_fb,
+                .dst_buffer = impl->draw_fb,
+                .src_stride = hor_res,
+                .src_height = ver_res,
+                .dst_stride = hor_res,
+                .dst_height = ver_res,
+                .src_x = rect.x1,
+                .src_y = rect.y1,
+                .dst_x = rect.x1,
+                .dst_y = rect.y1,
+                .copy_width = copy_w_px,
                 .copy_height = copy_h_px,
                 DMA2D_PIXEL_FORMAT_FIELD(color_bytes),
             };
 #else
-            esp_async_fbcpy_trans_desc_t tr = {
-                .src_buffer        = impl->disp_fb,
-                .dst_buffer        = impl->draw_fb,
+            esp_async_fbcpy_trans_desc_t transfer = {
+                .src_buffer = impl->disp_fb,
+                .dst_buffer = impl->draw_fb,
                 .src_buffer_size_x = hor_res,
                 .src_buffer_size_y = ver_res,
+                .src_offset_x = rect.x1,
+                .src_offset_y = rect.y1,
                 .dst_buffer_size_x = hor_res,
                 .dst_buffer_size_y = ver_res,
-                .src_offset_x      = offset_x,
-                .src_offset_y      = r.y1,
-                .dst_offset_x      = offset_x,
-                .dst_offset_y      = r.y1,
-                .copy_size_x       = copy_w_px,
-                .copy_size_y       = copy_h_px,
+                .dst_offset_x = rect.x1,
+                .dst_offset_y = rect.y1,
+                .copy_size_x = copy_w_px,
+                .copy_size_y = copy_h_px,
                 DMA2D_PIXEL_FORMAT_FIELD(color_bytes),
             };
 #endif
+            ESP_ERROR_CHECK(display_bridge_dma2d_copy_sync(
+                                &transfer, color_bytes, portMAX_DELAY));
+            continue;
+        }
+#endif
 
-            /* submit and wait */
-            ESP_ERROR_CHECK(display_bridge_dma2d_copy_sync(&tr, portMAX_DELAY));
-        } else {
-            const int bytes_per_pixel = color_bytes;
-            int bytes_per_line  = copy_w_px * bytes_per_pixel;
-            uint8_t *src_line = (uint8_t *)impl->disp_fb + (r.y1 * hor_res + r.x1) * bytes_per_pixel;
-            uint8_t *dst_line = (uint8_t *)impl->draw_fb  + (r.y1 * hor_res + r.x1) * bytes_per_pixel;
+        size_t copy_bytes = copy_w_px * color_bytes;
+        uint8_t *src = (uint8_t *)impl->disp_fb +
+                       ((size_t)rect.y1 * hor_res + rect.x1) * color_bytes;
+        uint8_t *dst = (uint8_t *)impl->draw_fb +
+                       ((size_t)rect.y1 * hor_res + rect.x1) * color_bytes;
+        for (size_t row = 0; row < copy_h_px; ++row) {
+            memcpy(dst, src, copy_bytes);
+            src += (size_t)hor_res * color_bytes;
+            dst += (size_t)hor_res * color_bytes;
+        }
+    }
+}
 
-            for (int y = r.y1; y <= r.y2; y++) {
-                memcpy(dst_line, src_line, bytes_per_line);
-                src_line += hor_res * bytes_per_pixel;
-                dst_line += hor_res * bytes_per_pixel;
+static bool display_bridge_v9_prepare_partial_back_buffer(
+    esp_lv_adapter_display_bridge_v9_t *impl,
+    lv_display_t *disp_refr,
+    bool dirty_to_physical,
+    lv_area_t *current,
+    uint16_t *current_count,
+    uint8_t *target_index,
+    bool *reset_tracker)
+{
+    lv_area_t repair[DISPLAY_BRIDGE_V9_REPAIR_CAPACITY];
+    uint16_t repair_count = 0;
+    uint16_t pending_count = 0;
+    uint8_t source_index = UINT8_MAX;
+    bool copy_baseline = true;
+
+    *current_count = 0;
+    *target_index = UINT8_MAX;
+    *reset_tracker = false;
+
+    if (disp_refr == NULL || !display_bridge_v9_diff_capture_current(
+                impl, disp_refr, current, current_count, dirty_to_physical)) {
+        ESP_LOGE(TAG, "No dirty areas for partial refresh");
+        display_bridge_v9_diff_reset(impl);
+        return false;
+    }
+    *target_index =
+        display_bridge_v9_diff_buffer_index(impl, impl->draw_fb);
+    source_index =
+        display_bridge_v9_diff_buffer_index(impl, impl->disp_fb);
+    *reset_tracker = *target_index == UINT8_MAX || source_index == UINT8_MAX;
+
+    if (!*reset_tracker) {
+        display_bridge_v9_diff_buffer_t *target =
+            &impl->diff_tracker.buffers[*target_index];
+        pending_count = target->pending_count;
+        if (target->valid && display_bridge_v9_diff_subtract(
+                    target->pending, target->pending_count,
+                    current, *current_count, repair, &repair_count)) {
+            display_bridge_v9_diff_buffer_t *source =
+                &impl->diff_tracker.buffers[source_index];
+            if (repair_count == 0 ||
+                    (source->valid &&
+                     source->revision == impl->diff_tracker.revision)) {
+                copy_baseline = false;
+            } else {
+                *reset_tracker = true;
             }
         }
     }
-#else /* !SOC_DMA2D_SUPPORTED */
 
-    const int bytes_per_pixel = color_bytes;
-    for (int idx = 0; idx < unsync_cnt; idx++) {
-        rect_t r = unsync_rects[idx];
-        int width_px        = r.x2 - r.x1 + 1;
-        int bytes_per_line  = width_px * bytes_per_pixel;
-        uint8_t *src_line = (uint8_t *)impl->disp_fb + (r.y1 * hor_res + r.x1) * bytes_per_pixel;
-        uint8_t *dst_line = (uint8_t *)impl->draw_fb  + (r.y1 * hor_res + r.x1) * bytes_per_pixel;
-
-        for (int y = r.y1; y <= r.y2; y++) {
-            memcpy(dst_line, src_line, bytes_per_line);
-            src_line += hor_res * bytes_per_pixel;
-            dst_line += hor_res * bytes_per_pixel;
-        }
+    ESP_LOGD(TAG,
+             "partial diff: rotated=%u target=%u source=%u baseline=%u"
+             " pending=%u current=%u repair=%u revision=%" PRIu32,
+             (unsigned)dirty_to_physical, (unsigned)*target_index,
+             (unsigned)source_index, (unsigned)copy_baseline,
+             (unsigned)pending_count, (unsigned)*current_count,
+             (unsigned)repair_count, impl->diff_tracker.revision);
+    for (uint16_t index = 0; index < repair_count && !copy_baseline; ++index) {
+        ESP_LOGV(TAG,
+                 "  repair[%u]: (%" PRId32 ",%" PRId32
+                 ")-(%" PRId32 ",%" PRId32 ") size=%" PRId32
+                 "x%" PRId32,
+                 (unsigned)index,
+                 (int32_t)repair[index].x1,
+                 (int32_t)repair[index].y1,
+                 (int32_t)repair[index].x2,
+                 (int32_t)repair[index].y2,
+                 (int32_t)(repair[index].x2 - repair[index].x1 + 1),
+                 (int32_t)(repair[index].y2 - repair[index].y1 + 1));
     }
 
-#endif /* !SOC_DMA2D_SUPPORTED */
+    if (copy_baseline) {
+        const lv_area_t frame = {0, 0, bridge_h_res(impl) - 1, bridge_v_res(impl) - 1};
+        if (!display_bridge_v9_diff_subtract(
+                    &frame, 1, current, *current_count, repair, &repair_count)) {
+            display_bridge_copy_unrendered_rows(
+                impl->disp_fb, impl->draw_fb, bridge_h_res(impl), bridge_v_res(impl),
+                bridge_color_bytes(impl), current, *current_count);
+            return true;
+        }
+    }
+    copy_diff_repair_from_front_to_back(impl, repair, repair_count);
+    return true;
 }
 
 /**

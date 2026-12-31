@@ -4,6 +4,28 @@
 # can still reference companion scripts in this folder.
 set(ELF_LOADER_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
+# Xtensa property tables (.xt.insn, .xt.lit, .xt.prop) are kept alive by KEEP() in the
+# toolchain's built-in linker script. Linkers that mark the tables of live sections
+# themselves report that KEEP() as a diagnostic, so tool/xtensa_linker_script.cmake
+# probes the toolchain in use and derives the script without it when needed.
+# The toolchain may change behind a symlink without making a configured build
+# dirty. Check it before the image rule and only relink when its state changes.
+function(__elf_loader_xtensa_link tag work_dir link_command_var link_deps_var)
+    idf_build_get_property(python PYTHON)
+    set(helper "${ELF_LOADER_CMAKE_DIR}/tool/xtensa_linker.py")
+    set(generator "${ELF_LOADER_CMAKE_DIR}/tool/xtensa_linker_script.cmake")
+    set(state "${CMAKE_BINARY_DIR}/elf_loader/xtensa_${tag}.json")
+    set(check_target "elf_loader_check_${tag}_linker")
+    add_custom_target(${check_target}
+        COMMAND "${python}" "${helper}" check "${state}" "${CMAKE_COMMAND}"
+                "${generator}" "${CMAKE_C_COMPILER}" ${ARGN}
+        BYPRODUCTS "${state}"
+        WORKING_DIRECTORY "${work_dir}"
+        VERBATIM)
+    set(${link_command_var} "${python}" "${helper}" link "${state}" "${CMAKE_C_COMPILER}" PARENT_SCOPE)
+    set(${link_deps_var} ${check_target} "${state}" PARENT_SCOPE)
+endfunction()
+
 # Trick to temporarily redefine project(). When functions are overridden in CMake, the originals can still be accessed
 # using an underscore prefixed function of the same name. The following lines make sure that project  calls
 # the original project(). See https://cmake.org/pipermail/cmake/2015-October/061751.html.
@@ -14,6 +36,8 @@ function(_project_elf)
 endfunction()
 
 macro(project_elf project_name)
+    # Opt in at CMake configure time with -DELF_LOADER_KEEP_DEBUG_ELF=ON.
+    option(ELF_LOADER_KEEP_DEBUG_ELF "Save unstripped ELF debug files" OFF)
     # Enable these options to remove unused symbols and reduce linked objects
     set(cflags -nostartfiles
                -nostdlib
@@ -25,10 +49,14 @@ macro(project_elf project_name)
                -Wl,--gc-sections
                -fvisibility=hidden)
 
-    # Enable this options to remove unnecessary sections in
-    list(APPEND cflags -Wl,--strip-all
-                       -Wl,--strip-debug
-                       -Wl,--strip-discarded)
+    # Only preserve DWARF at link time when producing the optional sidecar.
+    # Runtime app.elf is stripped in both modes below.
+    if(ELF_LOADER_KEEP_DEBUG_ELF)
+        list(APPEND cflags -g)
+    else()
+        list(APPEND cflags -Wl,--strip-all -Wl,--strip-debug)
+    endif()
+    list(APPEND cflags -Wl,--strip-discarded)
 
     list(APPEND cflags -Dmain=app_main)
 
@@ -40,7 +68,6 @@ macro(project_elf project_name)
     string(REPLACE "-elf-gcc" "-elf-strip" CMAKE_STRIP ${CMAKE_C_COMPILER})
     set(strip_flags --strip-unneeded
                     --remove-section=.comment
-                    --remove-section=.got.loc
                     --remove-section=.dynamic)
 
     if(CONFIG_IDF_TARGET_ARCH_XTENSA)
@@ -74,17 +101,34 @@ macro(project_elf project_name)
     endif()
     spaces2list(elf_libs)
 
-    # Define how to build the ELF file
+    set(elf_link_command "${CMAKE_C_COMPILER}")
+    set(elf_link_deps "")
+    if(CONFIG_IDF_TARGET_ARCH_XTENSA)
+        # Inspect the final arguments for a user script without linking the image's inputs in the probe.
+        __elf_loader_xtensa_link(elf "${CMAKE_CURRENT_BINARY_DIR}" elf_link_command elf_link_deps
+            ${cflags} -- ${elf_libs})
+    endif()
+
+    if(ELF_LOADER_KEEP_DEBUG_ELF)
+        set(elf_debug "${elf_app}.debug")
+        set(elf_debug_command COMMAND ${CMAKE_COMMAND} -E copy ${elf_app} ${elf_debug})
+    else()
+        set(elf_debug "")
+        set(elf_debug_command "")
+    endif()
+
+    # Copy before stripping: both outputs are declared for incremental builds.
     add_custom_command(
-        OUTPUT ${elf_app}
-        COMMAND ${CMAKE_C_COMPILER} ${cflags} ${elf_libs} -o ${elf_app}
+        OUTPUT ${elf_app} ${elf_debug}
+        COMMAND ${elf_link_command} ${cflags} ${elf_libs} -o ${elf_app}
+        ${elf_debug_command}
         COMMAND ${CMAKE_STRIP} ${strip_flags} ${elf_app}
-        DEPENDS ${elf_dependencies}
+        DEPENDS ${elf_dependencies} ${elf_link_deps}
         COMMENT "Build ELF: ${elf_app}"
+        VERBATIM
     )
 
-    # Create a custom target to generate the ELF file
-    add_custom_target(elf ALL DEPENDS ${elf_app})
+    add_custom_target(elf ALL DEPENDS ${elf_app} ${elf_debug})
 endmacro()
 
 # Trick to temporarily redefine project(). When functions are overridden in CMake, the originals can still be accessed
@@ -97,11 +141,15 @@ function(_project_so)
 endfunction()
 
 macro(project_so project_name)
+    option(ELF_LOADER_KEEP_DEBUG_ELF "Save unstripped ELF debug files" OFF)
     if(CONFIG_ELF_DYNAMIC_LOAD_SHARED_OBJECT)
         # Compile flags for building component sources into position-independent .o files
         set(so_compile_flags -c
                              -fPIC
                              -DCONFIG_ELF_DYNAMIC_LOAD_SHARED_OBJECT)
+        if(ELF_LOADER_KEEP_DEBUG_ELF)
+            list(APPEND so_compile_flags -g)
+        endif()
 
         # Link flags for producing a shared object from the collected .o files.
         # This setup favors size reduction (gc-sections, hidden visibility) and
@@ -118,9 +166,10 @@ macro(project_so project_name)
                           -Wl,--gc-sections
                           -fvisibility=hidden)
 
-        list(APPEND so_link_flags -Wl,--strip-all
-                                  -Wl,--strip-debug
-                                  -Wl,--strip-discarded)
+        if(NOT ELF_LOADER_KEEP_DEBUG_ELF)
+            list(APPEND so_link_flags -Wl,--strip-all -Wl,--strip-debug)
+        endif()
+        list(APPEND so_link_flags -Wl,--strip-discarded)
         # Output file name for shared object
         set(so_output "${CMAKE_PROJECT_NAME}.so")
 
@@ -129,7 +178,6 @@ macro(project_so project_name)
         string(REPLACE "-elf-gcc" "-elf-strip" CMAKE_STRIP_SO ${CMAKE_C_COMPILER})
         set(so_strip_flags --strip-unneeded
                            --remove-section=.comment
-                           --remove-section=.got.loc
                            --remove-section=.dynamic)
 
         if(CONFIG_IDF_TARGET_ARCH_XTENSA)
@@ -138,6 +186,14 @@ macro(project_so project_name)
                                        --remove-section=.xtensa.info)
         elseif(CONFIG_IDF_TARGET_ARCH_RISCV)
             list(APPEND so_strip_flags --remove-section=.riscv.attributes)
+        endif()
+
+        # Link command only, derived with the flags of that command.
+        set(so_link_command "${CMAKE_C_COMPILER}")
+        set(so_link_deps "")
+        if(CONFIG_IDF_TARGET_ARCH_XTENSA)
+            __elf_loader_xtensa_link(so "${CMAKE_BINARY_DIR}" so_link_command so_link_deps
+                ${so_link_flags} -Wl,--allow-shlib-undefined)
         endif()
 
         # Get ESP-IDF compile definitions and include directories
@@ -163,10 +219,13 @@ macro(project_so project_name)
                      "${component_dir}/*.c")
 
                 # Filter out test files and build files
+                # NOTE: Use relative path from component_dir to avoid false matches
+                # on parent path components (e.g., workspaces under /test/).
                 foreach(src ${component_sources})
+                    file(RELATIVE_PATH src_rel ${component_dir} ${src})
                     # Skip files in test directories and build directories
-                    if(NOT src MATCHES "/(test|tests|testing)/" AND
-                       NOT src MATCHES "/test_[^/]*\\.c$" AND
+                    if(NOT src_rel MATCHES "^(.*/)?(test|tests|testing)/" AND
+                       NOT src_rel MATCHES "(^|/)test_[^/]*\\.c$" AND
                        NOT src MATCHES "${build_dir}")
                         list(APPEND so_c_sources ${src})
                     endif()
@@ -238,18 +297,27 @@ macro(project_so project_name)
                     )
         endforeach()
 
-        # Link all .o files to .so file
-        # Use list variables directly for link flags
-        add_custom_command(OUTPUT ${so_output}
-                # Undefined symbols are allowed to support modules resolved at runtime.
-                COMMAND ${CMAKE_C_COMPILER} ${so_link_flags} -o ${so_output} ${so_obj_files} ${so_link_libs} -Wl,--allow-shlib-undefined
+        if(ELF_LOADER_KEEP_DEBUG_ELF)
+            set(so_debug "${so_output}.debug")
+            set(so_debug_command COMMAND ${CMAKE_COMMAND} -E copy ${so_output} ${so_debug})
+        else()
+            set(so_debug "")
+            set(so_debug_command "")
+        endif()
+
+        # Save optional unstripped shared-library image after validation and
+        # before stripping the deployable .so. Declare both build outputs.
+        add_custom_command(OUTPUT ${so_output} ${so_debug}
+                COMMAND ${so_link_command} ${so_link_flags} -o ${so_output} ${so_obj_files} ${so_link_libs} -Wl,--allow-shlib-undefined
                 COMMAND ${CMAKE_COMMAND} -DOUT=${so_output} -P ${ELF_LOADER_CMAKE_DIR}/check_shared_object.cmake
+                ${so_debug_command}
                 COMMAND ${CMAKE_COMMAND} -E echo "Linking ${so_output} completed"
                 COMMAND ${CMAKE_STRIP_SO} ${so_strip_flags} ${so_output}
-                DEPENDS ${so_dependencies} ${so_obj_files}
+                DEPENDS ${so_dependencies} ${so_obj_files} ${so_link_deps}
                 COMMENT "Build Shared Object: ${so_output}"
                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+                VERBATIM
                 )
-        add_custom_target(so ALL DEPENDS ${so_output})
+        add_custom_target(so ALL DEPENDS ${so_output} ${so_debug})
     endif()
 endmacro()

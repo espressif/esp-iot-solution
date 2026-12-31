@@ -13,6 +13,72 @@ check_example_paths:
     - pip install pyyaml
     - python ${CI_PROJECT_DIR}/tools/ci/check_components.py
 
+check_elf_loader_host:
+  extends:
+    - .pre_check_template
+    - .rules:pre_check:elf_loader_host
+  image: espressif/idf:release-v5.4
+  tags: ["build"]
+  script:
+    - CC=cc python3 -m unittest discover -s components/elf_loader/tests/host -p test_elf_validate.py -v
+
+check_mcp_c_sdk_host:
+  extends:
+    - .pre_check_template
+    - .rules:pre_check:mcp_c_sdk_host
+  image: espressif/idf:release-v6.1
+  tags: ["build"]
+  script:
+    - idf.py --preview -C components/mcp-c-sdk/test_apps/host set-target linux
+    - idf.py -C components/mcp-c-sdk/test_apps/host build
+    - components/mcp-c-sdk/test_apps/host/build/mcp_handles_host_test.elf
+    - |
+      set -euo pipefail
+      auth_app="$(pwd)/components/mcp-c-sdk/test_apps/host_http_auth"
+      for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off long_bearer sse_off listener_https; do
+        build_dir="${auth_app}/build/${cfg}"
+        if [ "${cfg}" = "bearer_scope" ]; then
+          defaults="sdkconfig.defaults"
+        else
+          defaults="sdkconfig.defaults;sdkconfig.defaults.${cfg}"
+        fi
+        idf.py --preview -C "${auth_app}" -B "${build_dir}" -DSDKCONFIG="${build_dir}/sdkconfig" -DSDKCONFIG_DEFAULTS="${defaults}" set-target linux
+        idf.py -C "${auth_app}" -B "${build_dir}" -DSDKCONFIG="${build_dir}/sdkconfig" -DSDKCONFIG_DEFAULTS="${defaults}" build
+        "${build_dir}/mcp_http_auth_host_test.elf"
+      done
+
+# Exercise the actual ELF32 parser with instrumented code and reproducible
+# mutations independently of firmware builds or connected hardware.
+check_elf_loader_ubsan:
+  extends:
+    - .pre_check_template
+    - .rules:pre_check:elf_loader_host
+  image: espressif/idf:release-v5.4
+  tags: ["build"]
+  script:
+    - |
+      set -eu
+      work=$(mktemp -d)
+      trap 'rm -rf "$work"' EXIT
+      for arch in xtensa riscv; do
+        case "$arch" in
+          xtensa)
+            flags="-DCONFIG_IDF_TARGET_ARCH_XTENSA=1 -DCONFIG_ELF_LOADER_BUS_ADDRESS_MIRROR=1 -DCONFIG_ELF_DYNAMIC_LOAD_SHARED_OBJECT=1"
+            ;;
+          riscv)
+            flags="-DCONFIG_IDF_TARGET_ARCH_RISCV=1"
+            ;;
+        esac
+        cc -std=c11 -D_GNU_SOURCE -O1 -fsanitize=undefined -fno-omit-frame-pointer \
+          $flags -I components/elf_loader/tests/host/include \
+          -I components/elf_loader/include \
+          components/elf_loader/tests/host/fuzz_elf_validate.c \
+          components/elf_loader/src/esp_elf_validate.c \
+          -o "$work/validate_$arch"
+        UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+          "$work/validate_$arch" "examples/elf_loader/elf_loader_example/main/test_$arch.elf"
+      done
+
 check_pre_commit:
   extends:
     - .pre_check_template
@@ -41,6 +107,9 @@ check_pre_commit:
       echo "MODIFIED_FILES: $MODIFIED_FILES"
     - pre-commit install --allow-missing-config -t pre-commit -t commit-msg
     - pre-commit run --files $MODIFIED_FILES
+    # Host-only Board Manager/CI configuration and relinker regression tests.
+    - python -m unittest discover -s tools/tests -p 'test_*.py'
+    - python -m unittest discover -s tools/cmake_utilities/tests -p 'test_relinker_compilation.py'
 
 check_readme_links:
   extends:
@@ -50,3 +119,39 @@ check_readme_links:
   allow_failure: true
   script:
     - python ${CI_PROJECT_DIR}/tools/ci/check_readme_links.py
+
+.present_host_template:
+  extends:
+    - .pre_check_template
+    - .rules:pre_check:display_present_host
+  image: espressif/idf:release-v6.0
+  parallel:
+    matrix:
+      - PRESENT_HOST_SANITIZE: ["OFF", "ON"]
+  variables:
+    PRESENT_TEST_WORK_ROOT: "$CI_PROJECT_DIR/.ci-build/present-host"
+  script:
+    - |
+      set -eu
+      component="$CI_PROJECT_DIR/components/display/tools/esp_display_present"
+      if [ "$PRESENT_HOST_SANITIZE" = ON ]; then
+        python3 "$component/tests/run.py" test --sanitize $PRESENT_HOST_LVGL_ARGS
+      else
+        python3 "$component/tests/run.py" test $PRESENT_HOST_LVGL_ARGS
+      fi
+
+check_display_present_host:
+  extends: .present_host_template
+  tags: ["build"]
+  variables:
+    PRESENT_HOST_LVGL_ARGS: ""
+
+check_display_present_lvgl_host:
+  extends: .present_host_template
+  tags: ["build", "internet"]
+  variables:
+    PRESENT_HOST_LVGL_ARGS: "--lvgl-dir .ci-build/lvgl"
+  before_script:
+    - mkdir -p .ci-build
+    - git clone --depth 1 --branch v9.5.0 https://github.com/lvgl/lvgl.git .ci-build/lvgl
+    - test "$(git -C .ci-build/lvgl rev-parse HEAD)" = "85aa60d18b3d5e5588d7b247abf90198f07c8a63"

@@ -11,7 +11,12 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/time.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <esp_log.h>
 #include <esp_check.h>
 #include <esp_http_server.h>
@@ -20,9 +25,9 @@
 #include <esp_system.h>
 #include <esp_random.h>
 #include <cJSON.h>
+#include <mbedtls/bignum.h>
 #include <mbedtls/md.h>
 #include <mbedtls/pk.h>
-#include <mbedtls/bignum.h>
 #include <mbedtls/asn1.h>
 #include <mbedtls/asn1write.h>
 #include <freertos/FreeRTOS.h>
@@ -31,6 +36,7 @@
 #include "esp_mcp_item.h"
 #include "esp_mcp_priv.h"
 #include "esp_mcp_mgr.h"
+#include "esp_mcp_http_listener.h"
 
 static const char *TAG = "esp_mcp_http_server";
 
@@ -39,6 +45,7 @@ static const char *TAG = "esp_mcp_http_server";
 
 #define MAX_CONTENT_LEN (1024 * 1024)  // 1MB maximum content length
 #define MAX_TIMEOUT_COUNT 10            // Maximum consecutive timeouts before giving up
+#define ESP_MCP_HTTP_AUTH_DENY_DRAIN_LIMIT     (64 * 1024)    /* Bounded drain byte cap before rejected close */
 #if MAX_CONTENT_LEN > INT_MAX
 #error "MAX_CONTENT_LEN exceeds INT_MAX"
 #endif
@@ -46,6 +53,12 @@ static const char *TAG = "esp_mcp_http_server";
 #define AUTH_SUBJECT_LEN 64
 #define SSE_EVENT_ID_LEN 80
 #define PROTOCOL_VERSION_LEN 32
+#define SERVER_BEARER_TOKEN_MAX_LEN ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN
+#if CONFIG_MCP_HTTP_SSE_ENABLE
+#define SSE_MAX_CLIENTS CONFIG_MCP_HTTP_SSE_MAX_CLIENTS
+#else
+#define SSE_MAX_CLIENTS 1
+#endif
 #define SSE_TASK_STACK_SIZE CONFIG_MCP_HTTP_SSE_TASK_STACK_SIZE
 #define SSE_TASK_PRIORITY 5
 
@@ -72,6 +85,7 @@ typedef struct esp_mcp_sse_hist_msg_s {
     char session_id[SESSION_ID_LEN];
     uint32_t stream_id;
     uint32_t event_seq;
+    uint64_t cred_generation;
     char event_id[SSE_EVENT_ID_LEN];
     char *jsonrpc_message;
     struct esp_mcp_sse_hist_msg_s *next;
@@ -84,6 +98,7 @@ typedef struct esp_mcp_http_session_s {
     uint32_t next_stream_id;
     uint32_t resume_stream_id;
     uint32_t resume_next_event_seq;
+    uint64_t cred_generation;
     struct esp_mcp_http_session_s *next;
 } esp_mcp_http_session_t;
 
@@ -92,6 +107,7 @@ typedef struct esp_mcp_sse_client_s {
     char protocol_version[32];
     uint32_t stream_id;
     uint32_t next_event_seq;
+    uint64_t cred_generation;
     bool resuming_stream;
     httpd_req_t *req;
     int sockfd;
@@ -110,13 +126,28 @@ typedef struct esp_mcp_sse_client_s {
 struct esp_mcp_http_item_s {
     esp_mcp_mgr_handle_t handle;     /*!< MCP handle */
     httpd_handle_t   httpd;      /*!< HTTP server handle */
+    esp_mcp_http_listener_start_t listener_start;
+    esp_mcp_http_listener_stop_t listener_stop;
+    void *listener_ctx;
+    bool listener_https;
+    bool uses_default_tcp_transport;
     volatile bool sse_teardown;
+    bool lifecycle_busy;
+    bool stopped;
+    uint32_t active_async_reqs;
+    uint32_t active_ctrl_ops;
+    uint64_t cred_generation;
     SemaphoreHandle_t sse_mutex;
     esp_mcp_sse_client_t *sse_clients;
     esp_mcp_http_session_t *sessions;
     esp_mcp_sse_hist_msg_t *sse_history_head;
     esp_mcp_sse_hist_msg_t *sse_history_tail;
     size_t sse_history_depth;
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    char bearer_token[SERVER_BEARER_TOKEN_MAX_LEN + 1];
+    bool bearer_token_active;
+    bool use_kconfig_bearer_token;
+#endif
 #if CONFIG_MCP_HTTP_CORS_ENABLE
     /** Staging for Access-Control-Allow-Origin (httpd stores header value pointer; httpd task only). */
     char cors_allow_origin_staging[ESP_MCP_HTTP_CORS_ORIGIN_BUF];
@@ -127,6 +158,11 @@ typedef enum {
     ESP_MCP_HTTP_ERROR_406,
     ESP_MCP_HTTP_ERROR_503,
 } esp_mcp_http_error_code_t;
+
+typedef enum {
+    ESP_MCP_HTTP_AUTH_DENIED = 0,
+    ESP_MCP_HTTP_AUTH_ALLOWED = 1,
+} esp_mcp_http_auth_decision_t;
 
 /**
  * Prefix of esp-idf httpd_req_aux (components/esp_http_server/src/esp_httpd_priv.h) through
@@ -157,7 +193,9 @@ static const char * const s_http_supported_protocol_versions[] = {
 };
 
 static void esp_mcp_http_sse_hist_msg_free(esp_mcp_sse_hist_msg_t *msg);
+static void esp_mcp_http_sse_history_reset_locked(esp_mcp_http_server_item_t *mcp_http);
 
+#if CONFIG_MCP_HTTP_SSE_ENABLE
 static void esp_mcp_http_clear_pending_response_hdrs(httpd_req_t *req)
 {
     if (!req || !req->aux) {
@@ -166,6 +204,7 @@ static void esp_mcp_http_clear_pending_response_hdrs(httpd_req_t *req)
     esp_mcp_httpd_req_aux_hdr_prefix_t *aux = (esp_mcp_httpd_req_aux_hdr_prefix_t *)req->aux;
     aux->resp_hdrs_count = 0;
 }
+#endif
 
 static esp_err_t esp_mcp_http_send_error(httpd_req_t *req, esp_mcp_http_error_code_t error, const char *msg)
 {
@@ -339,16 +378,14 @@ static esp_err_t esp_mcp_http_apply_protocol_version(httpd_req_t *req,
                 xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
             esp_mcp_http_session_t *session = esp_mcp_http_session_find_locked(mcp_http, session_id);
             if (session && session->protocol_version[0]) {
-                strncpy(buf, session->protocol_version, sizeof(buf) - 1);
-                buf[sizeof(buf) - 1] = '\0';
+                snprintf(buf, sizeof(buf), "%s", session->protocol_version);
                 proto_to_use = buf;
             }
             xSemaphoreGive(mcp_http->sse_mutex);
         }
     }
 
-    strncpy(out_proto, proto_to_use, out_proto_len - 1);
-    out_proto[out_proto_len - 1] = '\0';
+    snprintf(out_proto, out_proto_len, "%s", proto_to_use);
     return ESP_OK;
 }
 
@@ -479,22 +516,21 @@ static esp_err_t esp_mcp_http_origin_check(httpd_req_t *req, char *out_origin, s
 #if CONFIG_MCP_HTTP_CORS_ENABLE
 /** Response headers cross-origin scripts may read (fetch/XHR) when CORS is active. */
 #define ESP_MCP_HTTP_CORS_EXPOSE_HEADERS "MCP-Session-Id, MCP-Protocol-Version"
+#define ESP_MCP_HTTP_CORS_ALLOW_ORIGIN "Access-Control-Allow-Origin"
+#define ESP_MCP_HTTP_CORS_EXPOSE_FIELD "Access-Control-Expose-Headers"
 
 static void esp_mcp_http_cors_set_expose_headers(httpd_req_t *req)
 {
-    (void)httpd_resp_set_hdr(req, "Access-Control-Expose-Headers", ESP_MCP_HTTP_CORS_EXPOSE_HEADERS);
+    (void)httpd_resp_set_hdr(req, ESP_MCP_HTTP_CORS_EXPOSE_FIELD, ESP_MCP_HTTP_CORS_EXPOSE_HEADERS);
 }
 
 /**
- * Copy Origin into transport staging and set Allow-Origin header.
+ * Copy Origin into transport staging for the response.
  * Used from esp_mcp_http_validate_headers (httpd worker task only; staging is per esp_mcp_http_server_item_t).
  * esp_http_server stores the value pointer without copying or freeing it.
  */
-static esp_err_t esp_mcp_http_set_cors_allow_origin_hdr_staged(httpd_req_t *req,
-                                                               esp_mcp_http_server_item_t *mcp_http,
-                                                               const char *origin)
+static esp_err_t esp_mcp_http_stage_cors_origin(esp_mcp_http_server_item_t *mcp_http, const char *origin)
 {
-    ESP_RETURN_ON_FALSE(req && mcp_http && origin, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
     int n = snprintf(mcp_http->cors_allow_origin_staging,
                      sizeof(mcp_http->cors_allow_origin_staging),
                      "%s",
@@ -507,11 +543,21 @@ static esp_err_t esp_mcp_http_set_cors_allow_origin_hdr_staged(httpd_req_t *req,
         memset(mcp_http->cors_allow_origin_staging, 0, sizeof(mcp_http->cors_allow_origin_staging));
         return ESP_ERR_INVALID_SIZE;
     }
-    return httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", mcp_http->cors_allow_origin_staging);
+    return ESP_OK;
+}
+
+static esp_err_t esp_mcp_http_apply_staged_cors(httpd_req_t *req, const esp_mcp_http_server_item_t *mcp_http)
+{
+    if (mcp_http && mcp_http->cors_allow_origin_staging[0] != '\0') {
+        ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, ESP_MCP_HTTP_CORS_ALLOW_ORIGIN, mcp_http->cors_allow_origin_staging),
+                            TAG, "CORS Allow-Origin hdr");
+        esp_mcp_http_cors_set_expose_headers(req);
+    }
+    return ESP_OK;
 }
 #endif
 
-static esp_err_t esp_mcp_http_validate_headers(httpd_req_t *req)
+static esp_err_t esp_mcp_http_validate_headers_impl(httpd_req_t *req, bool defer_cors)
 {
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
 #if CONFIG_MCP_HTTP_CORS_ENABLE
@@ -528,16 +574,25 @@ static esp_err_t esp_mcp_http_validate_headers(httpd_req_t *req)
         return ESP_ERR_INVALID_ARG;
     }
 #if CONFIG_MCP_HTTP_CORS_ENABLE
+    esp_mcp_http_server_item_t *mcp_http = req->user_ctx ? (esp_mcp_http_server_item_t *)req->user_ctx : NULL;
     if (origin_buf[0] != '\0') {
-        esp_mcp_http_server_item_t *mcp_http = req->user_ctx ? (esp_mcp_http_server_item_t *)req->user_ctx : NULL;
         ESP_RETURN_ON_FALSE(mcp_http, ESP_ERR_INVALID_STATE, TAG, "Missing user_ctx for CORS");
-        ESP_RETURN_ON_ERROR(esp_mcp_http_set_cors_allow_origin_hdr_staged(req, mcp_http, origin_buf),
-                            TAG,
-                            "CORS Allow-Origin hdr");
-        esp_mcp_http_cors_set_expose_headers(req);
     }
+    if (mcp_http) {
+        ESP_RETURN_ON_ERROR(esp_mcp_http_stage_cors_origin(mcp_http, origin_buf), TAG, "Stage CORS origin");
+    }
+    if (!defer_cors) {
+        return esp_mcp_http_apply_staged_cors(req, mcp_http);
+    }
+#else
+    (void)defer_cors;
 #endif
     return ESP_OK;
+}
+
+static esp_err_t esp_mcp_http_validate_headers(httpd_req_t *req)
+{
+    return esp_mcp_http_validate_headers_impl(req, false);
 }
 
 #if CONFIG_MCP_HTTP_CORS_ENABLE
@@ -571,6 +626,64 @@ static esp_err_t esp_mcp_http_options_handler(httpd_req_t *req)
 #endif
 
 #if CONFIG_MCP_HTTP_AUTH_ENABLE
+typedef struct {
+    const char *field;
+    const char *value;
+} esp_mcp_http_response_header_t;
+
+static esp_err_t esp_mcp_http_send_auth_error(httpd_req_t *req,
+                                              const char *status,
+                                              const char *payload,
+                                              size_t payload_len,
+                                              const char *www_authenticate)
+{
+    const char *type = "application/json";
+    esp_mcp_http_response_header_t headers[4];
+    size_t header_count = 0;
+#if CONFIG_MCP_HTTP_CORS_ENABLE
+    const esp_mcp_http_server_item_t *mcp_http = req->user_ctx;
+    if ((req->method == HTTP_HEAD || req->method == HTTP_GET) &&
+            mcp_http && mcp_http->cors_allow_origin_staging[0] != '\0') {
+        headers[header_count++] = (esp_mcp_http_response_header_t) {
+            ESP_MCP_HTTP_CORS_ALLOW_ORIGIN, mcp_http->cors_allow_origin_staging
+        };
+        headers[header_count++] = (esp_mcp_http_response_header_t) {
+            ESP_MCP_HTTP_CORS_EXPOSE_FIELD, ESP_MCP_HTTP_CORS_EXPOSE_HEADERS
+        };
+    }
+#endif
+    if (www_authenticate && www_authenticate[0]) {
+        headers[header_count++] = (esp_mcp_http_response_header_t) {
+            "WWW-Authenticate", www_authenticate
+        };
+    }
+    if (req->content_len > 0) {
+        headers[header_count++] = (esp_mcp_http_response_header_t) {
+            "Connection", "close"
+        };
+    }
+    esp_err_t ret = httpd_resp_set_status(req, status);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    ret = httpd_resp_set_type(req, type);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    for (size_t i = 0; i < header_count; i++) {
+        // Older ESP-IDF releases do not reject line breaks in header values.
+        if (strpbrk(headers[i].value, "\r\n")) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        ret = httpd_resp_set_hdr(req, headers[i].field, headers[i].value);
+        if (ret != ESP_OK) {
+            return ret;
+        }
+    }
+    // HTTPD derives Content-Length from payload_len and skips the body for a NULL buffer.
+    return httpd_resp_send(req, req->method == HTTP_HEAD ? NULL : payload, (ssize_t)payload_len);
+}
+
 static esp_err_t esp_mcp_http_send_jsonrpc_error(httpd_req_t *req,
                                                  const char *http_status,
                                                  int code,
@@ -580,8 +693,8 @@ static esp_err_t esp_mcp_http_send_jsonrpc_error(httpd_req_t *req,
                                                  const char *www_authenticate)
 {
     ESP_RETURN_ON_FALSE(req && http_status && message, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
-    httpd_resp_set_status(req, http_status);
-    httpd_resp_set_type(req, "application/json");
+    /* Always render the JSON-RPC error payload so HEAD can declare the exact
+     * GET Content-Length (RFC 9110 §8.6) while sending zero body bytes (§9.3.2). */
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         return ESP_ERR_NO_MEM;
@@ -630,15 +743,41 @@ static esp_err_t esp_mcp_http_send_jsonrpc_error(httpd_req_t *req,
     char *payload = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     ESP_RETURN_ON_FALSE(payload, ESP_ERR_NO_MEM, TAG, "No mem");
-    if (www_authenticate && www_authenticate[0]) {
-        esp_err_t hdr_ret = httpd_resp_set_hdr(req, "WWW-Authenticate", www_authenticate);
-        if (hdr_ret != ESP_OK) {
-            free(payload);
-            return hdr_ret;
+    size_t payload_len = strlen(payload);
+
+    /* On keep-alive rejections (no request body, no closing FIN) and custom transports
+     * (where raw shutdown(SHUT_WR) is not issued before close_fn), temporarily enable
+     * TCP_NODELAY only if it was originally 0, and restore 0 afterwards so any
+     * caller-configured TCP_NODELAY=1 (e.g. from httpd open_fn) is preserved.
+     * On default-TCP closing rejections (req->content_len > 0), keep Nagle enabled so
+     * fragmented header/body writes coalesce and flush together when shutdown(SHUT_WR)
+     * queues FIN. */
+    esp_mcp_http_server_item_t *mcp_http = req->user_ctx ? (esp_mcp_http_server_item_t *)req->user_ctx : NULL;
+    bool need_nodelay_flush = (req->content_len == 0) ||
+                              (mcp_http && !mcp_http->uses_default_tcp_transport);
+    int sockfd = -1;
+    bool restore_nodelay_off = false;
+    if (need_nodelay_flush) {
+        sockfd = httpd_req_to_sockfd(req);
+        if (sockfd >= 0) {
+            int orig_nodelay = 0;
+            socklen_t optlen = sizeof(orig_nodelay);
+            if (getsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &orig_nodelay, &optlen) == 0 && orig_nodelay == 0) {
+                int nodelay = 1;
+                if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) == 0) {
+                    restore_nodelay_off = true;
+                }
+            }
         }
     }
-    esp_err_t ret = httpd_resp_send(req, payload, HTTPD_RESP_USE_STRLEN);
+
+    esp_err_t ret = esp_mcp_http_send_auth_error(req, http_status, payload, payload_len, www_authenticate);
     free(payload);
+
+    if (restore_nodelay_off) {
+        int nodelay = 0;
+        (void)setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    }
     return ret;
 }
 
@@ -651,13 +790,6 @@ static void esp_mcp_http_build_www_authenticate(httpd_req_t *req,
         return;
     }
     out_header[0] = '\0';
-    size_t host_len = httpd_req_get_hdr_value_len(req, "Host");
-    char host[128] = {0};
-    const char *host_val = NULL;
-    if (host_len > 0 && host_len < sizeof(host) &&
-            httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK) {
-        host_val = host;
-    }
     size_t used = 0;
     int w = snprintf(out_header, out_header_size, "Bearer realm=\"mcp\"");
     if (w < 0) {
@@ -709,7 +841,15 @@ static void esp_mcp_http_build_www_authenticate(httpd_req_t *req,
     }
 #endif
 
-    if (host_val && used < out_header_size) {
+    const esp_mcp_http_server_item_t *mcp_http = req->user_ctx;
+    if (mcp_http->listener_https || used >= out_header_size) {
+        return;
+    }
+
+    char host[128];
+    size_t host_len = httpd_req_get_hdr_value_len(req, "Host");
+    if (host_len > 0 && host_len < sizeof(host) &&
+            httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK) {
         const char *uri = req->uri;
         bool endpoint_path_present = uri &&
                                      uri[0] == '/' &&
@@ -719,14 +859,14 @@ static void esp_mcp_http_build_www_authenticate(httpd_req_t *req,
             w = snprintf(out_header + used,
                          out_header_size - used,
                          ", resource_metadata=\"http://%s%s%s\"",
-                         host_val,
+                         host,
                          ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN,
                          uri);
         } else {
             w = snprintf(out_header + used,
                          out_header_size - used,
                          ", resource_metadata=\"http://%s%s\"",
-                         host_val,
+                         host,
                          ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN);
         }
         if (w < 0 || (size_t)w >= (out_header_size - used)) {
@@ -1572,58 +1712,97 @@ static bool esp_mcp_ct_streq(const char *a, const char *b)
 
     size_t len_a = strlen(a);
     size_t len_b = strlen(b);
-    volatile unsigned char diff = (unsigned char)(len_a ^ len_b);
+    volatile size_t diff = len_a ^ len_b;
 
     for (size_t i = 0; i < len_b; ++i) {
         unsigned char ca = (i < len_a) ? ((const unsigned char *)a)[i] : 0;
         unsigned char cb = ((const unsigned char *)b)[i];
-        diff |= (unsigned char)(ca ^ cb);
+        diff |= (size_t)(ca ^ cb);
     }
     return diff == 0;
 }
 #endif
 
-static esp_err_t esp_mcp_http_check_authorization(httpd_req_t *req,
-                                                  bool *out_authenticated,
-                                                  char out_subject[AUTH_SUBJECT_LEN])
+static esp_err_t esp_mcp_http_send_auth_retired_error(httpd_req_t *req)
 {
-    ESP_RETURN_ON_FALSE(req && out_authenticated && out_subject, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
-    *out_authenticated = false;
-    out_subject[0] = '\0';
+#if CONFIG_MCP_HTTP_AUTH_ENABLE
+    char www_auth[384] = {0};
+    esp_mcp_http_build_www_authenticate(req, "invalid_token", www_auth, sizeof(www_auth));
+    return esp_mcp_http_send_jsonrpc_error(req,
+                                           "403 Forbidden",
+                                           -32003,
+                                           "Forbidden",
+                                           "reason",
+                                           "invalid_token",
+                                           www_auth);
+#else
+    return esp_mcp_http_send_error(req, ESP_MCP_HTTP_ERROR_503, "Service Unavailable");
+#endif
+}
+
+static esp_mcp_http_auth_decision_t __attribute__((warn_unused_result))
+esp_mcp_http_check_authorization(httpd_req_t *req,
+                                 char out_subject[AUTH_SUBJECT_LEN],
+                                 esp_err_t *out_resp_err,
+                                 uint64_t *out_cred_generation)
+{
+    if (out_cred_generation) {
+        *out_cred_generation = 0;
+    }
+    if (out_resp_err) {
+        *out_resp_err = ESP_OK;
+    }
+    if (out_subject) {
+        out_subject[0] = '\0';
+    }
+    if (!req || !req->user_ctx || !out_subject || !out_resp_err) {
+        ESP_LOGE(TAG, "Invalid args");
+        if (out_resp_err) {
+            *out_resp_err = ESP_ERR_INVALID_ARG;
+        }
+        return ESP_MCP_HTTP_AUTH_DENIED;
+    }
+    esp_mcp_http_server_item_t *mcp_http = req->user_ctx;
 #if !CONFIG_MCP_HTTP_AUTH_ENABLE
-    *out_authenticated = true;
+    if (out_cred_generation) {
+        *out_cred_generation = mcp_http->cred_generation;
+    }
     snprintf(out_subject, AUTH_SUBJECT_LEN, "anonymous");
-    return ESP_OK;
+    return ESP_MCP_HTTP_AUTH_ALLOWED;
 #else
     size_t vlen = httpd_req_get_hdr_value_len(req, "Authorization");
     if (vlen == 0) {
         char www_auth[384] = {0};
         esp_mcp_http_build_www_authenticate(req, NULL, www_auth, sizeof(www_auth));
-        return esp_mcp_http_send_jsonrpc_error(req,
-                                               "401 Unauthorized",
-                                               -32001,
-                                               "Unauthorized",
-                                               "authScheme",
-                                               "Bearer",
-                                               www_auth);
+        *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                        "401 Unauthorized",
+                                                        -32001,
+                                                        "Unauthorized",
+                                                        "authScheme",
+                                                        "Bearer",
+                                                        www_auth);
+        return ESP_MCP_HTTP_AUTH_DENIED;
     }
     char *value = calloc(1, vlen + 1);
     if (!value) {
-        return ESP_ERR_NO_MEM;
+        *out_resp_err = ESP_ERR_NO_MEM;
+        return ESP_MCP_HTTP_AUTH_DENIED;
     }
     esp_err_t get_ret = httpd_req_get_hdr_value_str(req, "Authorization", value, vlen + 1);
     if (get_ret != ESP_OK) {
         free(value);
-        return esp_mcp_http_send_jsonrpc_error(req,
-                                               "401 Unauthorized",
-                                               -32001,
-                                               "Unauthorized",
-                                               "reason",
-                                               "missing_header",
-                                               NULL);
+        *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                        "401 Unauthorized",
+                                                        -32001,
+                                                        "Unauthorized",
+                                                        "reason",
+                                                        "missing_header",
+                                                        NULL);
+        return ESP_MCP_HTTP_AUTH_DENIED;
     }
     const char *prefix = "Bearer ";
     bool ok = false;
+    uint64_t gen = 0;
     char fail_reason[64] = {0};
 #if !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
     (void)fail_reason;
@@ -1635,58 +1814,133 @@ static esp_err_t esp_mcp_http_check_authorization(httpd_req_t *req,
             free(value);
             char www_auth[384] = {0};
             esp_mcp_http_build_www_authenticate(req, "insufficient_scope", www_auth, sizeof(www_auth));
-            return esp_mcp_http_send_jsonrpc_error(req,
-                                                   "403 Forbidden",
-                                                   -32003,
-                                                   "Forbidden",
-                                                   "reason",
-                                                   "scope_insufficient",
-                                                   www_auth);
+            *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                            "403 Forbidden",
+                                                            -32003,
+                                                            "Forbidden",
+                                                            "reason",
+                                                            "scope_insufficient",
+                                                            www_auth);
+            return ESP_MCP_HTTP_AUTH_DENIED;
         }
 #endif
-        if (token[0] != '\0'
-#if !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
-                && esp_mcp_ct_streq(token, CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN)
-#endif
-           ) {
 #if CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+        if (token[0] != '\0') {
             esp_mcp_http_jwt_verify_result_t vr = esp_mcp_http_verify_jwt_skeleton(token, out_subject, fail_reason);
             if (vr == ESP_MCP_HTTP_JWT_VERIFY_OK) {
                 ok = true;
+                gen = mcp_http->cred_generation;
             } else if (vr == ESP_MCP_HTTP_JWT_VERIFY_SCOPE) {
                 free(value);
                 char www_auth[384] = {0};
                 esp_mcp_http_build_www_authenticate(req, "insufficient_scope", www_auth, sizeof(www_auth));
-                return esp_mcp_http_send_jsonrpc_error(req,
-                                                       "403 Forbidden",
-                                                       -32003,
-                                                       "Forbidden",
-                                                       "reason",
-                                                       "scope_insufficient",
-                                                       www_auth);
+                *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                                "403 Forbidden",
+                                                                -32003,
+                                                                "Forbidden",
+                                                                "reason",
+                                                                "scope_insufficient",
+                                                                www_auth);
+                return ESP_MCP_HTTP_AUTH_DENIED;
             }
-#else
-            ok = true;
-            snprintf(out_subject, AUTH_SUBJECT_LEN, "%s", "bearer");
-#endif
         }
+#else
+        if (token[0] != '\0' && mcp_http->sse_mutex &&
+                xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
+            const char *active_token = mcp_http->use_kconfig_bearer_token
+                                       ? CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN
+                                       : mcp_http->bearer_token;
+            bool active = (!mcp_http->sse_teardown && !mcp_http->lifecycle_busy && !mcp_http->stopped &&
+                           mcp_http->bearer_token_active && active_token[0] != '\0');
+            gen = mcp_http->cred_generation;
+            ok = active && esp_mcp_ct_streq(token, active_token);
+            xSemaphoreGive(mcp_http->sse_mutex);
+        }
+        if (ok) {
+            snprintf(out_subject, AUTH_SUBJECT_LEN, "%s", "bearer");
+        }
+#endif
     }
     free(value);
     if (!ok) {
         char www_auth[384] = {0};
         esp_mcp_http_build_www_authenticate(req, "invalid_token", www_auth, sizeof(www_auth));
         const char *public_reason = "invalid_token";
-        return esp_mcp_http_send_jsonrpc_error(req,
-                                               "403 Forbidden",
-                                               -32003,
-                                               "Forbidden",
-                                               "reason",
-                                               public_reason,
-                                               www_auth);
+        *out_resp_err = esp_mcp_http_send_jsonrpc_error(req,
+                                                        "403 Forbidden",
+                                                        -32003,
+                                                        "Forbidden",
+                                                        "reason",
+                                                        public_reason,
+                                                        www_auth);
+        return ESP_MCP_HTTP_AUTH_DENIED;
     }
-    *out_authenticated = true;
-    return ESP_OK;
+    if (out_cred_generation) {
+        *out_cred_generation = gen;
+    }
+    return ESP_MCP_HTTP_AUTH_ALLOWED;
 #endif
+}
+
+static void esp_mcp_http_discard_arrived_body(const esp_mcp_http_server_item_t *mcp_http, httpd_req_t *req)
+{
+    int sockfd = httpd_req_to_sockfd(req);
+    if (sockfd < 0) {
+        return;
+    }
+
+    bool uses_default_tcp = mcp_http->uses_default_tcp_transport;
+    int restore_flags = -1;
+    if (uses_default_tcp) {
+        // Queue FIN after the response. HTTPD still owns closing the session.
+        (void)shutdown(sockfd, SHUT_WR);
+    } else {
+        int flags = fcntl(sockfd, F_GETFL, 0);
+        if (flags < 0) {
+            return;
+        }
+        if (!(flags & O_NONBLOCK)) {
+            if (fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+                return;
+            }
+            restore_flags = flags;
+        }
+    }
+
+    size_t remaining = req->content_len < ESP_MCP_HTTP_AUTH_DENY_DRAIN_LIMIT
+                       ? req->content_len : ESP_MCP_HTTP_AUTH_DENY_DRAIN_LIMIT;
+    char buf[256];
+    for (int attempt = 0; remaining && attempt < 256; ++attempt) {
+        size_t len = remaining < sizeof(buf) ? remaining : sizeof(buf);
+        errno = 0;
+        ssize_t n = uses_default_tcp
+                    ? recv(sockfd, buf, len, MSG_DONTWAIT)
+                    : httpd_socket_recv(req->handle, sockfd, buf, len, MSG_DONTWAIT);
+        if (n > 0 && (size_t)n <= len) {
+            remaining -= (size_t)n;
+        } else if (n != -1 || errno != EINTR) {
+            break;
+        }
+    }
+    if (restore_flags >= 0) {
+        (void)fcntl(sockfd, F_SETFL, restore_flags);
+    }
+}
+
+static esp_err_t esp_mcp_http_auth_denied_result(httpd_req_t *req, esp_err_t resp_err)
+{
+    if (resp_err != ESP_OK) {
+        return resp_err;
+    }
+    /* Close rejected connections with unread body so httpd skips synchronous purge in httpd_req_delete(). */
+    if (req && req->content_len > 0) {
+        esp_mcp_http_server_item_t *mcp_http = req->user_ctx ? (esp_mcp_http_server_item_t *)req->user_ctx : NULL;
+        if (mcp_http) {
+            esp_mcp_http_discard_arrived_body(mcp_http, req);
+        }
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 static bool esp_mcp_http_header_contains(httpd_req_t *req, const char *header_name, const char *needle)
@@ -1780,22 +2034,58 @@ static esp_mcp_http_session_t *esp_mcp_http_session_find_locked(esp_mcp_http_ser
     return NULL;
 }
 
-static void esp_mcp_http_session_sweep_expired_locked(esp_mcp_http_server_item_t *mcp_http)
+static void esp_mcp_http_close_sockfds(httpd_handle_t httpd, const int *sockfds, size_t count)
 {
-    if (!mcp_http) {
+    if (!httpd || !sockfds) {
         return;
     }
+    for (size_t i = 0; i < count; ++i) {
+        if (sockfds[i] >= 0) {
+            (void)httpd_sess_trigger_close(httpd, sockfds[i]);
+        }
+    }
+}
+
+static void esp_mcp_http_finish_close_sockfds(esp_mcp_http_server_item_t *mcp_http,
+                                              httpd_handle_t httpd,
+                                              const int *sockfds,
+                                              size_t count)
+{
+    if (count > 0 && httpd) {
+        esp_mcp_http_close_sockfds(httpd, sockfds, count);
+        if (mcp_http && mcp_http->sse_mutex &&
+                xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
+            if (mcp_http->active_ctrl_ops > 0) {
+                mcp_http->active_ctrl_ops--;
+            }
+            xSemaphoreGive(mcp_http->sse_mutex);
+        }
+    }
+}
+
+static esp_mcp_http_session_t *esp_mcp_http_session_sweep_expired_locked(esp_mcp_http_server_item_t *mcp_http,
+                                                                         int *out_sockfds,
+                                                                         size_t max_sockfds,
+                                                                         size_t *out_sockfd_count)
+{
+    if (out_sockfd_count) {
+        *out_sockfd_count = 0;
+    }
+    if (!mcp_http) {
+        return NULL;
+    }
+    esp_mcp_http_session_t *expired = NULL;
     int64_t now_ms = esp_timer_get_time() / 1000;
     esp_mcp_http_session_t **pp = &mcp_http->sessions;
     while (*pp) {
         if ((now_ms - (*pp)->last_seen_ms) > CONFIG_MCP_HTTP_SESSION_TTL_MS) {
             esp_mcp_http_session_t *drop = *pp;
             for (esp_mcp_sse_client_t *client = mcp_http->sse_clients; client; client = client->next) {
-                if (strcmp(client->session_id, drop->session_id) == 0 && client->sockfd >= 0) {
-                    (void)httpd_sess_trigger_close(mcp_http->httpd, client->sockfd);
+                if (strcmp(client->session_id, drop->session_id) == 0 && client->sockfd >= 0 &&
+                        out_sockfds && out_sockfd_count && *out_sockfd_count < max_sockfds) {
+                    out_sockfds[(*out_sockfd_count)++] = client->sockfd;
                 }
             }
-            (void)esp_mcp_mgr_clear_session_state(mcp_http->handle, drop->session_id);
             esp_mcp_sse_hist_msg_t **pp_hist = &mcp_http->sse_history_head;
             while (*pp_hist) {
                 if (strcmp((*pp_hist)->session_id, drop->session_id) == 0) {
@@ -1810,7 +2100,8 @@ static void esp_mcp_http_session_sweep_expired_locked(esp_mcp_http_server_item_t
                 pp_hist = &(*pp_hist)->next;
             }
             *pp = drop->next;
-            free(drop);
+            drop->next = expired;
+            expired = drop;
             continue;
         }
         pp = &(*pp)->next;
@@ -1819,9 +2110,27 @@ static void esp_mcp_http_session_sweep_expired_locked(esp_mcp_http_server_item_t
     for (esp_mcp_sse_hist_msg_t *it = mcp_http->sse_history_head; it; it = it->next) {
         mcp_http->sse_history_tail = it;
     }
+    return expired;
 }
 
-static esp_err_t esp_mcp_http_session_add_locked(esp_mcp_http_server_item_t *mcp_http, const char *session_id)
+static void esp_mcp_http_session_clear_expired(esp_mcp_http_server_item_t *mcp_http,
+                                               esp_mcp_http_session_t *expired)
+{
+    /* Engine callbacks can emit SSE messages, so never take the engine mutex while holding sse_mutex. */
+    while (expired) {
+        esp_mcp_http_session_t *drop = expired;
+        expired = drop->next;
+        esp_err_t ret = esp_mcp_mgr_clear_session_state(mcp_http->handle, drop->session_id);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Clear expired session failed: %s", esp_err_to_name(ret));
+        }
+        free(drop);
+    }
+}
+
+static esp_err_t esp_mcp_http_session_add_locked(esp_mcp_http_server_item_t *mcp_http,
+                                                 const char *session_id,
+                                                 uint64_t cred_generation)
 {
     ESP_RETURN_ON_FALSE(mcp_http && session_id && session_id[0], ESP_ERR_INVALID_ARG, TAG, "Invalid args");
     if (esp_mcp_http_session_find_locked(mcp_http, session_id)) {
@@ -1836,6 +2145,7 @@ static esp_err_t esp_mcp_http_session_add_locked(esp_mcp_http_server_item_t *mcp
     node->next_stream_id = 1;
     node->resume_stream_id = 0;
     node->resume_next_event_seq = 1;
+    node->cred_generation = cred_generation;
     node->next = mcp_http->sessions;
     mcp_http->sessions = node;
     return ESP_OK;
@@ -1861,31 +2171,67 @@ static bool esp_mcp_http_session_remove_locked(esp_mcp_http_server_item_t *mcp_h
 
 static esp_err_t esp_mcp_http_resolve_session_id(httpd_req_t *req,
                                                  esp_mcp_http_server_item_t *mcp_http,
-                                                 char out_session_id[SESSION_ID_LEN])
+                                                 uint64_t auth_gen,
+                                                 bool allow_retired_transient,
+                                                 char out_session_id[SESSION_ID_LEN],
+                                                 bool *out_is_transient)
 {
     ESP_RETURN_ON_FALSE(req && mcp_http && out_session_id, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
+    if (out_is_transient) {
+        *out_is_transient = false;
+    }
     bool provided = esp_mcp_http_extract_session_id(req, out_session_id);
     if (!mcp_http->sse_mutex || xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_mcp_http_session_sweep_expired_locked(mcp_http);
+    int sockfds[SSE_MAX_CLIENTS];
+    size_t sockfd_count = 0;
+    esp_mcp_http_session_t *expired = esp_mcp_http_session_sweep_expired_locked(mcp_http,
+                                                                                sockfds,
+                                                                                SSE_MAX_CLIENTS,
+                                                                                &sockfd_count);
     esp_err_t ret = ESP_OK;
     if (provided) {
         esp_mcp_http_session_t *sess = esp_mcp_http_session_find_locked(mcp_http, out_session_id);
-        if (!sess) {
-            httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Unknown MCP session");
+        if (!sess || sess->cred_generation != auth_gen) {
             ret = ESP_ERR_NOT_FOUND;
+        } else if (mcp_http->sse_teardown || mcp_http->lifecycle_busy || auth_gen != mcp_http->cred_generation) {
+            ret = ESP_ERR_INVALID_STATE;
         } else {
             sess->last_seen_ms = esp_timer_get_time() / 1000;
+        }
+    } else if (mcp_http->sse_teardown || mcp_http->lifecycle_busy) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else if (auth_gen != mcp_http->cred_generation) {
+        if (allow_retired_transient) {
+            esp_mcp_http_generate_session_id(out_session_id);
+            if (out_is_transient) {
+                *out_is_transient = true;
+            }
+            ret = ESP_OK;
+        } else {
+            ret = ESP_ERR_INVALID_STATE;
         }
     } else {
         ret = ESP_ERR_INVALID_STATE;
         for (int attempt = 0; attempt < 4 && ret == ESP_ERR_INVALID_STATE; attempt++) {
             esp_mcp_http_generate_session_id(out_session_id);
-            ret = esp_mcp_http_session_add_locked(mcp_http, out_session_id);
+            ret = esp_mcp_http_session_add_locked(mcp_http, out_session_id, auth_gen);
         }
     }
+    httpd_handle_t httpd = mcp_http->httpd;
+    if (sockfd_count > 0 && httpd) {
+        mcp_http->active_ctrl_ops++;
+    }
     xSemaphoreGive(mcp_http->sse_mutex);
+
+    esp_mcp_http_finish_close_sockfds(mcp_http, httpd, sockfds, sockfd_count);
+    esp_mcp_http_session_clear_expired(mcp_http, expired);
+    if (ret == ESP_ERR_NOT_FOUND) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Unknown MCP session");
+    } else if (ret == ESP_ERR_INVALID_STATE) {
+        (void)esp_mcp_http_send_auth_retired_error(req);
+    }
     return ret;
 }
 
@@ -1938,22 +2284,6 @@ static void esp_mcp_http_sse_format_event_id(uint32_t stream_id,
         return;
     }
     snprintf(out_event_id, SSE_EVENT_ID_LEN, "%08" PRIx32 "-%08" PRIx32, stream_id, event_seq);
-}
-
-static void esp_mcp_http_sse_history_reset_locked(esp_mcp_http_server_item_t *mcp_http)
-{
-    if (!mcp_http) {
-        return;
-    }
-    esp_mcp_sse_hist_msg_t *hist = mcp_http->sse_history_head;
-    while (hist) {
-        esp_mcp_sse_hist_msg_t *next = hist->next;
-        esp_mcp_http_sse_hist_msg_free(hist);
-        hist = next;
-    }
-    mcp_http->sse_history_head = NULL;
-    mcp_http->sse_history_tail = NULL;
-    mcp_http->sse_history_depth = 0;
 }
 
 static uint32_t esp_mcp_http_session_next_stream_id_locked(esp_mcp_http_server_item_t *mcp_http,
@@ -2023,6 +2353,22 @@ static void esp_mcp_http_sse_hist_msg_free(esp_mcp_sse_hist_msg_t *msg)
     free(msg);
 }
 
+static void esp_mcp_http_sse_history_reset_locked(esp_mcp_http_server_item_t *mcp_http)
+{
+    if (!mcp_http) {
+        return;
+    }
+    esp_mcp_sse_hist_msg_t *hist = mcp_http->sse_history_head;
+    while (hist) {
+        esp_mcp_sse_hist_msg_t *next = hist->next;
+        esp_mcp_http_sse_hist_msg_free(hist);
+        hist = next;
+    }
+    mcp_http->sse_history_head = NULL;
+    mcp_http->sse_history_tail = NULL;
+    mcp_http->sse_history_depth = 0;
+}
+
 static void esp_mcp_http_sse_client_drain(esp_mcp_sse_client_t *client)
 {
     while (client && client->head) {
@@ -2047,11 +2393,29 @@ static esp_mcp_sse_client_t *esp_mcp_http_sse_find_preferred_client_locked(esp_m
     }
 
     for (esp_mcp_sse_client_t *it = mcp_http->sse_clients; it; it = it->next) {
-        if (strcmp(it->session_id, session_id) == 0) {
+        if (strcmp(it->session_id, session_id) == 0 &&
+                it->cred_generation == mcp_http->cred_generation) {
             return it;
         }
     }
     return NULL;
+}
+
+static bool esp_mcp_http_sse_is_client_active(esp_mcp_http_server_item_t *mcp_http,
+                                              const esp_mcp_sse_client_t *client)
+{
+    if (!mcp_http || !client || !mcp_http->sse_mutex) {
+        return false;
+    }
+    if (xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
+        return false;
+    }
+    bool active = (!mcp_http->sse_teardown &&
+                   !mcp_http->lifecycle_busy &&
+                   !mcp_http->stopped &&
+                   client->cred_generation == mcp_http->cred_generation);
+    xSemaphoreGive(mcp_http->sse_mutex);
+    return active;
 }
 
 static esp_err_t esp_mcp_http_sse_reserve_client_event_locked(esp_mcp_http_server_item_t *mcp_http,
@@ -2112,10 +2476,22 @@ static esp_err_t esp_mcp_http_sse_reserve_session_event_locked(esp_mcp_http_serv
     return ESP_OK;
 }
 
-static esp_err_t esp_mcp_http_sse_add_client(esp_mcp_http_server_item_t *mcp_http, esp_mcp_sse_client_t *client)
+static void esp_mcp_http_sse_replay_to_client_locked(esp_mcp_http_server_item_t *mcp_http,
+                                                     esp_mcp_sse_client_t *client,
+                                                     uint32_t stream_id,
+                                                     uint32_t last_event_seq);
+
+static esp_err_t esp_mcp_http_sse_add_client(esp_mcp_http_server_item_t *mcp_http,
+                                             esp_mcp_sse_client_t *client,
+                                             const char *last_event_id)
 {
     ESP_RETURN_ON_FALSE(mcp_http && client, ESP_ERR_INVALID_ARG, TAG, "Invalid args");
     if (!mcp_http->sse_mutex || xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (mcp_http->sse_teardown || mcp_http->lifecycle_busy || mcp_http->stopped ||
+            client->cred_generation != mcp_http->cred_generation) {
+        xSemaphoreGive(mcp_http->sse_mutex);
         return ESP_ERR_INVALID_STATE;
     }
     size_t count = 0;
@@ -2128,9 +2504,24 @@ static esp_err_t esp_mcp_http_sse_add_client(esp_mcp_http_server_item_t *mcp_htt
     }
 
     esp_mcp_http_session_t *session = esp_mcp_http_session_find_locked(mcp_http, client->session_id);
-    if (!session) {
+    if (!session || session->cred_generation != client->cred_generation) {
         xSemaphoreGive(mcp_http->sse_mutex);
         return ESP_ERR_NOT_FOUND;
+    }
+
+    uint32_t resume_stream_id = 0;
+    uint32_t resume_event_seq = 0;
+    bool has_resume_id = false;
+    if (last_event_id && last_event_id[0] &&
+            esp_mcp_http_sse_parse_event_id(last_event_id, &resume_stream_id, &resume_event_seq)) {
+        has_resume_id = true;
+        client->stream_id = resume_stream_id;
+        client->next_event_seq = resume_event_seq + 1;
+        client->resuming_stream = true;
+        if (session->resume_stream_id == resume_stream_id &&
+                session->resume_next_event_seq > client->next_event_seq) {
+            client->next_event_seq = session->resume_next_event_seq;
+        }
     }
 
     if (client->stream_id == 0) {
@@ -2143,6 +2534,12 @@ static esp_err_t esp_mcp_http_sse_add_client(esp_mcp_http_server_item_t *mcp_htt
 
     client->next = mcp_http->sse_clients;
     mcp_http->sse_clients = client;
+
+    if (has_resume_id) {
+        esp_mcp_http_sse_replay_to_client_locked(mcp_http, client, resume_stream_id, resume_event_seq);
+        esp_mcp_http_session_select_stream_locked(session, client->stream_id, client->next_event_seq);
+    }
+
     xSemaphoreGive(mcp_http->sse_mutex);
     return ESP_OK;
 }
@@ -2165,7 +2562,8 @@ static esp_err_t esp_mcp_http_sse_remove_client(esp_mcp_http_server_item_t *mcp_
         pp = &(*pp)->next;
     }
     esp_mcp_http_session_t *session = esp_mcp_http_session_find_locked(mcp_http, client->session_id);
-    if (session && session->resume_stream_id == client->stream_id) {
+    if (session && session->cred_generation == client->cred_generation &&
+            session->resume_stream_id == client->stream_id) {
         esp_mcp_sse_client_t *replacement = esp_mcp_http_sse_find_preferred_client_locked(mcp_http, client->session_id);
         if (replacement) {
             esp_mcp_http_session_select_stream_locked(session, replacement->stream_id, replacement->next_event_seq);
@@ -2180,12 +2578,31 @@ static esp_err_t esp_mcp_http_sse_remove_client(esp_mcp_http_server_item_t *mcp_
     return ESP_OK;
 }
 
-static esp_mcp_sse_msg_t *esp_mcp_http_sse_pop_one(esp_mcp_http_server_item_t *mcp_http, esp_mcp_sse_client_t *client)
+static esp_mcp_sse_msg_t *esp_mcp_http_sse_pop_one(esp_mcp_http_server_item_t *mcp_http,
+                                                   esp_mcp_sse_client_t *client,
+                                                   bool *out_retired)
 {
+    if (out_retired) {
+        *out_retired = false;
+    }
     if (!mcp_http || !client || !mcp_http->sse_mutex) {
+        if (out_retired) {
+            *out_retired = true;
+        }
         return NULL;
     }
     if (xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
+        if (out_retired) {
+            *out_retired = true;
+        }
+        return NULL;
+    }
+    if (mcp_http->sse_teardown || mcp_http->lifecycle_busy || mcp_http->stopped ||
+            client->cred_generation != mcp_http->cred_generation) {
+        if (out_retired) {
+            *out_retired = true;
+        }
+        xSemaphoreGive(mcp_http->sse_mutex);
         return NULL;
     }
     esp_mcp_sse_msg_t *msg = client->head;
@@ -2252,6 +2669,7 @@ static void esp_mcp_http_sse_history_append_locked(esp_mcp_http_server_item_t *m
                                                    const char *session_id,
                                                    uint32_t stream_id,
                                                    uint32_t event_seq,
+                                                   uint64_t cred_generation,
                                                    const char *jsonrpc_message)
 {
     if (!mcp_http || !session_id || !session_id[0] || !event_id || !event_id[0] || !jsonrpc_message) {
@@ -2269,6 +2687,7 @@ static void esp_mcp_http_sse_history_append_locked(esp_mcp_http_server_item_t *m
     snprintf(msg->session_id, sizeof(msg->session_id), "%s", session_id);
     msg->stream_id = stream_id;
     msg->event_seq = event_seq;
+    msg->cred_generation = cred_generation;
     snprintf(msg->event_id, sizeof(msg->event_id), "%s", event_id);
     if (mcp_http->sse_history_tail) {
         mcp_http->sse_history_tail->next = msg;
@@ -2298,12 +2717,16 @@ static void esp_mcp_http_sse_replay_to_client_locked(esp_mcp_http_server_item_t 
                                                      uint32_t stream_id,
                                                      uint32_t last_event_seq)
 {
-    if (!mcp_http || !client) {
+    if (!mcp_http || !client || mcp_http->sse_teardown || mcp_http->lifecycle_busy || mcp_http->stopped ||
+            client->cred_generation != mcp_http->cred_generation) {
         return;
     }
     size_t replayed = 0;
     size_t failed = 0;
     for (esp_mcp_sse_hist_msg_t *it = mcp_http->sse_history_head; it; it = it->next) {
+        if (it->cred_generation != client->cred_generation) {
+            continue;
+        }
         if (it->stream_id != stream_id) {
             continue;
         }
@@ -2466,6 +2889,38 @@ static bool esp_mcp_http_is_legacy_sse_endpoint(const httpd_req_t *req)
     return uri_len >= 4 && strncmp(req->uri + uri_len - 4, "_sse", 4) == 0;
 }
 
+static bool esp_mcp_http_async_req_begin(esp_mcp_http_server_item_t *mcp_http, uint64_t auth_gen)
+{
+    if (!mcp_http || !mcp_http->sse_mutex) {
+        return false;
+    }
+    if (xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
+        return false;
+    }
+    bool ok = (!mcp_http->sse_teardown &&
+               !mcp_http->lifecycle_busy &&
+               !mcp_http->stopped &&
+               auth_gen == mcp_http->cred_generation);
+    if (ok) {
+        mcp_http->active_async_reqs++;
+    }
+    xSemaphoreGive(mcp_http->sse_mutex);
+    return ok;
+}
+
+static void esp_mcp_http_async_req_end(esp_mcp_http_server_item_t *mcp_http)
+{
+    if (!mcp_http || !mcp_http->sse_mutex) {
+        return;
+    }
+    if (xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
+        if (mcp_http->active_async_reqs > 0) {
+            mcp_http->active_async_reqs--;
+        }
+        xSemaphoreGive(mcp_http->sse_mutex);
+    }
+}
+
 static void esp_mcp_http_sse_client_task(void *arg)
 {
     esp_mcp_sse_client_t *client = (esp_mcp_sse_client_t *)arg;
@@ -2476,8 +2931,12 @@ static void esp_mcp_http_sse_client_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    esp_mcp_http_server_item_t *owner = client->owner;
 
-    esp_err_t ret = httpd_resp_set_type(client->req, "text/event-stream");
+    esp_err_t ret = esp_mcp_http_sse_is_client_active(owner, client) ? ESP_OK : ESP_ERR_INVALID_STATE;
+    if (ret == ESP_OK) {
+        ret = httpd_resp_set_type(client->req, "text/event-stream");
+    }
     if (ret == ESP_OK) {
         ret = httpd_resp_set_hdr(client->req, "Cache-Control", "no-cache");
     }
@@ -2508,17 +2967,23 @@ static void esp_mcp_http_sse_client_task(void *arg)
             char endpoint[128] = {0};
             esp_mcp_http_build_sse_endpoint(client->req, client->session_id, endpoint, sizeof(endpoint));
             if (endpoint[0]) {
-                ESP_LOGI(TAG, "Legacy SSE endpoint for session %s: %s", client->session_id, endpoint);
-                ret = esp_mcp_http_sse_send_endpoint(client->req, endpoint);
+                if (esp_mcp_http_sse_is_client_active(owner, client)) {
+                    ESP_LOGI(TAG, "Legacy SSE endpoint for session %s: %s", client->session_id, endpoint);
+                    ret = esp_mcp_http_sse_send_endpoint(client->req, endpoint);
+                } else {
+                    ret = ESP_ERR_INVALID_STATE;
+                }
             }
         } else if (!client->resuming_stream) {
             char priming_event_id[SSE_EVENT_ID_LEN] = {0};
-            if (client->owner->sse_mutex &&
-                    xSemaphoreTake(client->owner->sse_mutex, portMAX_DELAY) == pdTRUE) {
-                esp_mcp_http_session_t *session =
-                    esp_mcp_http_session_find_locked(client->owner, client->session_id);
-                if (session) {
-                    ret = esp_mcp_http_sse_reserve_client_event_locked(client->owner,
+            if (owner->sse_mutex &&
+                    xSemaphoreTake(owner->sse_mutex, portMAX_DELAY) == pdTRUE) {
+                esp_mcp_http_session_t *session = esp_mcp_http_session_find_locked(owner, client->session_id);
+                if (owner->sse_teardown || owner->lifecycle_busy || owner->stopped ||
+                        client->cred_generation != owner->cred_generation) {
+                    ret = ESP_ERR_INVALID_STATE;
+                } else if (session && session->cred_generation == client->cred_generation) {
+                    ret = esp_mcp_http_sse_reserve_client_event_locked(owner,
                                                                        session,
                                                                        client,
                                                                        priming_event_id,
@@ -2527,17 +2992,23 @@ static void esp_mcp_http_sse_client_task(void *arg)
                 } else {
                     ret = ESP_ERR_NOT_FOUND;
                 }
-                xSemaphoreGive(client->owner->sse_mutex);
+                xSemaphoreGive(owner->sse_mutex);
             } else {
                 ret = ESP_ERR_INVALID_STATE;
             }
-            if (ret == ESP_OK) {
+            if (ret == ESP_OK && esp_mcp_http_sse_is_client_active(owner, client)) {
                 ret = esp_mcp_http_sse_send_priming_event(client->req, priming_event_id);
+            } else if (ret == ESP_OK) {
+                ret = ESP_ERR_INVALID_STATE;
             }
         }
     }
     if (ret == ESP_OK) {
-        ret = esp_mcp_http_sse_send_comment(client->req, "mcp-sse-open");
+        if (esp_mcp_http_sse_is_client_active(owner, client)) {
+            ret = esp_mcp_http_sse_send_comment(client->req, "mcp-sse-open");
+        } else {
+            ret = ESP_ERR_INVALID_STATE;
+        }
     }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "SSE client setup failed for session=%s: %s", client->session_id, esp_err_to_name(ret));
@@ -2545,37 +3016,48 @@ static void esp_mcp_http_sse_client_task(void *arg)
 
     uint32_t heartbeat_ms = esp_mcp_http_sse_effective_heartbeat_ms();
     int64_t last_heartbeat_ms = esp_timer_get_time() / 1000;
-    while (ret == ESP_OK && client->owner && !client->owner->sse_teardown) {
-        (void)esp_mcp_mgr_sweep_pending_requests(client->owner->handle);
-        esp_mcp_sse_msg_t *msg = esp_mcp_http_sse_pop_one(client->owner, client);
+    bool retired = false;
+    while (ret == ESP_OK && !retired) {
+        (void)esp_mcp_mgr_sweep_pending_requests(owner->handle);
+        esp_mcp_sse_msg_t *msg = esp_mcp_http_sse_pop_one(owner, client, &retired);
+        if (retired) {
+            break;
+        }
         if (msg) {
             if (!msg->event_id[0]) {
-                if (client->owner->sse_mutex &&
-                        xSemaphoreTake(client->owner->sse_mutex, portMAX_DELAY) == pdTRUE) {
-                    esp_mcp_http_session_t *session =
-                        esp_mcp_http_session_find_locked(client->owner, client->session_id);
-                    if (session &&
-                            esp_mcp_http_sse_reserve_client_event_locked(client->owner,
+                if (owner->sse_mutex &&
+                        xSemaphoreTake(owner->sse_mutex, portMAX_DELAY) == pdTRUE) {
+                    esp_mcp_http_session_t *session = esp_mcp_http_session_find_locked(owner, client->session_id);
+                    if (!owner->sse_teardown && !owner->lifecycle_busy && !owner->stopped &&
+                            client->cred_generation == owner->cred_generation &&
+                            session && session->cred_generation == client->cred_generation &&
+                            esp_mcp_http_sse_reserve_client_event_locked(owner,
                                                                          session,
                                                                          client,
                                                                          msg->event_id,
                                                                          &msg->stream_id,
                                                                          &msg->event_seq) == ESP_OK) {
-                        esp_mcp_http_sse_history_append_locked(client->owner,
+                        esp_mcp_http_sse_history_append_locked(owner,
                                                                msg->event_id,
                                                                client->session_id,
                                                                msg->stream_id,
                                                                msg->event_seq,
+                                                               client->cred_generation,
                                                                msg->jsonrpc_message);
                     } else {
+                        retired = true;
                         ret = ESP_ERR_INVALID_STATE;
                     }
-                    xSemaphoreGive(client->owner->sse_mutex);
+                    xSemaphoreGive(owner->sse_mutex);
                 } else {
+                    retired = true;
                     ret = ESP_ERR_INVALID_STATE;
                 }
+            } else if (!esp_mcp_http_sse_is_client_active(owner, client)) {
+                retired = true;
+                ret = ESP_ERR_INVALID_STATE;
             }
-            if (ret != ESP_OK) {
+            if (ret != ESP_OK || retired) {
                 esp_mcp_http_sse_msg_free(msg);
                 continue;
             }
@@ -2587,6 +3069,10 @@ static void esp_mcp_http_sse_client_task(void *arg)
 
         int64_t now_ms = esp_timer_get_time() / 1000;
         if ((now_ms - last_heartbeat_ms) >= (int64_t)heartbeat_ms) {
+            if (!esp_mcp_http_sse_is_client_active(owner, client)) {
+                retired = true;
+                break;
+            }
             ret = esp_mcp_http_sse_send_comment(client->req, "ping");
             last_heartbeat_ms = now_ms;
         } else {
@@ -2594,20 +3080,23 @@ static void esp_mcp_http_sse_client_task(void *arg)
         }
     }
 
-    // Provide client reconnection hint before stream close.
-    char retry_payload[32] = {0};
-    int retry_len = snprintf(retry_payload, sizeof(retry_payload), "retry: %" PRIu32 "\n\n", heartbeat_ms);
-    if (retry_len > 0) {
-        (void)httpd_resp_send_chunk(client->req, retry_payload, retry_len);
+    if (ret == ESP_OK && !retired && esp_mcp_http_sse_is_client_active(owner, client)) {
+        // Provide client reconnection hint before stream close.
+        char retry_payload[32] = {0};
+        int retry_len = snprintf(retry_payload, sizeof(retry_payload), "retry: %" PRIu32 "\n\n", heartbeat_ms);
+        if (retry_len > 0) {
+            (void)httpd_resp_send_chunk(client->req, retry_payload, retry_len);
+        }
     }
 
-    esp_err_t rm_ret = esp_mcp_http_sse_remove_client(client->owner, client);
+    esp_err_t rm_ret = esp_mcp_http_sse_remove_client(owner, client);
     if (rm_ret != ESP_OK) {
         ESP_LOGW(TAG, "Failed to remove SSE client: %s", esp_err_to_name(rm_ret));
     }
     (void)httpd_resp_send_chunk(client->req, NULL, 0);
     (void)httpd_req_async_handler_complete(client->req);
     free(client);
+    esp_mcp_http_async_req_end(owner);
     vTaskDelete(NULL);
 }
 #endif
@@ -2617,17 +3106,23 @@ static esp_err_t esp_mcp_http_head_handler(httpd_req_t *req)
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
     ESP_RETURN_ON_FALSE(req->user_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid user context");
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)req->user_ctx;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers_impl(req, true), TAG, "Header validation failed");
+    char auth_subject[AUTH_SUBJECT_LEN] = {0};
+    esp_err_t auth_resp_err = ESP_OK;
+    if (esp_mcp_http_check_authorization(req, auth_subject, &auth_resp_err, NULL) != ESP_MCP_HTTP_AUTH_ALLOWED) {
+        return esp_mcp_http_auth_denied_result(req, auth_resp_err);
+    }
+    (void)auth_subject;
+
+#if CONFIG_MCP_HTTP_CORS_ENABLE
+    ESP_RETURN_ON_ERROR(esp_mcp_http_apply_staged_cors(req, mcp_http), TAG, "CORS response headers");
+#endif
+
     char proto_hdr[32] = {0};
     ESP_RETURN_ON_ERROR(esp_mcp_http_apply_protocol_version(req, mcp_http, proto_hdr, sizeof(proto_hdr)),
                         TAG,
                         "Protocol header validation failed");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, "MCP-Protocol-Version", proto_hdr), TAG, "Protocol header set failed");
-    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
-    bool is_authenticated = false;
-    char auth_subject[AUTH_SUBJECT_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_check_authorization(req, &is_authenticated, auth_subject), TAG, "Auth failed");
-    (void)is_authenticated;
-    (void)auth_subject;
 
     httpd_resp_set_status(req, "204 No Content");
 #if CONFIG_MCP_HTTP_CORS_ENABLE
@@ -2643,18 +3138,26 @@ static esp_err_t esp_mcp_http_get_handler(httpd_req_t *req)
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
     ESP_RETURN_ON_FALSE(req->user_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid user context");
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)req->user_ctx;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers_impl(req, true), TAG, "Header validation failed");
+    char auth_subject[AUTH_SUBJECT_LEN] = {0};
+    esp_err_t auth_resp_err = ESP_OK;
+    uint64_t auth_gen = 0;
+    if (esp_mcp_http_check_authorization(req, auth_subject, &auth_resp_err, &auth_gen) != ESP_MCP_HTTP_AUTH_ALLOWED) {
+        return esp_mcp_http_auth_denied_result(req, auth_resp_err);
+    }
+    (void)auth_subject;
+
+#if CONFIG_MCP_HTTP_CORS_ENABLE
+    ESP_RETURN_ON_ERROR(esp_mcp_http_apply_staged_cors(req, mcp_http), TAG, "CORS response headers");
+#endif
+
     char proto_hdr[32] = {0};
     ESP_RETURN_ON_ERROR(esp_mcp_http_apply_protocol_version(req, mcp_http, proto_hdr, sizeof(proto_hdr)),
                         TAG,
                         "Protocol header validation failed");
-    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
-    bool is_authenticated = false;
-    char auth_subject[AUTH_SUBJECT_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_check_authorization(req, &is_authenticated, auth_subject), TAG, "Auth failed");
-    (void)is_authenticated;
-    (void)auth_subject;
 
 #if !CONFIG_MCP_HTTP_SSE_ENABLE
+    (void)auth_gen;
     httpd_resp_set_status(req, ESP_MCP_HTTPD_405);
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_send(req, "SSE stream is not enabled", HTTPD_RESP_USE_STRLEN);
@@ -2665,12 +3168,19 @@ static esp_err_t esp_mcp_http_get_handler(httpd_req_t *req)
     }
 
     char session_id[SESSION_ID_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, session_id), TAG, "Session id resolve failed");
+    ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, auth_gen, false, session_id, NULL),
+                        TAG,
+                        "Session id resolve failed");
     esp_mcp_http_session_update_protocol_version(mcp_http, session_id, proto_hdr);
+    if (!esp_mcp_http_async_req_begin(mcp_http, auth_gen)) {
+        (void)esp_mcp_http_send_auth_retired_error(req);
+        return ESP_ERR_INVALID_STATE;
+    }
     esp_mcp_http_clear_pending_response_hdrs(req);
     httpd_req_t *async_req = NULL;
     esp_err_t async_ret = httpd_req_async_handler_begin(req, &async_req);
     if (async_ret != ESP_OK || !async_req) {
+        esp_mcp_http_async_req_end(mcp_http);
         (void)esp_mcp_http_send_error(req, ESP_MCP_HTTP_ERROR_503, "Failed to start async SSE");
         return ESP_FAIL;
     }
@@ -2686,53 +3196,26 @@ static esp_err_t esp_mcp_http_get_handler(httpd_req_t *req)
     esp_mcp_sse_client_t *client = calloc(1, sizeof(esp_mcp_sse_client_t));
     if (!client) {
         (void)httpd_req_async_handler_complete(async_req);
+        esp_mcp_http_async_req_end(mcp_http);
         return ESP_ERR_NO_MEM;
     }
     client->sockfd = -1;
+    client->cred_generation = auth_gen;
     snprintf(client->session_id, sizeof(client->session_id), "%s", session_id);
-    strncpy(client->protocol_version, proto_hdr, sizeof(client->protocol_version) - 1);
+    snprintf(client->protocol_version, sizeof(client->protocol_version), "%s", proto_hdr);
     client->req = async_req;
     client->owner = mcp_http;
     client->sockfd = httpd_req_to_sockfd(async_req);
 
-    if (last_event_id[0]) {
-        uint32_t stream_id = 0;
-        uint32_t event_seq = 0;
-        if (esp_mcp_http_sse_parse_event_id(last_event_id, &stream_id, &event_seq)) {
-            client->stream_id = stream_id;
-            client->next_event_seq = event_seq + 1;
-            client->resuming_stream = true;
-            if (mcp_http->sse_mutex &&
-                    xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
-                esp_mcp_http_session_t *session = esp_mcp_http_session_find_locked(mcp_http, session_id);
-                if (session &&
-                        session->resume_stream_id == stream_id &&
-                        session->resume_next_event_seq > client->next_event_seq) {
-                    client->next_event_seq = session->resume_next_event_seq;
-                }
-                xSemaphoreGive(mcp_http->sse_mutex);
-            }
-        }
-    }
-
-    esp_err_t add_ret = esp_mcp_http_sse_add_client(mcp_http, client);
+    esp_err_t add_ret = esp_mcp_http_sse_add_client(mcp_http, client, last_event_id);
     if (add_ret != ESP_OK) {
+        if (add_ret == ESP_ERR_INVALID_STATE) {
+            (void)esp_mcp_http_send_auth_retired_error(async_req);
+        }
         free(client);
         (void)httpd_req_async_handler_complete(async_req);
+        esp_mcp_http_async_req_end(mcp_http);
         return add_ret;
-    }
-
-    if (last_event_id[0] && mcp_http->sse_mutex && xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
-        uint32_t stream_id = 0;
-        uint32_t event_seq = 0;
-        if (esp_mcp_http_sse_parse_event_id(last_event_id, &stream_id, &event_seq)) {
-            esp_mcp_http_sse_replay_to_client_locked(mcp_http, client, stream_id, event_seq);
-            esp_mcp_http_session_t *session = esp_mcp_http_session_find_locked(mcp_http, session_id);
-            if (session) {
-                esp_mcp_http_session_select_stream_locked(session, client->stream_id, client->next_event_seq);
-            }
-        }
-        xSemaphoreGive(mcp_http->sse_mutex);
     }
 
     if (xTaskCreate(esp_mcp_http_sse_client_task, "mcp_sse", SSE_TASK_STACK_SIZE, client, SSE_TASK_PRIORITY, &client->task_handle) != pdPASS) {
@@ -2742,11 +3225,31 @@ static esp_err_t esp_mcp_http_get_handler(httpd_req_t *req)
         }
         (void)httpd_req_async_handler_complete(async_req);
         free(client);
+        esp_mcp_http_async_req_end(mcp_http);
         return ESP_ERR_NO_MEM;
     }
 
     return ESP_OK;
 #endif
+}
+
+static esp_err_t esp_mcp_http_remove_routes(esp_mcp_http_server_item_t *mcp_http,
+                                            const httpd_uri_t *routes, size_t count)
+{
+    esp_err_t ret = ESP_OK;
+    for (size_t i = 0; i < count; ++i) {
+        esp_err_t err = httpd_unregister_uri_handler(mcp_http->httpd, routes[i].uri, routes[i].method);
+        if (err != ESP_OK && ret == ESP_OK) {
+            ret = err;
+        }
+    }
+    if (ret != ESP_OK && mcp_http->listener_start) {
+        // A partial removal requires stopping this listener before reuse.
+        xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY);
+        mcp_http->sse_teardown = true;
+        xSemaphoreGive(mcp_http->sse_mutex);
+    }
+    return ret;
 }
 
 #if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
@@ -2926,122 +3429,82 @@ static char *esp_mcp_http_build_oauth_metadata_appended_uri(const char *well_kno
     return uri;
 }
 
-static esp_err_t esp_mcp_http_register_oauth_metadata_endpoint_variants(esp_mcp_http_server_item_t *mcp_http,
-                                                                        const char *ep_name)
+typedef enum {
+    ESP_MCP_HTTP_METADATA_REGISTER,
+    ESP_MCP_HTTP_METADATA_REMOVE_OWNED,
+    ESP_MCP_HTTP_METADATA_REMOVE_LEGACY,
+} esp_mcp_http_metadata_operation_t;
+
+static esp_err_t esp_mcp_http_update_oauth_metadata_endpoint_variants(esp_mcp_http_server_item_t *mcp_http,
+                                                                      const char *ep_name,
+                                                                      esp_mcp_http_metadata_operation_t op)
 {
     ESP_RETURN_ON_FALSE(mcp_http && mcp_http->httpd && ep_name && ep_name[0],
                         ESP_ERR_INVALID_ARG,
                         TAG,
                         "Invalid args");
 
-    char *resource_inserted =
-        esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name);
-    char *resource_appended =
-        esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name);
-    char *auth_inserted =
-        esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name);
-    char *auth_appended =
-        esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name);
-
-    if (!(resource_inserted && resource_appended && auth_inserted && auth_appended)) {
-        free(resource_inserted);
-        free(resource_appended);
-        free(auth_inserted);
-        free(auth_appended);
-        return ESP_ERR_NO_MEM;
-    }
-
-    esp_err_t ret = ESP_OK;
-    httpd_uri_t handlers[] = {
+    httpd_uri_t routes[] = {
         {
-            .uri = resource_inserted,
+            .uri = esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name),
             .method = HTTP_GET,
             .handler = esp_mcp_http_oauth_protected_resource_handler,
             .user_ctx = mcp_http,
         },
         {
-            .uri = resource_appended,
+            .uri = esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name),
             .method = HTTP_GET,
             .handler = esp_mcp_http_oauth_protected_resource_handler,
             .user_ctx = mcp_http,
         },
         {
-            .uri = auth_inserted,
+            .uri = esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name),
             .method = HTTP_GET,
             .handler = esp_mcp_http_oauth_authorization_server_handler,
             .user_ctx = mcp_http,
         },
         {
-            .uri = auth_appended,
+            .uri = esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name),
             .method = HTTP_GET,
             .handler = esp_mcp_http_oauth_authorization_server_handler,
             .user_ctx = mcp_http,
         },
     };
+    const size_t count = sizeof(routes) / sizeof(routes[0]);
+    esp_err_t ret = ESP_OK;
+    for (size_t i = 0; i < count; ++i) {
+        if (!routes[i].uri) {
+            ret = ESP_ERR_NO_MEM;
+            goto cleanup;
+        }
+    }
 
-    for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); ++i) {
-        ret = httpd_register_uri_handler(mcp_http->httpd, &handlers[i]);
-        if (ret != ESP_OK) {
-            for (size_t j = 0; j < i; ++j) {
-                (void)httpd_unregister_uri_handler(mcp_http->httpd, handlers[j].uri, handlers[j].method);
+    if (op == ESP_MCP_HTTP_METADATA_REMOVE_OWNED) {
+        ret = esp_mcp_http_remove_routes(mcp_http, routes, count);
+    } else if (op == ESP_MCP_HTTP_METADATA_REMOVE_LEGACY) {
+        for (size_t i = 0; i < count; ++i) {
+            esp_err_t err = httpd_unregister_uri(mcp_http->httpd, routes[i].uri);
+            if (err != ESP_OK && err != ESP_ERR_NOT_FOUND && ret == ESP_OK) {
+                ret = err;
             }
-            break;
+        }
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            ret = httpd_register_uri_handler(mcp_http->httpd, &routes[i]);
+            if (ret != ESP_OK) {
+                (void)esp_mcp_http_remove_routes(mcp_http, routes, i);
+                break;
+            }
         }
     }
 
-    free(resource_inserted);
-    free(resource_appended);
-    free(auth_inserted);
-    free(auth_appended);
+cleanup:
+    for (size_t i = 0; i < count; ++i) {
+        free((void *)routes[i].uri);
+    }
     return ret;
 }
 
-static esp_err_t esp_mcp_http_unregister_oauth_metadata_endpoint_variants(esp_mcp_http_server_item_t *mcp_http,
-                                                                          const char *ep_name)
-{
-    ESP_RETURN_ON_FALSE(mcp_http && mcp_http->httpd && ep_name && ep_name[0],
-                        ESP_ERR_INVALID_ARG,
-                        TAG,
-                        "Invalid args");
-
-    char *resource_inserted =
-        esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name);
-    char *resource_appended =
-        esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN, ep_name);
-    char *auth_inserted =
-        esp_mcp_http_build_oauth_metadata_inserted_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name);
-    char *auth_appended =
-        esp_mcp_http_build_oauth_metadata_appended_uri(ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN, ep_name);
-
-    if (!(resource_inserted && resource_appended && auth_inserted && auth_appended)) {
-        free(resource_inserted);
-        free(resource_appended);
-        free(auth_inserted);
-        free(auth_appended);
-        return ESP_ERR_NO_MEM;
-    }
-
-    esp_err_t ret = ESP_OK;
-    const char *uris[] = {
-        resource_inserted,
-        resource_appended,
-        auth_inserted,
-        auth_appended,
-    };
-
-    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); ++i) {
-        esp_err_t one_ret = httpd_unregister_uri(mcp_http->httpd, uris[i]);
-        if (one_ret != ESP_OK && one_ret != ESP_ERR_NOT_FOUND && ret == ESP_OK) {
-            ret = one_ret;
-        }
-    }
-
-    free(resource_inserted);
-    free(resource_appended);
-    free(auth_inserted);
-    free(auth_appended);
-    return ret;
-}
 #endif
 
 static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_only)
@@ -3049,12 +3512,19 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
     ESP_RETURN_ON_FALSE(req->user_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid user context");
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)req->user_ctx;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
+    char auth_subject[AUTH_SUBJECT_LEN] = {0};
+    esp_err_t auth_resp_err = ESP_OK;
+    uint64_t auth_gen = 0;
+    if (esp_mcp_http_check_authorization(req, auth_subject, &auth_resp_err, &auth_gen) != ESP_MCP_HTTP_AUTH_ALLOWED) {
+        return esp_mcp_http_auth_denied_result(req, auth_resp_err);
+    }
+
     char proto_hdr[32] = {0};
     ESP_RETURN_ON_ERROR(esp_mcp_http_apply_protocol_version(req, mcp_http, proto_hdr, sizeof(proto_hdr)),
                         TAG,
                         "Protocol header validation failed");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, "MCP-Protocol-Version", proto_hdr), TAG, "Protocol header set failed");
-    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
     if (!esp_mcp_http_header_contains(req, "Content-Type", "application/json")) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Content-Type must include application/json");
         return ESP_ERR_INVALID_ARG;
@@ -3106,11 +3576,11 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "MCP-Session-Id or sessionId query required");
         return ESP_ERR_INVALID_ARG;
     }
-    ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, session_id), TAG, "Session id resolve failed");
+    bool is_transient_session = false;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_resolve_session_id(req, mcp_http, auth_gen, !sse_only, session_id, &is_transient_session),
+                        TAG,
+                        "Session id resolve failed");
     esp_mcp_http_session_update_protocol_version(mcp_http, session_id, proto_hdr);
-    bool is_authenticated = false;
-    char auth_subject[AUTH_SUBJECT_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_check_authorization(req, &is_authenticated, auth_subject), TAG, "Auth failed");
 
     if (content_len < 0) {
         ESP_LOGE(TAG, "Invalid content length: %d", content_len);
@@ -3194,9 +3664,18 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
     }
     ESP_LOGI(TAG, "POST endpoint resolved: uri=%s endpoint=%s", req->uri, endpoint_name);
 
-    (void)esp_mcp_mgr_set_request_context(mcp_http->handle, session_id, auth_subject, is_authenticated);
+    (void)esp_mcp_mgr_set_request_context(mcp_http->handle, session_id, auth_subject, true);
     esp_mcp_mgr_req_handle(mcp_http->handle, endpoint_name, (const uint8_t *)mbuf, (uint16_t)total_len, &outbuf, &outlen);
     (void)esp_mcp_mgr_set_request_context(mcp_http->handle, NULL, NULL, false);
+    bool session_retired = is_transient_session;
+    if (!session_retired && xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
+        session_retired = auth_gen != mcp_http->cred_generation;
+        xSemaphoreGive(mcp_http->sse_mutex);
+    }
+    if (session_retired) {
+        /* The admitted request may have rebuilt engine state after rotation. */
+        (void)esp_mcp_mgr_clear_session_state(mcp_http->handle, session_id);
+    }
     free(mbuf);
 
     if (outbuf && outlen > 0) {
@@ -3215,28 +3694,36 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
 #if CONFIG_MCP_HTTP_SSE_ENABLE
     // If SSE is requested and supported, switch to SSE streaming mode
     if (!sse_only && sse_requested && is_initialize && outbuf && outlen > 0) {
+        if (!esp_mcp_http_async_req_begin(mcp_http, auth_gen)) {
+            esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
+            (void)esp_mcp_http_send_auth_retired_error(req);
+            return ESP_ERR_INVALID_STATE;
+        }
+
         esp_mcp_sse_client_t *client = calloc(1, sizeof(esp_mcp_sse_client_t));
         if (!client) {
+            esp_mcp_http_async_req_end(mcp_http);
             esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
             ESP_LOGE(TAG, "Failed to allocate SSE client");
             return ESP_ERR_NO_MEM;
         }
 
-        strncpy(client->session_id, session_id, sizeof(client->session_id) - 1);
-        client->session_id[sizeof(client->session_id) - 1] = '\0';
-        strncpy(client->protocol_version, proto_hdr, sizeof(client->protocol_version) - 1);
-        client->protocol_version[sizeof(client->protocol_version) - 1] = '\0';
+        client->cred_generation = auth_gen;
+        snprintf(client->session_id, sizeof(client->session_id), "%s", session_id);
+        snprintf(client->protocol_version, sizeof(client->protocol_version), "%s", proto_hdr);
 
         esp_mcp_http_clear_pending_response_hdrs(req);
         ret = esp_mcp_http_validate_headers(req);
         if (ret != ESP_OK) {
             free(client);
+            esp_mcp_http_async_req_end(mcp_http);
             esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
             return ret;
         }
         ret = httpd_resp_set_hdr(req, "MCP-Protocol-Version", client->protocol_version);
         if (ret != ESP_OK) {
             free(client);
+            esp_mcp_http_async_req_end(mcp_http);
             esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
             ESP_RETURN_ON_ERROR(ret, TAG, "MCP-Protocol-Version rebuild failed");
         }
@@ -3245,6 +3732,7 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
         ret = httpd_req_async_handler_begin(req, &async_req);
         if (ret != ESP_OK || !async_req) {
             free(client);
+            esp_mcp_http_async_req_end(mcp_http);
             esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
             (void)esp_mcp_http_send_error(req, ESP_MCP_HTTP_ERROR_503, "Failed to start async SSE");
             return ESP_FAIL;
@@ -3263,6 +3751,7 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
                 esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
                 free(client);
                 (void)httpd_req_async_handler_complete(async_req);
+                esp_mcp_http_async_req_end(mcp_http);
                 return ESP_ERR_NO_MEM;
             }
             msg->jsonrpc_message = strdup((char *)outbuf);
@@ -3271,6 +3760,7 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
                 esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
                 free(client);
                 (void)httpd_req_async_handler_complete(async_req);
+                esp_mcp_http_async_req_end(mcp_http);
                 return ESP_ERR_NO_MEM;
             }
             client->head = msg;
@@ -3278,12 +3768,16 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
             client->depth = 1;
         }
 
-        ret = esp_mcp_http_sse_add_client(mcp_http, client);
+        ret = esp_mcp_http_sse_add_client(mcp_http, client, NULL);
         if (ret != ESP_OK) {
+            if (ret == ESP_ERR_INVALID_STATE) {
+                (void)esp_mcp_http_send_auth_retired_error(async_req);
+            }
             esp_mcp_http_sse_client_drain(client);
             esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
             free(client);
             (void)httpd_req_async_handler_complete(async_req);
+            esp_mcp_http_async_req_end(mcp_http);
             return ret;
         }
         esp_mcp_mgr_req_destroy_response(mcp_http->handle, outbuf);
@@ -3305,6 +3799,7 @@ static esp_err_t esp_mcp_http_post_handler_internal(httpd_req_t *req, bool sse_o
             esp_mcp_http_sse_remove_client(mcp_http, client);
             (void)httpd_req_async_handler_complete(async_req);
             free(client);
+            esp_mcp_http_async_req_end(mcp_http);
             return ESP_FAIL;
         }
 
@@ -3374,17 +3869,20 @@ static esp_err_t esp_mcp_http_delete_handler(httpd_req_t *req)
     ESP_RETURN_ON_FALSE(req, ESP_ERR_INVALID_ARG, TAG, "Invalid request");
     ESP_RETURN_ON_FALSE(req->user_ctx, ESP_ERR_INVALID_ARG, TAG, "Invalid user context");
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)req->user_ctx;
+    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
+    char auth_subject[AUTH_SUBJECT_LEN] = {0};
+    esp_err_t auth_resp_err = ESP_OK;
+    uint64_t auth_gen = 0;
+    if (esp_mcp_http_check_authorization(req, auth_subject, &auth_resp_err, &auth_gen) != ESP_MCP_HTTP_AUTH_ALLOWED) {
+        return esp_mcp_http_auth_denied_result(req, auth_resp_err);
+    }
+    (void)auth_subject;
+
     char proto_hdr[32] = {0};
     ESP_RETURN_ON_ERROR(esp_mcp_http_apply_protocol_version(req, mcp_http, proto_hdr, sizeof(proto_hdr)),
                         TAG,
                         "Protocol header validation failed");
     ESP_RETURN_ON_ERROR(httpd_resp_set_hdr(req, "MCP-Protocol-Version", proto_hdr), TAG, "Protocol header set failed");
-    ESP_RETURN_ON_ERROR(esp_mcp_http_validate_headers(req), TAG, "Header validation failed");
-    bool is_authenticated = false;
-    char auth_subject[AUTH_SUBJECT_LEN] = {0};
-    ESP_RETURN_ON_ERROR(esp_mcp_http_check_authorization(req, &is_authenticated, auth_subject), TAG, "Auth failed");
-    (void)is_authenticated;
-    (void)auth_subject;
 
     char session_id[SESSION_ID_LEN] = {0};
     if (!esp_mcp_http_extract_session_id(req, session_id)) {
@@ -3395,9 +3893,14 @@ static esp_err_t esp_mcp_http_delete_handler(httpd_req_t *req)
     if (!mcp_http->sse_mutex || xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
     }
-    bool removed = esp_mcp_http_session_remove_locked(mcp_http, session_id);
+    int sockfds[SSE_MAX_CLIENTS];
+    size_t sockfd_count = 0;
+    bool removed = false;
+    esp_mcp_http_session_t *sess = esp_mcp_http_session_find_locked(mcp_http, session_id);
+    if (sess && sess->cred_generation == auth_gen && auth_gen == mcp_http->cred_generation) {
+        removed = esp_mcp_http_session_remove_locked(mcp_http, session_id);
+    }
     if (removed) {
-        (void)esp_mcp_mgr_clear_session_state(mcp_http->handle, session_id);
         esp_mcp_sse_hist_msg_t **pp_hist = &mcp_http->sse_history_head;
         mcp_http->sse_history_tail = NULL;
         while (*pp_hist) {
@@ -3414,21 +3917,63 @@ static esp_err_t esp_mcp_http_delete_handler(httpd_req_t *req)
             pp_hist = &(*pp_hist)->next;
         }
         for (esp_mcp_sse_client_t *client = mcp_http->sse_clients; client; client = client->next) {
-            if (strcmp(client->session_id, session_id) == 0 && client->sockfd >= 0) {
-                (void)httpd_sess_trigger_close(mcp_http->httpd, client->sockfd);
+            if (strcmp(client->session_id, session_id) == 0 && client->sockfd >= 0 &&
+                    sockfd_count < SSE_MAX_CLIENTS) {
+                sockfds[sockfd_count++] = client->sockfd;
             }
         }
     }
+    httpd_handle_t httpd = mcp_http->httpd;
+    if (sockfd_count > 0 && httpd) {
+        mcp_http->active_ctrl_ops++;
+    }
     xSemaphoreGive(mcp_http->sse_mutex);
+
+    esp_mcp_http_finish_close_sockfds(mcp_http, httpd, sockfds, sockfd_count);
 
     if (!removed) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Unknown MCP session");
         return ESP_ERR_NOT_FOUND;
     }
 
+    /* Match the engine-to-SSE lock order used when a request callback sends a notification. */
+    esp_err_t ret = esp_mcp_mgr_clear_session_state(mcp_http->handle, session_id);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Clear deleted session failed: %s", esp_err_to_name(ret));
+    }
     httpd_resp_set_status(req, HTTPD_200);
     return httpd_resp_send(req, NULL, 0);
 }
+
+static esp_err_t esp_mcp_http_wait_for_teardown(esp_mcp_http_server_item_t *mcp_http)
+{
+    bool drained = false;
+    for (int i = 0; i < 500; i++) {
+        if (xSemaphoreTake(mcp_http->sse_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            drained = (mcp_http->active_async_reqs == 0 &&
+                       mcp_http->sse_clients == NULL &&
+                       mcp_http->active_ctrl_ops == 0);
+            xSemaphoreGive(mcp_http->sse_mutex);
+        }
+        if (drained) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return drained ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+static void esp_mcp_http_wipe_bearer_token(esp_mcp_http_server_item_t *mcp_http)
+{
+    volatile char *wipe = mcp_http->bearer_token;
+    for (size_t i = 0; i < sizeof(mcp_http->bearer_token); ++i) {
+        wipe[i] = '\0';
+    }
+    mcp_http->bearer_token_active = false;
+    mcp_http->use_kconfig_bearer_token = false;
+}
+#endif
 
 static esp_err_t esp_mcp_http_server_init(esp_mcp_mgr_handle_t handle, esp_mcp_transport_handle_t *transport_handle)
 {
@@ -3438,6 +3983,18 @@ static esp_err_t esp_mcp_http_server_init(esp_mcp_mgr_handle_t handle, esp_mcp_t
     ESP_RETURN_ON_FALSE(mcp_http, ESP_ERR_NO_MEM, TAG, "Failed to allocate memory for HTTP item");
 
     mcp_http->handle = handle;
+    mcp_http->cred_generation = 1;
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    size_t klen = strlen(CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN);
+    if (klen > 0 && klen <= SERVER_BEARER_TOKEN_MAX_LEN) {
+        memcpy(mcp_http->bearer_token, CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN, klen);
+        mcp_http->bearer_token[klen] = '\0';
+        mcp_http->bearer_token_active = true;
+    } else if (klen > SERVER_BEARER_TOKEN_MAX_LEN) {
+        mcp_http->bearer_token_active = true;
+        mcp_http->use_kconfig_bearer_token = true;
+    }
+#endif
     mcp_http->sse_mutex = xSemaphoreCreateMutex();
     if (!mcp_http->sse_mutex) {
         free(mcp_http);
@@ -3453,69 +4010,21 @@ static esp_err_t esp_mcp_http_server_deinit(esp_mcp_transport_handle_t handle)
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
     ESP_RETURN_ON_FALSE(mcp_http, ESP_ERR_INVALID_ARG, TAG, "Invalid handle");
 
-#if CONFIG_MCP_HTTP_SSE_ENABLE
+    if (xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (mcp_http->httpd || mcp_http->lifecycle_busy || mcp_http->active_ctrl_ops ||
+            mcp_http->active_async_reqs || mcp_http->sse_clients) {
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
     mcp_http->sse_teardown = true;
-    if (mcp_http->sse_mutex && xSemaphoreTake(mcp_http->sse_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-        for (esp_mcp_sse_client_t *c = mcp_http->sse_clients; c; c = c->next) {
-            if (c->sockfd >= 0 && mcp_http->httpd) {
-                (void)httpd_sess_trigger_close(mcp_http->httpd, c->sockfd);
-            }
-        }
-        xSemaphoreGive(mcp_http->sse_mutex);
-        for (int i = 0; i < 100; i++) {
-            bool drained = false;
-            if (xSemaphoreTake(mcp_http->sse_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                drained = (mcp_http->sse_clients == NULL);
-                xSemaphoreGive(mcp_http->sse_mutex);
-            }
-            if (drained) {
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-    }
+    esp_mcp_http_sse_history_reset_locked(mcp_http);
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    esp_mcp_http_wipe_bearer_token(mcp_http);
 #endif
-
-    if (mcp_http->sse_mutex && xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
-        esp_mcp_sse_client_t *client = mcp_http->sse_clients;
-        while (client) {
-            esp_mcp_sse_client_t *next = client->next;
-            esp_mcp_http_sse_client_drain(client);
-            free(client);
-            client = next;
-        }
-        mcp_http->sse_clients = NULL;
-        esp_mcp_sse_hist_msg_t *hist = mcp_http->sse_history_head;
-        while (hist) {
-            esp_mcp_sse_hist_msg_t *next = hist->next;
-            esp_mcp_http_sse_hist_msg_free(hist);
-            hist = next;
-        }
-        mcp_http->sse_history_head = NULL;
-        mcp_http->sse_history_tail = NULL;
-        mcp_http->sse_history_depth = 0;
-        esp_mcp_http_session_t *sess = mcp_http->sessions;
-        while (sess) {
-            esp_mcp_http_session_t *next = sess->next;
-            free(sess);
-            sess = next;
-        }
-        mcp_http->sessions = NULL;
-        xSemaphoreGive(mcp_http->sse_mutex);
-    } else {
-        /* Sessions are used outside SSE paths; free them if SSE mutex was not taken. */
-        esp_mcp_http_session_t *sess = mcp_http->sessions;
-        while (sess) {
-            esp_mcp_http_session_t *next_sess = sess->next;
-            free(sess);
-            sess = next_sess;
-        }
-        mcp_http->sessions = NULL;
-    }
-    if (mcp_http->sse_mutex) {
-        vSemaphoreDelete(mcp_http->sse_mutex);
-        mcp_http->sse_mutex = NULL;
-    }
+    xSemaphoreGive(mcp_http->sse_mutex);
+    vSemaphoreDelete(mcp_http->sse_mutex);
     mcp_http->handle = 0;
     free(mcp_http);
 
@@ -3554,6 +4063,30 @@ static esp_err_t esp_mcp_http_server_delete_config(void *config)
     return ESP_OK;
 }
 
+esp_err_t esp_mcp_http_server_set_listener(esp_mcp_transport_handle_t handle,
+                                           esp_mcp_http_listener_start_t start,
+                                           esp_mcp_http_listener_stop_t stop,
+                                           void *ctx, bool https)
+{
+    esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+    ESP_RETURN_ON_FALSE(!https, ESP_ERR_NOT_SUPPORTED, TAG, "Disable OAuth metadata for an HTTPS listener");
+#endif
+    ESP_RETURN_ON_FALSE(!mcp_http->listener_start && !mcp_http->httpd &&
+                        !mcp_http->lifecycle_busy && !mcp_http->stopped,
+                        ESP_ERR_INVALID_STATE, TAG, "Configure the listener before the first start");
+    mcp_http->listener_start = start;
+    mcp_http->listener_stop = stop;
+    mcp_http->listener_ctx = ctx;
+    mcp_http->listener_https = https;
+    return ESP_OK;
+}
+
+static esp_err_t esp_mcp_http_stop_listener(esp_mcp_http_server_item_t *mcp_http, httpd_handle_t httpd)
+{
+    return mcp_http->listener_stop ? mcp_http->listener_stop(mcp_http->listener_ctx, httpd) : httpd_stop(httpd);
+}
+
 static esp_err_t esp_mcp_http_server_start(esp_mcp_transport_handle_t handle, void *config)
 {
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "Invalid handle");
@@ -3562,38 +4095,69 @@ static esp_err_t esp_mcp_http_server_start(esp_mcp_transport_handle_t handle, vo
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
     httpd_config_t *http_config = (httpd_config_t *)config;
 
-    esp_err_t ret = httpd_start(&mcp_http->httpd, http_config);
-    ESP_RETURN_ON_FALSE(ret == ESP_OK, ESP_FAIL, TAG, "Failed to start HTTP server: %s", esp_err_to_name(ret));
+    if (!mcp_http->sse_mutex || xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (mcp_http->httpd != NULL || mcp_http->lifecycle_busy) {
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    mcp_http->lifecycle_busy = true;
+    mcp_http->uses_default_tcp_transport = !mcp_http->listener_start && !http_config->open_fn && !http_config->close_fn;
+    xSemaphoreGive(mcp_http->sse_mutex);
 
-#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
-    httpd_uri_t metadata_handler = {
-        .uri = ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN,
-        .method = HTTP_GET,
-        .handler = esp_mcp_http_oauth_protected_resource_handler,
-        .user_ctx = mcp_http,
-    };
-    ret = httpd_register_uri_handler(mcp_http->httpd, &metadata_handler);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "OAuth metadata handler register failed: %s", esp_err_to_name(ret));
-        httpd_stop(mcp_http->httpd);
-        return ret;
+    httpd_handle_t httpd = NULL;
+    esp_err_t ret;
+    if (mcp_http->listener_start) {
+        ret = mcp_http->listener_start(mcp_http->listener_ctx, http_config->max_uri_handlers, &httpd);
+        if (ret == ESP_OK && !httpd) {
+            ret = ESP_ERR_INVALID_STATE;
+        }
+    } else {
+        ret = httpd_start(&httpd, http_config);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to start HTTP server: %s", esp_err_to_name(ret));
+            ret = ESP_FAIL;
+        }
     }
 
-    httpd_uri_t oauth_auth_server_handler = {
-        .uri = ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN,
-        .method = HTTP_GET,
-        .handler = esp_mcp_http_oauth_authorization_server_handler,
-        .user_ctx = mcp_http,
-    };
-    ret = httpd_register_uri_handler(mcp_http->httpd, &oauth_auth_server_handler);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "OAuth auth server metadata handler register failed: %s", esp_err_to_name(ret));
-        httpd_stop(mcp_http->httpd);
-        return ret;
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+    if (ret == ESP_OK) {
+        httpd_uri_t metadata_handler = {
+            .uri = ESP_MCP_HTTP_OAUTH_PROTECTED_RESOURCE_WELL_KNOWN,
+            .method = HTTP_GET,
+            .handler = esp_mcp_http_oauth_protected_resource_handler,
+            .user_ctx = mcp_http,
+        };
+        ret = httpd_register_uri_handler(httpd, &metadata_handler);
+    }
+    if (ret == ESP_OK) {
+        httpd_uri_t oauth_auth_server_handler = {
+            .uri = ESP_MCP_HTTP_OAUTH_AUTHORIZATION_SERVER_WELL_KNOWN,
+            .method = HTTP_GET,
+            .handler = esp_mcp_http_oauth_authorization_server_handler,
+            .user_ctx = mcp_http,
+        };
+        ret = httpd_register_uri_handler(httpd, &oauth_auth_server_handler);
+    }
+    if (ret != ESP_OK && httpd) {
+        ESP_LOGE(TAG, "HTTP listener start failed: %s", esp_err_to_name(ret));
+        esp_err_t stop_ret = esp_mcp_http_stop_listener(mcp_http, httpd);
+        if (stop_ret == ESP_OK) {
+            httpd = NULL;
+        } else {
+            ESP_LOGE(TAG, "HTTP listener rollback failed: %s", esp_err_to_name(stop_ret));
+        }
     }
 #endif
 
-    return ESP_OK;
+    xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY);
+    mcp_http->httpd = httpd;
+    mcp_http->stopped = (ret != ESP_OK);
+    mcp_http->sse_teardown = mcp_http->stopped;
+    mcp_http->lifecycle_busy = false;
+    xSemaphoreGive(mcp_http->sse_mutex);
+    return ret;
 }
 
 static esp_err_t esp_mcp_http_server_stop(esp_mcp_transport_handle_t handle)
@@ -3601,84 +4165,59 @@ static esp_err_t esp_mcp_http_server_stop(esp_mcp_transport_handle_t handle)
     ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "Invalid handle");
 
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
-
-#if CONFIG_MCP_HTTP_SSE_ENABLE
-    mcp_http->sse_teardown = true;
-    if (mcp_http->sse_mutex && xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) == pdTRUE) {
-        for (esp_mcp_sse_client_t *client = mcp_http->sse_clients; client; client = client->next) {
-            if (client->sockfd >= 0) {
-                (void)httpd_sess_trigger_close(mcp_http->httpd, client->sockfd);
-            }
-        }
+    if (xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (mcp_http->lifecycle_busy || !mcp_http->httpd) {
         xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    mcp_http->lifecycle_busy = true;
+    mcp_http->sse_teardown = true;
+    httpd_handle_t httpd = mcp_http->httpd;
+    int sockfds[SSE_MAX_CLIENTS];
+    size_t sockfd_count = 0;
+    for (esp_mcp_sse_client_t *client = mcp_http->sse_clients;
+            client && sockfd_count < SSE_MAX_CLIENTS; client = client->next) {
+        if (client->sockfd >= 0) {
+            sockfds[sockfd_count++] = client->sockfd;
+        }
+    }
+    xSemaphoreGive(mcp_http->sse_mutex);
+
+    esp_mcp_http_close_sockfds(httpd, sockfds, sockfd_count);
+    esp_err_t ret = esp_mcp_http_wait_for_teardown(mcp_http);
+    if (ret == ESP_OK) {
+        ret = esp_mcp_http_stop_listener(mcp_http, httpd);
     }
 
-    // Give async SSE tasks a chance to observe socket close and self-cleanup.
-    for (int i = 0; i < 100; i++) {
-        bool empty = true;
-        if (mcp_http->sse_mutex && xSemaphoreTake(mcp_http->sse_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            empty = (mcp_http->sse_clients == NULL);
-            xSemaphoreGive(mcp_http->sse_mutex);
-        }
-        if (empty) {
-            break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
+    if (ret == ESP_OK) {
+        xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY);
+        mcp_http->httpd = NULL;
+        mcp_http->stopped = true;
+        esp_mcp_http_session_t *stale_sessions = mcp_http->sessions;
+        mcp_http->sessions = NULL;
+        esp_mcp_http_sse_history_reset_locked(mcp_http);
+        xSemaphoreGive(mcp_http->sse_mutex);
+        esp_mcp_http_session_clear_expired(mcp_http, stale_sessions);
     }
-#endif
 
-    esp_err_t ret = httpd_stop(mcp_http->httpd);
+    /* Keep admission closed after failure, while allowing another stop to retry. */
+    xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY);
+    mcp_http->lifecycle_busy = false;
+    xSemaphoreGive(mcp_http->sse_mutex);
     ESP_RETURN_ON_ERROR(ret, TAG, "HTTP server stop failed: %s", esp_err_to_name(ret));
-
     return ESP_OK;
 }
 
-static esp_err_t esp_mcp_http_server_register_endpoint(esp_mcp_transport_handle_t handle, const char *ep_name, void *priv_data)
+static esp_err_t esp_mcp_http_server_update_endpoint(esp_mcp_http_server_item_t *mcp_http,
+                                                     const char *ep_name, bool remove)
 {
-    ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "Invalid handle");
-    ESP_RETURN_ON_FALSE(ep_name, ESP_ERR_INVALID_ARG, TAG, "Invalid endpoint name");
-
-    esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
-
     size_t ep_uri_len = strlen(ep_name) + 2;
     char *ep_uri = calloc(1, ep_uri_len);
     ESP_RETURN_ON_FALSE(ep_uri, ESP_ERR_NO_MEM, TAG, "Malloc failed for ep uri");
 
     snprintf(ep_uri, ep_uri_len, "/%s", ep_name);
-
-    httpd_uri_t config_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_POST,
-        .handler  = esp_mcp_http_post_handler,
-        .user_ctx = mcp_http
-    };
-
-    httpd_uri_t get_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_GET,
-        .handler  = esp_mcp_http_get_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t delete_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_DELETE,
-        .handler  = esp_mcp_http_delete_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t head_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_HEAD,
-        .handler  = esp_mcp_http_head_handler,
-        .user_ctx = mcp_http
-    };
-#if CONFIG_MCP_HTTP_CORS_ENABLE
-    httpd_uri_t options_handler = {
-        .uri      = ep_uri,
-        .method   = HTTP_OPTIONS,
-        .handler  = esp_mcp_http_options_handler,
-        .user_ctx = mcp_http
-    };
-#endif
 
 #if CONFIG_MCP_HTTP_SSE_ENABLE
     size_t sse_ep_uri_len = strlen(ep_name) + 6;
@@ -3688,93 +4227,80 @@ static esp_err_t esp_mcp_http_server_register_endpoint(esp_mcp_transport_handle_
         ESP_LOGE(TAG, "Malloc failed for sse ep uri");
         return ESP_ERR_NO_MEM;
     }
-
     snprintf(sse_ep_uri, sse_ep_uri_len, "/%s_sse", ep_name);
-
-    httpd_uri_t sse_post_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_POST,
-        .handler  = esp_mcp_http_post_sse_only_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t sse_get_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_GET,
-        .handler  = esp_mcp_http_get_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t sse_delete_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_DELETE,
-        .handler  = esp_mcp_http_delete_handler,
-        .user_ctx = mcp_http
-    };
-    httpd_uri_t sse_head_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_HEAD,
-        .handler  = esp_mcp_http_head_handler,
-        .user_ctx = mcp_http
-    };
-#if CONFIG_MCP_HTTP_CORS_ENABLE
-    httpd_uri_t sse_options_handler = {
-        .uri      = sse_ep_uri,
-        .method   = HTTP_OPTIONS,
-        .handler  = esp_mcp_http_options_handler,
-        .user_ctx = mcp_http
-    };
-#endif
 #endif
 
-    httpd_uri_t *handlers[10] = {0};
-    size_t handlers_count = 0;
-    handlers[handlers_count++] = &config_handler;
-    handlers[handlers_count++] = &get_handler;
-    handlers[handlers_count++] = &delete_handler;
-    handlers[handlers_count++] = &head_handler;
+    const httpd_uri_t handlers[] = {
+        { .uri = ep_uri, .method = HTTP_POST, .handler = esp_mcp_http_post_handler, .user_ctx = mcp_http },
+        { .uri = ep_uri, .method = HTTP_GET, .handler = esp_mcp_http_get_handler, .user_ctx = mcp_http },
+        { .uri = ep_uri, .method = HTTP_DELETE, .handler = esp_mcp_http_delete_handler, .user_ctx = mcp_http },
+        { .uri = ep_uri, .method = HTTP_HEAD, .handler = esp_mcp_http_head_handler, .user_ctx = mcp_http },
 #if CONFIG_MCP_HTTP_CORS_ENABLE
-    handlers[handlers_count++] = &options_handler;
+        { .uri = ep_uri, .method = HTTP_OPTIONS, .handler = esp_mcp_http_options_handler, .user_ctx = mcp_http },
 #endif
 #if CONFIG_MCP_HTTP_SSE_ENABLE
-    handlers[handlers_count++] = &sse_post_handler;
-    handlers[handlers_count++] = &sse_get_handler;
-    handlers[handlers_count++] = &sse_delete_handler;
-    handlers[handlers_count++] = &sse_head_handler;
+        { .uri = sse_ep_uri, .method = HTTP_POST, .handler = esp_mcp_http_post_sse_only_handler, .user_ctx = mcp_http },
+        { .uri = sse_ep_uri, .method = HTTP_GET, .handler = esp_mcp_http_get_handler, .user_ctx = mcp_http },
+        { .uri = sse_ep_uri, .method = HTTP_DELETE, .handler = esp_mcp_http_delete_handler, .user_ctx = mcp_http },
+        { .uri = sse_ep_uri, .method = HTTP_HEAD, .handler = esp_mcp_http_head_handler, .user_ctx = mcp_http },
 #if CONFIG_MCP_HTTP_CORS_ENABLE
-    handlers[handlers_count++] = &sse_options_handler;
+        { .uri = sse_ep_uri, .method = HTTP_OPTIONS, .handler = esp_mcp_http_options_handler, .user_ctx = mcp_http },
 #endif
 #endif
+    };
+    const size_t count = sizeof(handlers) / sizeof(handlers[0]);
 
     esp_err_t ret = ESP_OK;
-    size_t registered_count = 0;
-    for (size_t i = 0; i < handlers_count; ++i) {
-        ret = httpd_register_uri_handler(mcp_http->httpd, handlers[i]);
+    if (remove) {
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+        // Allocate the metadata paths before changing any route.
+        ret = esp_mcp_http_update_oauth_metadata_endpoint_variants(mcp_http, ep_name, ESP_MCP_HTTP_METADATA_REMOVE_OWNED);
+#endif
+        if (ret == ESP_OK) {
+            ret = esp_mcp_http_remove_routes(mcp_http, handlers, count);
+        }
+    } else {
+        size_t installed = 0;
+        for (; installed < count; ++installed) {
+            ret = httpd_register_uri_handler(mcp_http->httpd, &handlers[installed]);
+            if (ret != ESP_OK) {
+                break;
+            }
+        }
+
+#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
+        if (ret == ESP_OK) {
+            ret = esp_mcp_http_update_oauth_metadata_endpoint_variants(mcp_http, ep_name, ESP_MCP_HTTP_METADATA_REGISTER);
+        }
+#endif
+
         if (ret != ESP_OK) {
-            break;
-        }
-        registered_count++;
-    }
-
+            (void)esp_mcp_http_remove_routes(mcp_http, handlers, installed);
 #if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
-    if (ret == ESP_OK) {
-        ret = esp_mcp_http_register_oauth_metadata_endpoint_variants(mcp_http, ep_name);
-    }
+            if (!mcp_http->listener_start) {
+                (void)esp_mcp_http_update_oauth_metadata_endpoint_variants(mcp_http, ep_name, ESP_MCP_HTTP_METADATA_REMOVE_LEGACY);
+            }
 #endif
-
-    if (ret != ESP_OK) {
-        for (size_t i = 0; i < registered_count; ++i) {
-            (void)httpd_unregister_uri_handler(mcp_http->httpd, handlers[i]->uri, handlers[i]->method);
         }
-#if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
-        (void)esp_mcp_http_unregister_oauth_metadata_endpoint_variants(mcp_http, ep_name);
-#endif
     }
 
 #if CONFIG_MCP_HTTP_SSE_ENABLE
     free(sse_ep_uri);
 #endif
     free(ep_uri);
-    ESP_RETURN_ON_ERROR(ret, TAG, "Uri handler register failed: %s", esp_err_to_name(ret));
+    return ret;
+}
 
+static esp_err_t esp_mcp_http_server_register_endpoint(esp_mcp_transport_handle_t handle, const char *ep_name, void *priv_data)
+{
+    ESP_RETURN_ON_FALSE(handle && ep_name, ESP_ERR_INVALID_ARG, TAG, "Invalid handle or endpoint name");
+
+    esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
+    ESP_RETURN_ON_FALSE(!mcp_http->listener_start ||
+                        (mcp_http->httpd && !mcp_http->sse_teardown && !mcp_http->lifecycle_busy),
+                        ESP_ERR_INVALID_STATE, TAG, "HTTP listener is not accepting endpoints");
+    esp_err_t ret = esp_mcp_http_server_update_endpoint(mcp_http, ep_name, false);
+    ESP_RETURN_ON_ERROR(ret, TAG, "Uri handler register failed: %s", esp_err_to_name(ret));
     return ESP_OK;
 }
 
@@ -3784,6 +4310,14 @@ static esp_err_t esp_mcp_http_server_unregister_endpoint(esp_mcp_transport_handl
     ESP_RETURN_ON_FALSE(ep_name, ESP_ERR_INVALID_ARG, TAG, "Invalid endpoint name");
 
     esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
+
+    ESP_RETURN_ON_FALSE(!mcp_http->listener_start ||
+                        (mcp_http->httpd && !mcp_http->sse_teardown && !mcp_http->lifecycle_busy),
+                        ESP_ERR_INVALID_STATE, TAG, "HTTP listener is not accepting endpoint changes");
+
+    if (mcp_http->listener_start) {
+        return esp_mcp_http_server_update_endpoint(mcp_http, ep_name, true);
+    }
 
     size_t ep_uri_len = strlen(ep_name) + 2;
     char *ep_uri = calloc(1, ep_uri_len);
@@ -3805,7 +4339,7 @@ static esp_err_t esp_mcp_http_server_unregister_endpoint(esp_mcp_transport_handl
     }
 #endif
 #if CONFIG_MCP_HTTP_OAUTH_METADATA_ENABLE
-    esp_err_t ret_oauth = esp_mcp_http_unregister_oauth_metadata_endpoint_variants(mcp_http, ep_name);
+    esp_err_t ret_oauth = esp_mcp_http_update_oauth_metadata_endpoint_variants(mcp_http, ep_name, ESP_MCP_HTTP_METADATA_REMOVE_LEGACY);
     if (ret == ESP_OK && ret_oauth != ESP_OK && ret_oauth != ESP_ERR_NOT_FOUND) {
         ret = ret_oauth;
     }
@@ -3827,11 +4361,15 @@ static esp_err_t esp_mcp_http_server_emit_message(esp_mcp_transport_handle_t han
     if (!mcp_http->sse_mutex || xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (mcp_http->sse_teardown || mcp_http->lifecycle_busy || mcp_http->stopped) {
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
     bool enqueued = false;
     esp_err_t emit_ret = ESP_ERR_NOT_FOUND;
     if (session_id && session_id[0]) {
         esp_mcp_http_session_t *session = esp_mcp_http_session_find_locked(mcp_http, session_id);
-        if (session) {
+        if (session && session->cred_generation == mcp_http->cred_generation) {
             esp_mcp_sse_client_t *client = esp_mcp_http_sse_find_preferred_client_locked(mcp_http, session_id);
             char event_id[SSE_EVENT_ID_LEN] = {0};
             uint32_t stream_id = 0;
@@ -3863,12 +4401,16 @@ static esp_err_t esp_mcp_http_server_emit_message(esp_mcp_transport_handle_t han
                                                        session->session_id,
                                                        stream_id,
                                                        event_seq,
+                                                       session->cred_generation,
                                                        jsonrpc_message);
                 enqueued = true;
             }
         }
     } else {
         for (esp_mcp_http_session_t *session = mcp_http->sessions; session; session = session->next) {
+            if (session->cred_generation != mcp_http->cred_generation) {
+                continue;
+            }
             esp_mcp_sse_client_t *client =
                 esp_mcp_http_sse_find_preferred_client_locked(mcp_http, session->session_id);
             char event_id[SSE_EVENT_ID_LEN] = {0};
@@ -3902,6 +4444,7 @@ static esp_err_t esp_mcp_http_server_emit_message(esp_mcp_transport_handle_t han
                                                        session->session_id,
                                                        stream_id,
                                                        event_seq,
+                                                       session->cred_generation,
                                                        jsonrpc_message);
                 enqueued = true;
             }
@@ -3909,6 +4452,129 @@ static esp_err_t esp_mcp_http_server_emit_message(esp_mcp_transport_handle_t han
     }
     xSemaphoreGive(mcp_http->sse_mutex);
     return enqueued ? ESP_OK : emit_ret;
+#endif
+}
+
+#if CONFIG_MCP_HTTP_AUTH_ENABLE && !CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+static esp_mcp_http_session_t *esp_mcp_http_invalidate_credentials_locked(esp_mcp_http_server_item_t *mcp_http)
+{
+    mcp_http->cred_generation++;
+    if (mcp_http->cred_generation == 0) {
+        mcp_http->cred_generation = 1;
+    }
+    esp_mcp_http_session_t *invalidated_sessions = mcp_http->sessions;
+    mcp_http->sessions = NULL;
+    esp_mcp_http_sse_history_reset_locked(mcp_http);
+    return invalidated_sessions;
+}
+
+static esp_err_t esp_mcp_http_server_apply_bearer_update(esp_mcp_http_server_item_t *mcp_http,
+                                                         const char *token,
+                                                         size_t token_len)
+{
+    if (!mcp_http->sse_mutex || xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (mcp_http->sse_teardown || mcp_http->lifecycle_busy || mcp_http->stopped) {
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (token) {
+        const char *current_token = mcp_http->use_kconfig_bearer_token
+                                    ? CONFIG_MCP_HTTP_AUTH_BEARER_TOKEN
+                                    : mcp_http->bearer_token;
+        if (mcp_http->bearer_token_active && esp_mcp_ct_streq(token, current_token)) {
+            xSemaphoreGive(mcp_http->sse_mutex);
+            return ESP_OK;
+        }
+    } else if (!mcp_http->bearer_token_active) {
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_OK;
+    }
+
+    if (esp_mcp_mgr_engine_locked_by_current_task(mcp_http->handle)) {
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* The reservation covers native begin through completion, including time off the client list. */
+    if (mcp_http->active_async_reqs || mcp_http->sse_clients) {
+        if (!mcp_http->active_async_reqs) {
+            ESP_LOGE(TAG, "SSE clients present without an async reservation");
+        }
+        xSemaphoreGive(mcp_http->sse_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_mcp_http_wipe_bearer_token(mcp_http);
+    if (token) {
+        memcpy(mcp_http->bearer_token, token, token_len);
+        mcp_http->bearer_token[token_len] = '\0';
+        mcp_http->bearer_token_active = true;
+    }
+
+    esp_mcp_http_session_t *invalidated_sessions = esp_mcp_http_invalidate_credentials_locked(mcp_http);
+    mcp_http->active_ctrl_ops++;
+    xSemaphoreGive(mcp_http->sse_mutex);
+
+    esp_mcp_http_session_clear_expired(mcp_http, invalidated_sessions);
+    xSemaphoreTake(mcp_http->sse_mutex, portMAX_DELAY);
+    mcp_http->active_ctrl_ops--;
+    xSemaphoreGive(mcp_http->sse_mutex);
+    return ESP_OK;
+}
+#endif
+
+esp_err_t esp_mcp_http_server_set_bearer_token(esp_mcp_transport_handle_t handle, const char *token)
+{
+    esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
+    ESP_RETURN_ON_FALSE(mcp_http, ESP_ERR_INVALID_STATE, TAG, "HTTP server transport not initialized");
+    ESP_RETURN_ON_FALSE(token && token[0] != '\0', ESP_ERR_INVALID_ARG, TAG, "Invalid bearer token");
+#if !CONFIG_MCP_HTTP_AUTH_ENABLE || CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    (void)token;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    size_t len = strnlen(token, SERVER_BEARER_TOKEN_MAX_LEN + 1);
+    if (len > SERVER_BEARER_TOKEN_MAX_LEN) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    /* RFC 6750 b64token requires a nonempty body followed by optional padding. */
+    size_t i = 0;
+    for (; i < len; ++i) {
+        unsigned char c = (unsigned char)token[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == '/')) {
+            break;
+        }
+    }
+    if (i == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    while (i < len && token[i] == '=') {
+        ++i;
+    }
+    if (i != len) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#if CONFIG_MCP_HTTP_AUTH_SCOPE_ENABLE
+    if (esp_mcp_ct_streq(token, CONFIG_MCP_HTTP_AUTH_LOW_SCOPE_TOKEN)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#endif
+    return esp_mcp_http_server_apply_bearer_update(mcp_http, token, len);
+#endif
+}
+
+esp_err_t esp_mcp_http_server_clear_bearer_token(esp_mcp_transport_handle_t handle)
+{
+    esp_mcp_http_server_item_t *mcp_http = (esp_mcp_http_server_item_t *)handle;
+    ESP_RETURN_ON_FALSE(mcp_http, ESP_ERR_INVALID_STATE, TAG, "HTTP server transport not initialized");
+#if !CONFIG_MCP_HTTP_AUTH_ENABLE || CONFIG_MCP_HTTP_AUTH_JWT_VERIFY_ENABLE
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    return esp_mcp_http_server_apply_bearer_update(mcp_http, NULL, 0);
 #endif
 }
 

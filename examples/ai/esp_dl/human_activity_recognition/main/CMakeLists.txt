@@ -1,12 +1,16 @@
 idf_component_register(SRC_DIRS "."
                     INCLUDE_DIRS "." "include/")
 
+target_compile_options(${COMPONENT_LIB} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wno-non-c-typedef-for-linkage>)
+
 idf_component_get_property(esp-dl espressif__esp-dl COMPONENT_LIB)
 target_compile_options(${esp-dl} PRIVATE
     -Wno-unused-variable
     -Wno-unused-but-set-variable
     -Wno-deprecated-declarations
-    -Wno-missing-field-initializers)
+    -Wno-missing-field-initializers
+    $<$<COMPILE_LANGUAGE:CXX>:-Wno-non-c-typedef-for-linkage>)
 
 # Locate esp-dl and reuse its packing helpers (no local pack_model.py needed).
 idf_build_get_property(component_targets __COMPONENT_TARGETS)
@@ -33,7 +37,7 @@ set(pack_model_exe ${espdl_dir}/fbs_loader/pack_espdl_models.py)
 add_custom_command(
     OUTPUT ${image_file}
     COMMENT "Move and Pack models..."
-    COMMAND python ${pack_model_exe} --model_path ${model_file} --out_file ${image_file}
+    COMMAND python ${pack_model_exe} --model_path ${model_file} --out_file ${image_file} --format PDL2
     DEPENDS ${model_file}
     VERBATIM)
 

@@ -46,10 +46,23 @@ not_formatted_permanent:
     - "examples/ai/esp_dl/self_learning_classification/main/ui"
     - "examples/usb/host/usb_camera_lcd_display/components/esp_painter/font/"
     - "examples/usb/host/usb_camera_mic_spk/main/wave_1ch_16bits.c"
-    - "examples/robot/ragtime_panther/follower/main/ui/"
+    - "examples/robot/ragtime_panthera/main/ui/"
     - "components/sensors/gas/bme690/bme69x.c"
     - "components/sensors/gas/bme690/bme69x.h"
     - "components/sensors/gas/bme690/bme69x_defs.h"
+    - "components/sensors/magnetometer/bmm150/bmm150.c"
+    - "components/sensors/magnetometer/bmm150/bmm150.h"
+    - "components/sensors/magnetometer/bmm150/bmm150_defs.h"
+    - "components/sensors/magnetometer/bmm350/bmm350.c"
+    - "components/sensors/magnetometer/bmm350/bmm350.h"
+    - "components/sensors/magnetometer/bmm350/bmm350_defs.h"
+    - "components/sensors/magnetometer/bmm350/bmm350_oor.c"
+    - "components/sensors/magnetometer/bmm350/bmm350_oor.h"
+    # Vendored ddelta and libdivsufsort (retain upstream formatting)
+    - "tools/cmake_utilities/scripts/esp_ddelta/src/ddelta.h"
+    - "tools/cmake_utilities/scripts/esp_ddelta/src/ddelta_apply.c"
+    - "tools/cmake_utilities/scripts/esp_ddelta/src/ddelta_generate.c"
+    - "tools/cmake_utilities/scripts/esp_ddelta/third_party/libdivsufsort/"
 
 docs:
   # Docs directory contains some .inc files, which are not C include files

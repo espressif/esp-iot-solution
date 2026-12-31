@@ -1,5 +1,22 @@
 # ChangeLog
 
+## v0.5.2 (2026-12-30)
+
+* Fix LVGL 9 builds with native PPA enabled.
+
+## v0.5.1 (2026-11-10)
+
+* Fix LVGL v9 file-header probing after info queries, restoring PNG/JPEG and PJPG file decoding.
+
+## v0.5.0 (2026-10-20)
+
+* Added software PJPG decoding through `esp_new_jpeg` on supported targets; requires LVGL >= 8.3.
+* Fixed PJPG validation, strides, file handling, and LVGL version detection.
+
+## v0.4.3 (2026-06-24)
+
+* Added missing `esp32c61` and `esp32h4` entries to the supported targets list in the component manifest.
+
 ## v0.4.2 (2026-06-09)
 
 * Add SQOI (split QOI) format support for LVGL v9 with RGBA-to-BGRA conversion

@@ -240,7 +240,7 @@ static esp_err_t panel_st7701_init(esp_lcd_panel_t *panel)
         }, 1), TAG, "send command failed");
         ESP_LOGI(TAG, " st7701->madctl_val: 0x%x, st7701->colmod_val: 0x%x",  st7701->madctl_val, st7701->colmod_val);
     } else {
-        ESP_LOGI(TAG, "skip automatic MADCTL/COLMOD before vendor init");
+        ESP_LOGI(TAG, "skip automatic page-0 select and MADCTL/COLMOD before vendor init");
     }
 
     // vendor specific initialization, it can be different between manufacturers
@@ -258,11 +258,11 @@ static esp_err_t panel_st7701_init(esp_lcd_panel_t *panel)
         if (is_command2_disable && (init_cmds[i].data_bytes > 0)) {
             switch (init_cmds[i].cmd) {
             case LCD_CMD_MADCTL:
-                is_cmd_overwritten = true;
+                is_cmd_overwritten = !st7701->flags.skip_auto_cmds;
                 st7701->madctl_val = ((uint8_t *)init_cmds[i].data)[0];
                 break;
             case LCD_CMD_COLMOD:
-                is_cmd_overwritten = true;
+                is_cmd_overwritten = !st7701->flags.skip_auto_cmds;
                 st7701->colmod_val = ((uint8_t *)init_cmds[i].data)[0];
                 break;
             default:

@@ -72,9 +72,12 @@ dependencies:
 
 ### 系统要求
 
-- **ESP-IDF**：>= 5.5
+- **ESP-IDF**：>= 5.5.5
 - **LVGL**：8.x 或 9.x（自动适配版本）
 - **可选依赖**：根据启用的功能需要满足相应的组件依赖
+
+本地 `components/lvgl` 缺少版本元数据时，从标准头文件识别主版本。
+非空的 `LVGL_VERSION` 环境变量可覆盖识别结果；无法识别的源码布局会警告并回退到 LVGL 9。
 
 ### 构建与运行
 
@@ -225,12 +228,26 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 | RGB | `ESP_LV_ADAPTER_DISPLAY_RGB_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT_RGB` |
 | SPI/I2C/I80/QSPI (带 PSRAM) | `ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT` (即 `NONE`) |
 | SPI/I2C/I80/QSPI (无 PSRAM) | `ESP_LV_ADAPTER_DISPLAY_SPI_WITHOUT_PSRAM_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT` (即 `NONE`) |
-| MONO (单色显示) | `ESP_LV_ADAPTER_DISPLAY_PROFILE_MONO_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT` (即 `NONE`) |
+| MONO (单色显示) | `ESP_LV_ADAPTER_DISPLAY_SPI_MONO_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT` (即 `NONE`) |
 
 **注意**：
-- 仅 MIPI DSI 和 RGB 支持防撕裂模式
-- SPI/I2C/I80/QSPI 等接口在适配器中统称为 "OTHER" 接口，仅支持 `NONE` 模式
+- MIPI DSI 和 RGB 支持基于帧缓冲的防撕裂模式
+- SPI/I2C/I80/QSPI 等接口在适配器中统称为 "OTHER" 接口，支持 `NONE` 和基于 GPIO 的 `TE_SYNC`
 - MONO（单色显示）接口支持 I1 水平平铺 (HTILED) 和垂直平铺 (VTILED) 两种布局，且**支持旋转**
+
+**RGB565 字节序（LVGL 9）**
+
+适配器默认对 SPI、I2C、I80 和 QSPI 屏交换 RGB565 的高低字节。8 位 I80 屏若要求先发高字节，保留默认配置即可。若 16 位 I80 屏直接接收原生 RGB565 数据，或面板 IO 已完成字节交换，请在注册显示设备前设置以下字段。
+
+```c
+disp_cfg.profile.disable_rgb565_swap = true;
+```
+
+仅凭总线位宽无法确定字节序，建议用红、绿、蓝色条核对。LVGL 8 仍使用 `LV_COLOR_16_SWAP`。
+
+升级到 0.8.1 时，请重新编译使用显示配置结构体的组件。建议使用默认配置宏，自定义配置请先清零再逐项赋值。
+
+**没有 TE 引脚时**，请选用上表中不带 TE 的配置宏。将 `gpio_num` 设为 `-1` 不会自动把 TE 模式切换为 `NONE`。
 
 #### 计算帧缓冲数量
 
@@ -245,8 +262,8 @@ uint8_t num_fbs = esp_lv_adapter_get_required_frame_buffer_count(
 ```
 
 **帧缓冲数量规则**：
-- 90°/270° 旋转 或 三缓冲模式：需要 **3** 个帧缓冲
-- 双缓冲模式：需要 **2** 个帧缓冲
+- 非 0° 旋转（`DOUBLE_PARTIAL` 除外）或三缓冲模式：需要 **3** 个帧缓冲
+- 未旋转的双缓冲模式以及 `DOUBLE_PARTIAL`：需要 **2** 个帧缓冲
 - 单缓冲模式：需要 **1** 个帧缓冲
 
 #### 防撕裂模式选择
@@ -257,16 +274,17 @@ uint8_t num_fbs = esp_lv_adapter_get_required_frame_buffer_count(
 |-----------|---------|---------|---------|---------|
 | `TRIPLE_PARTIAL` | 旋转（90°/270°）<br>高分辨率流畅 UI | 3 | 高 | RGB / MIPI DSI |
 | `TRIPLE_FULL` | 整屏/大区域刷新<br>内存充足 | 3 | 高 | RGB / MIPI DSI |
-| `DOUBLE_FULL` | 大区域刷新<br>内存较紧 | 2 | 中 | RGB / MIPI DSI |
-| `DOUBLE_DIRECT` | 小区域更新<br>控件/局部变化 | 2 | 中 | RGB / MIPI DSI |
-| `TE_SYNC` | SPI/I2C/I80/QSPI 接口<br>面板提供 TE 信号，通过垂直消隐同步消除撕裂 | 1 | 低 | SPI / I2C / I80 / QSPI |
+| `DOUBLE_FULL` | 大区域刷新<br>内存较紧 | 2，旋转时为 3 | 中 / 高 | RGB / MIPI DSI |
+| `DOUBLE_DIRECT` | 小区域更新<br>控件/局部变化 | 2，旋转时为 3 | 中 / 高 | RGB / MIPI DSI |
+| `TE_SYNC` | 支持 TE 同步的 SPI/I2C/I80/QSPI 屏幕<br>可选高性能刷新 | 1 或 2 | 低 / 中 | SPI / I2C / I80 / QSPI |
 | `NONE` | 静态 UI<br>超低内存 | 1 | 低 | 所有接口 |
 
 **重要限制**：
 - RGB/MIPI DSI 在 `TEAR_AVOID_MODE_NONE` 下**不支持旋转**（任何非 0 旋转会被拒绝）
-- OTHER (SPI/I2C/I80/QSPI) 接口支持 `NONE` 和 `TE_SYNC` 模式；如需旋转，请在 LCD 初始化阶段配置面板方向（交换 XY/镜像），并相应调整触摸坐标映射
+- LVGL 9.0/9.1 在自动 stride 对齐会增加行尾填充时，不支持使用面板帧缓冲区的 FULL/DIRECT 模式；此类配置需使用 LVGL 9.2 或更高版本
+- OTHER (SPI/I2C/I80/QSPI) 接口支持 `NONE` 和 `TE_SYNC` 模式；高性能 TE 支持 adapter 旋转，其他配置需使用面板方向并同步调整触摸映射
 - MONO (单色显示) 接口**支持软件旋转**（0°/90°/180°/270°），通过 LVGL 进行像素级旋转处理
-- `TE_SYNC` 模式要求面板提供 TE 输出信号，并将 TE 引脚连接到 ESP GPIO；使用 `ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG` 宏进行配置。`examples/display/gui/lvgl_common_demo` 会自动检测并在可用时使用 TE 同步
+- `TE_SYNC` 模式要求面板提供 TE 信号并连接到 ESP GPIO。标准模式使用 `ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG`；如需让 LVGL 渲染与 TE 同步传输重叠，使用 `ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_HIGH_PERFORMANCE_CONFIG`。高性能模式需要 PSRAM 和额外的整帧内存；`examples/display/gui/common` 中兼容的接口默认启用该模式
 
 #### 内存估算
 
@@ -276,6 +294,21 @@ uint8_t num_fbs = esp_lv_adapter_get_required_frame_buffer_count(
 - 800×480 分辨率：≈ 750 KB
 - 三缓冲：≈ 2.2 MB
 - **结论**：通常需要 PSRAM 支持
+
+### 按需配置诊断
+
+显示注册成功后，可从任务上下文调用：
+
+```c
+ESP_ERROR_CHECK(esp_lv_adapter_dump_display_config(disp));
+```
+
+该函数自动获取适配器锁，按 INFO 日志级别输出 panel 配置尺寸、LVGL 逻辑尺寸、旋转、
+颜色位深、实际渲染模式、已绑定的 panel framebuffer，以及当前 LVGL draw buffer 的容量和
+内存位置。panel 的 `payload_bytes_each` 是像素数据大小，draw buffer 的 `capacity_bytes`
+是 LVGL 登记容量（v9 单色模式包含调色板），均不代表 heap 实占或显示链路总内存。
+v9 的 stride 是当前布局，可随局部刷新变化。异步 TE 的 staging 单独标记；panel 在睡眠解绑期间省略 buffer 明细。
+诊断仅在调用时输出，不创建任务，也不改变配置。
 
 ### 缓冲调优（默认与建议）
 
@@ -287,8 +320,18 @@ uint8_t num_fbs = esp_lv_adapter_get_required_frame_buffer_count(
 |---------|---------------------|------|
 | MIPI DSI | 50 | 中等条带高度 |
 | RGB | 50 | 中等条带高度 |
-| OTHER + PSRAM | `ver_res` (整屏高度) | 整屏高度分区，吞吐更高 |
+| OTHER + PSRAM | 逻辑整屏高度 | 整屏高度分区，吞吐更高 |
 | OTHER 无 PSRAM | 10 | 小条带以节省 RAM |
+
+#### 绘图缓冲区的内存位置
+
+RGB/MIPI DSI 的 `DOUBLE_PARTIAL` 和 `TRIPLE_PARTIAL` 始终使用**一个片内 SRAM LVGL 绘图缓冲区**，
+不受 `profile.use_psram` 影响。条带渲染后复制或旋转到面板帧缓冲区，
+后者的内存位置由 `esp_lcd` 初始化配置决定。
+
+绘图缓冲区包含 `buffer_height` 个逻辑行，宽度随旋转方向变化。LVGL v9 的行步长
+包含对齐填充。以逻辑宽度 480 像素的 RGB565 为例，无填充时 50 行占 48,000 字节。
+若 SRAM 分配失败，可减小 `buffer_height`。
 
 #### 调优建议
 
@@ -388,15 +431,17 @@ touch_cfg.multi_touch.pointers = 2;
 
 #### 旋钮/编码器
 
-需要启用 Kconfig 选项 `ESP_LV_ADAPTER_ENABLE_KNOB`。详见 `esp_lv_adapter_input.h`。
+需要启用 Kconfig 选项 `ESP_LVGL_ADAPTER_ENABLE_KNOB`。详见 `esp_lv_adapter_input.h`。
 
 #### 按键导航
 
-需要启用 Kconfig 选项 `ESP_LV_ADAPTER_ENABLE_BUTTON`。详见 `esp_lv_adapter_input.h`。
+需要启用 Kconfig 选项 `ESP_LVGL_ADAPTER_ENABLE_BUTTON`。详见 `esp_lv_adapter_input.h`。
 
 ### 文件系统桥接（可选）
 
-启用 `ESP_LV_ADAPTER_ENABLE_FS` 后，可将 `esp_mmap_assets` 生成的资源分区挂载为 LVGL 文件系统：
+使用原生 FatFs 时，在 `REQUIRES` 中加入 `fatfs`，开启 `CONFIG_LV_USE_FS_FATFS=y`，设置盘符（如 `CONFIG_LV_FS_FATFS_LETTER=65` 表示 A）并挂载卷。
+
+启用 `ESP_LVGL_ADAPTER_ENABLE_FS` 后，可将 `esp_mmap_assets` 生成的资源分区挂载为 LVGL 文件系统：
 
 ```c
 #include "esp_lv_fs.h"
@@ -428,7 +473,7 @@ lv_img_set_src(img, "A:my_image.png");
 
 ### 图片解码（可选）
 
-启用 `ESP_LV_ADAPTER_ENABLE_DECODER` 后，适配器会集成 `esp_lv_decoder`，支持直接使用 LVGL 图片控件加载各种格式的图片：
+启用 `ESP_LVGL_ADAPTER_ENABLE_DECODER` 后，适配器会集成 `esp_lv_decoder`，支持直接使用 LVGL 图片控件加载各种格式的图片：
 
 ```c
 // 使用 LVGL 图片控件加载图片
@@ -445,7 +490,7 @@ lv_img_set_src(img, "I:red_png.png");  // I: 为图片解码器的盘符
 
 ### FreeType 字体（可选）
 
-启用 `ESP_LV_ADAPTER_ENABLE_FREETYPE` 并在 LVGL 中开启 FreeType 后，可以从文件或内存加载矢量字体：
+启用 `ESP_LVGL_ADAPTER_ENABLE_FREETYPE` 并在 LVGL 中开启 FreeType 后，可以从文件或内存加载矢量字体：
 
 ```c
 #include "esp_lv_adapter.h"
@@ -483,7 +528,9 @@ lv_obj_set_style_text_font(label, font30, 0);
 
 #### FPS 统计
 
-需要启用 `ESP_LV_ADAPTER_ENABLE_FPS_STATS`。
+启用 `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS` 后，适配器统计软件 FPS。
+
+**CPU 一直显示 100%？** LVGL 9.6.1 使用非 SMP FreeRTOS 时，请在 menuconfig 中检查 `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y`。两个基准示例默认开启此项，统计系统整体 CPU 负载。
 
 ```c
 // 启用 FPS 统计
@@ -657,7 +704,7 @@ static void panel_wake_cb(void *user_data)
 
 **注意事项：**
 - 仅需要暂停 LVGL 并依赖 tickless 自动睡眠时，使用 `esp_lv_adapter_pause()` / `resume()`；如果还要删除并重建 LCD 硬件，请使用 `sleep_prepare()` / `sleep_recover()`
-- 暂停后内部 `LVGL tick` timer 会停止；在 `esp_timer_dump(stdout)` 中它可能仍可见，但应为停止状态（`Period = 0`、`Alarm = 0`）
+- LVGL v9 改用按需拉取式 `lv_tick_set_cb()`（`esp_timer_dump(stdout)` 中不再存在周期性 `LVGL tick` timer），并在暂停期间自动冻结 tick；LVGL v8 下内部 `LVGL tick` timer 仍会停止（`Period = 0`、`Alarm = 0`）
 - 不要将手动 `pause()` 与 `sleep_prepare()` 混用
 
 ---
@@ -668,13 +715,13 @@ static void panel_wake_cb(void *user_data)
 
 | 配置项 | 说明 |
 |-------|------|
-| `ESP_LV_ADAPTER_ENABLE_FS` | 启用文件系统桥接 (`esp_lv_fs`) |
-| `ESP_LV_ADAPTER_ENABLE_DECODER` | 启用图片解码 (`esp_lv_decoder`) |
-| `ESP_LV_ADAPTER_ENABLE_FREETYPE` | 启用 FreeType 矢量字体支持 |
-| `ESP_LV_ADAPTER_ENABLE_FPS_STATS` | 启用 FPS 统计功能 |
-| `ESP_LV_ADAPTER_ENABLE_BUTTON` | 启用按键导航输入 |
-| `ESP_LV_ADAPTER_ENABLE_KNOB` | 启用旋钮/编码器输入 |
-| `ESP_LV_ADAPTER_PARTIAL_AUX_IMG_CACHE` | 解决局部刷新下的重复解码问题，将图片缓存设置为最大 |
+| `ESP_LVGL_ADAPTER_ENABLE_FS` | 启用文件系统桥接 (`esp_lv_fs`) |
+| `ESP_LVGL_ADAPTER_ENABLE_DECODER` | 启用图片解码 (`esp_lv_decoder`) |
+| `ESP_LVGL_ADAPTER_ENABLE_FREETYPE` | 启用 FreeType 矢量字体支持 |
+| `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS` | 启用 FPS 统计功能 |
+| `ESP_LVGL_ADAPTER_ENABLE_BUTTON` | 启用按键导航输入 |
+| `ESP_LVGL_ADAPTER_ENABLE_KNOB` | 启用旋钮/编码器输入 |
+| `ESP_LVGL_ADAPTER_PARTIAL_AUX_IMG_CACHE` | 解决局部刷新下的重复解码问题，将图片缓存设置为最大 |
 
 **默认任务栈大小**：
 - LVGL 适配器任务栈：8KB
@@ -687,7 +734,7 @@ static void panel_wake_cb(void *user_data)
 
 | 接口类型 | 支持的防撕裂模式 |
 |---------|----------------|
-| RGB / MIPI DSI | `NONE`, `DOUBLE_FULL`, `TRIPLE_FULL`, `DOUBLE_DIRECT`, `TRIPLE_PARTIAL` |
+| RGB / MIPI DSI | `NONE`, `DOUBLE_FULL`, `TRIPLE_FULL`, `DOUBLE_DIRECT`, `DOUBLE_PARTIAL`, `TRIPLE_PARTIAL` |
 | OTHER (SPI/I2C/I80/QSPI) | `NONE`、`TE_SYNC` |
 
 ### 旋转限制
@@ -696,9 +743,8 @@ static void panel_wake_cb(void *user_data)
   - 在 `TEAR_AVOID_MODE_NONE` 下**不支持旋转**（任何非 0 旋转会被拒绝）
 
 - **OTHER (SPI/I2C/I80/QSPI)**：
-  - 适配器不对 90°/270° 进行旋转处理
-  - 如需旋转，请在 LCD 初始化阶段配置面板方向（交换 XY/镜像）
-  - 同时需要相应调整触摸坐标映射
+  - `NONE` 和同步 `TE_SYNC` 不执行适配器侧 90°/270° 旋转；需配置面板方向并同步调整触摸映射
+  - 高性能异步 `TE_SYNC` 执行适配器侧软件旋转；面板保持原生方向，触摸映射对应逻辑方向
 
 - **MONO (单色显示)**：
   - **完全支持旋转**（0°/90°/180°/270°）
@@ -711,11 +757,13 @@ static void panel_wake_cb(void *user_data)
 - **模式映射**：
   - `DOUBLE_FULL` / `TRIPLE_FULL` → FULL 渲染模式
   - `DOUBLE_DIRECT` → DIRECT 渲染模式
-  - 其余（含 `TRIPLE_PARTIAL`）→ PARTIAL 渲染模式
+  - `TE_SYNC`：同步模式 → FULL；异步高性能模式 → DIRECT
+  - 其余（含 `DOUBLE_PARTIAL`、`TRIPLE_PARTIAL`）→ PARTIAL 渲染模式
   
 - **LVGL 绘制缓冲数量**：
-  - `TRIPLE_PARTIAL`：1 块
-  - `TRIPLE_FULL` / `DOUBLE_*`：2 块
+  - `DOUBLE_PARTIAL` / `TRIPLE_PARTIAL`：1 块
+  - `DOUBLE_FULL` / `DOUBLE_DIRECT` / `TRIPLE_FULL`：2 块
+  - `TE_SYNC`：1 块 LVGL 绘制缓冲；异步高性能模式额外使用 1 块 adapter staging 缓冲
   - FULL/DIRECT 模式默认：2 块
   - 其他：1 块
   
@@ -725,11 +773,12 @@ static void panel_wake_cb(void *user_data)
 
 ### PPA/DMA2D 加速
 
-- 启用 PPA 加速时，建议设置 `LV_DRAW_SW_DRAW_UNIT_CNT == 1`
-- 旋转操作优先使用 PPA；否则使用 CPU 拷贝路径（带缓存局部性的块拷贝）
-- **效果与预期**：
-  - PPA 可显著降低 CPU 占用
-  - 通常不会带来明显的 FPS 提升
+| 绘制路径 | 屏幕配置 | sdkconfig |
+|---|---|---|
+| 适配器（LVGL v9） | `profile.enable_ppa_accel = true` | `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1`，关闭原生 PPA |
+| LVGL 9.6.1 原生（`esp_lv_decoder` ≥ 0.5.2） | `profile.enable_ppa_accel = false` | `CONFIG_LV_USE_PPA=y`，将 `CONFIG_LV_DRAW_BUF_ALIGN` 设为数据缓存行大小（如 128 字节） |
+
+适配器按屏幕加速符合条件的 RGB565/RGB888 绘制。绘制到画布时，将 `base.obj` 设为所属对象。不支持的操作回退到软件绘制。屏幕旋转独立选择是否使用 PPA。
 
 ---
 
@@ -768,43 +817,12 @@ esp_lv_adapter_deinit();
 
 ## 兼容性
 
-- **ESP-IDF**：>= 5.5
+- **ESP-IDF**：>= 5.5.5
 - **LVGL**：>= 8, < 10（支持 v8 和 v9）
 
-### ESP-IDF 补丁说明
+### ESP32-P4 PPA 旋转
 
-#### PPA 卡死问题修复（ESP32-P4）
-
-如果您在 ESP32-P4 上使用 `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` 模式并启用屏幕旋转时遇到画面卡死问题，需要应用以下补丁：
-
-**适用版本**：ESP-IDF `tags/v6.0` (commit `662a3be354759d9487bf4b1a629fadb766cb1800`)
-
-**补丁文件**：`0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch`
-
-**应用方法**：
-
-在 ESP-IDF 仓库根目录下执行：
-
-```bash
-cd $IDF_PATH
-git apply /path/to/esp_lvgl_adapter/0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch
-```
-
-**问题说明**：
-- 该补丁修复了 ESP32-P4 在 `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` 模式下使能旋转时，PPA 硬件加速导致画面卡死的问题
-- 仅影响同时满足以下条件的场景：
-  - 使用 ESP32-P4 芯片
-  - 使用 `TRIPLE_PARTIAL` 防撕裂模式
-  - 启用了屏幕旋转（90°/270°）
-- 其他配置组合或芯片不需要此补丁
-
-**验证补丁是否已应用**：
-
-检查 `components/esp_driver_ppa/src/ppa_srm.c` 文件中是否包含以下代码：
-
-```c
-ppa_ll_srm_bypass_mb_order(platform->hal.dev, true);
-```
+在 ESP32-P4 上使用 PPA 进行 90° 或 270° 屏幕旋转时，推荐使用 [ESP-IDF v6.1.1](https://github.com/espressif/esp-idf/releases/tag/v6.1.1) 或其他包含 SRM 旋转修复的版本。固定使用旧版本的项目可参阅 [补丁适用版本及用法](README.md#esp32-p4-ppa-rotation)。
 
 ---
 

@@ -74,26 +74,36 @@ static void as5600_test_deinit(void)
 
 static void as5600_test_get_angle(void)
 {
-    uint16_t raw;
-    float degrees;
+    uint16_t counts_raw;
+    uint16_t counts_proc;
+    float degrees_proc;
+    float radians_proc;
     as5600_magnet_status_t status;
     esp_err_t ret;
 
-    ret = as5600_get_angle_raw(as5600, &raw);
+    ret = as5600_get_angle_counts(as5600, AS5600_ANGLE_SOURCE_RAW, &counts_raw);
     if (ret != ESP_OK) {
         printf("AS5600 not connected or no ack\n");
         return;
     }
 
-    ret = as5600_get_angle_degrees(as5600, &degrees);
-    TEST_ASSERT_EQUAL(ESP_OK, ret);
-    ret = as5600_get_magnet_status(as5600, &status);
+    ret = as5600_get_angle_counts(as5600, AS5600_ANGLE_SOURCE_PROCESSED, &counts_proc);
     TEST_ASSERT_EQUAL(ESP_OK, ret);
 
+    ret = as5600_get_angle_degrees(as5600, AS5600_ANGLE_SOURCE_PROCESSED, &degrees_proc);
+    TEST_ASSERT_EQUAL(ESP_OK, ret);
+
+    ret = as5600_get_angle_radians(as5600, AS5600_ANGLE_SOURCE_PROCESSED, &radians_proc);
+    TEST_ASSERT_EQUAL(ESP_OK, ret);
+
+    ret = as5600_get_magnet_status(as5600, &status);
+    TEST_ASSERT_EQUAL(ESP_OK, ret);
     const char *status_str = ((unsigned)status < AS5600_MAGNET_STATUS_STR_COUNT)
                              ? s_as5600_magnet_status_str[status]
                              : "unknown";
-    printf("AS5600 raw: %u, degrees: %.2f, magnet status: %s\n", (unsigned)raw, (double)degrees, status_str);
+
+    printf("AS5600 raw counts: %u; processed counts: %u, degrees: %.2f, radians: %.4f, magnet status: %s\n",
+           (unsigned)counts_raw, (unsigned)counts_proc, (double)degrees_proc, (double)radians_proc, status_str);
 }
 
 static void as5600_test_zero_calibration(void)
@@ -112,7 +122,8 @@ static void as5600_test_zero_calibration(void)
     }
 
     float degrees_before;
-    ret = as5600_get_angle_degrees(as5600, &degrees_before);
+    float degrees_after;
+    ret = as5600_get_angle_degrees(as5600, AS5600_ANGLE_SOURCE_PROCESSED, &degrees_before);
     TEST_ASSERT_EQUAL(ESP_OK, ret);
     printf("AS5600 before ZPOS cal: degrees=%.2f\n", (double)degrees_before);
 
@@ -122,12 +133,11 @@ static void as5600_test_zero_calibration(void)
     /* Allow filtered ANGLE output to settle after ZPOS write */
     vTaskDelay(pdMS_TO_TICKS(20));
 
-    float degrees;
-    ret = as5600_get_angle_degrees(as5600, &degrees);
+    ret = as5600_get_angle_degrees(as5600, AS5600_ANGLE_SOURCE_PROCESSED, &degrees_after);
     TEST_ASSERT_EQUAL(ESP_OK, ret);
 
-    printf("AS5600 after ZPOS cal: degrees=%.2f (expect ~0 or ~360 wrap)\n", (double)degrees);
-    TEST_ASSERT_TRUE_MESSAGE(as5600_degrees_near_zero_or_wrap_360(degrees, AS5600_ZERO_CAL_TOL_DEG),
+    printf("AS5600 after ZPOS cal: degrees=%.2f (expect ~0 or ~360 wrap)\n", (double)degrees_after);
+    TEST_ASSERT_TRUE_MESSAGE(as5600_degrees_near_zero_or_wrap_360(degrees_after, AS5600_ZERO_CAL_TOL_DEG),
                              "angle after zero calibration should be near 0 deg (or near 360 if wrapped)");
 }
 

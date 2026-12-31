@@ -76,9 +76,13 @@ dependencies:
 
 ### Requirements
 
-- **ESP-IDF**: >= 5.5
+- **ESP-IDF**: >= 5.5.5
 - **LVGL**: 8.x or 9.x (auto-detected)
 - **Optional dependencies**: Required only if corresponding Kconfig options are enabled
+
+Local `components/lvgl` sources without version metadata are detected from standard
+headers. A non-empty `LVGL_VERSION` environment variable overrides detection;
+unrecognized source layouts warn and fall back to LVGL 9.
 
 ### Build and Run
 
@@ -229,12 +233,26 @@ Choose the configuration macro based on your display interface:
 | RGB | `ESP_LV_ADAPTER_DISPLAY_RGB_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT_RGB` |
 | SPI/I2C/I80/QSPI (with PSRAM) | `ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT` (i.e., `NONE`) |
 | SPI/I2C/I80/QSPI (without PSRAM) | `ESP_LV_ADAPTER_DISPLAY_SPI_WITHOUT_PSRAM_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT` (i.e., `NONE`) |
-| MONO (Monochrome) | `ESP_LV_ADAPTER_DISPLAY_PROFILE_MONO_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT` (i.e., `NONE`) |
+| MONO (Monochrome) | `ESP_LV_ADAPTER_DISPLAY_SPI_MONO_DEFAULT_CONFIG(...)` | `ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT` (i.e., `NONE`) |
 
 **Notes**:
-- Only MIPI DSI and RGB support tearing modes
-- SPI/I2C/I80/QSPI are collectively called "OTHER" interfaces in the adapter and support only `NONE` mode
+- MIPI DSI and RGB support framebuffer-based tearing modes
+- SPI/I2C/I80/QSPI are collectively called "OTHER" interfaces in the adapter and support `NONE` and GPIO-based `TE_SYNC`
 - MONO (Monochrome) interface supports I1 horizontal tiled (HTILED) and vertical tiled (VTILED) layouts, and **supports rotation**
+
+**RGB565 byte order (LVGL 9)**
+
+The adapter swaps RGB565 bytes by default on SPI, I2C, I80 and QSPI displays. Keep the default for an 8-bit I80 panel that expects the high byte first. If a 16-bit I80 panel accepts native RGB565 words, or the panel IO already swaps the bytes, set this before registering the display:
+
+```c
+disp_cfg.profile.disable_rgb565_swap = true;
+```
+
+Check the panel's byte order with red, green and blue bars. Bus width alone does not determine byte order. LVGL 8 still uses `LV_COLOR_16_SWAP`.
+
+When upgrading to 0.8.1, rebuild components that use the display profile. Use a default configuration macro or zero-initialize custom profiles before setting their fields.
+
+**No TE pin?** Use a non-TE configuration from the table above. Setting `gpio_num = -1` does not switch a TE configuration to `NONE`.
 
 #### Computing Frame Buffer Count
 
@@ -249,8 +267,8 @@ uint8_t num_fbs = esp_lv_adapter_get_required_frame_buffer_count(
 ```
 
 **Frame Buffer Count Rules**:
-- 90°/270° rotation or triple-buffer modes: **3** frame buffers
-- Double-buffer modes: **2** frame buffers
+- Non-zero rotation (except `DOUBLE_PARTIAL`) or triple-buffer modes: **3** frame buffers
+- Double-buffer modes without rotation, and `DOUBLE_PARTIAL`: **2** frame buffers
 - Single-buffer mode: **1** frame buffer
 
 #### Tearing Modes: Selector
@@ -261,16 +279,17 @@ Choose the appropriate tearing mode based on your use case:
 |-------------|----------|---------------|--------|---------------------|
 | `TRIPLE_PARTIAL` | 90°/270° rotation<br>High-res smooth UI | 3 | High | RGB / MIPI DSI |
 | `TRIPLE_FULL` | Full-screen/large-area updates<br>Plenty of RAM | 3 | High | RGB / MIPI DSI |
-| `DOUBLE_FULL` | Large-area updates<br>Tighter RAM | 2 | Medium | RGB / MIPI DSI |
-| `DOUBLE_DIRECT` | Small-area updates<br>Widget/UI deltas | 2 | Medium | RGB / MIPI DSI |
-| `TE_SYNC` | SPI/I2C/I80/QSPI interfaces<br>Panel provides TE signal, syncs with vertical blanking to eliminate tearing | 1 | Low | SPI / I2C / I80 / QSPI |
+| `DOUBLE_FULL` | Large-area updates<br>Tighter RAM | 2, or 3 with rotation | Medium / High | RGB / MIPI DSI |
+| `DOUBLE_DIRECT` | Small-area updates<br>Widget/UI deltas | 2, or 3 with rotation | Medium / High | RGB / MIPI DSI |
+| `TE_SYNC` | TE-synchronized SPI/I2C/I80/QSPI displays<br>Optional high-performance refresh | 1 or 2 | Low / Medium | SPI / I2C / I80 / QSPI |
 | `NONE` | Static UI<br>Ultra-low RAM | 1 | Low | All interfaces |
 
 **Important Limitations**:
 - RGB/MIPI DSI with `TEAR_AVOID_MODE_NONE` **forbids rotation** (any non-zero rotation is rejected)
-- OTHER (SPI/I2C/I80/QSPI) interfaces support `NONE` and `TE_SYNC` modes; for rotation, configure panel orientation (swap XY/mirror) during LCD initialization and adjust touch mapping accordingly
+- LVGL 9.0/9.1 reject FULL/DIRECT panel frame buffers when automatic stride alignment would add row padding; use LVGL 9.2 or later for these configurations
+- OTHER (SPI/I2C/I80/QSPI) interfaces support `NONE` and `TE_SYNC` modes; high-performance TE supports adapter rotation, while other configurations require panel orientation and matching touch mapping
 - MONO (Monochrome) interface **supports software rotation** (0°/90°/180°/270°) with pixel-level rotation handled by LVGL
-- `TE_SYNC` mode requires panel to provide TE output signal and connect TE pin to ESP GPIO; use `ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG` macro for configuration. The `examples/display/gui/lvgl_common_demo` automatically detects and uses TE synchronization if available
+- `TE_SYNC` mode requires a panel TE signal connected to an ESP GPIO. Use `ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG` for the standard mode, or `ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_HIGH_PERFORMANCE_CONFIG` to overlap LVGL rendering with TE-synchronized transfer. The high-performance mode requires PSRAM and additional full-frame memory; compatible interfaces in `examples/display/gui/common` enable it by default
 
 #### Memory Estimation
 
@@ -280,6 +299,23 @@ Full-frame buffer size ≈ `horizontal_res × vertical_res × bytes_per_pixel`
 - 800×480 resolution: ≈ 750 KB
 - Triple buffering: ≈ 2.2 MB
 - **Conclusion**: PSRAM is typically required
+
+### On-demand Configuration Diagnostics
+
+After registering a display, call from task context:
+
+```c
+ESP_ERROR_CHECK(esp_lv_adapter_dump_display_config(disp));
+```
+
+The function acquires the adapter lock and logs at INFO level: configured panel geometry,
+LVGL logical resolution, rotation, color depth, actual render mode, bound panel framebuffers,
+and current LVGL draw-buffer capacities and memory locations. Panel `payload_bytes_each`
+describes pixel data; draw-buffer `capacity_bytes` is the capacity registered with LVGL
+(including the palette for v9 monochrome). Neither is heap allocation size or total display
+memory usage. The v9 stride describes the current layout and may change after a partial refresh.
+Async TE staging is identified separately; buffer details are omitted while
+the panel is detached for sleep. The call creates no task and does not change configuration.
 
 ### Buffer Tuning (Defaults and Tips)
 
@@ -291,8 +327,19 @@ Default `buffer_height` for each interface (see `esp_lv_adapter_display.h`):
 |---------------|------------------------|-------------|
 | MIPI DSI | 50 | Medium stripe height |
 | RGB | 50 | Medium stripe height |
-| OTHER with PSRAM | `ver_res` (full height) | Full-height partial refresh, better throughput |
+| OTHER with PSRAM | Full logical height | Full-height partial refresh, better throughput |
 | OTHER without PSRAM | 10 | Small stripe to save RAM |
+
+#### Draw-buffer Memory Placement
+
+RGB/MIPI DSI `DOUBLE_PARTIAL` and `TRIPLE_PARTIAL` always use one LVGL draw buffer
+in **internal SRAM**, regardless of `profile.use_psram`. Rendered stripes are copied
+or rotated into panel frame buffers, whose placement is set during `esp_lcd`
+initialization.
+
+The buffer holds `buffer_height` logical rows. Its width follows the rotation,
+and LVGL v9 includes any row padding in the stride. For 480 logical pixels in RGB565
+without padding, 50 rows use 48,000 bytes. Reduce `buffer_height` if SRAM allocation fails.
 
 #### Tuning Tips
 
@@ -381,6 +428,10 @@ assert(touch != NULL);
 - `touch_handle`: Touch handle created via `esp_lcd_touch` API
 - Default scale factors: x = 1.0, y = 1.0
 
+Both default and custom touch reads retry `ESP_ERR_NOT_FINISHED` up to three times, including in IRQ mode.
+Failed recovery cancels the contact without a click and suppresses it until a valid release.
+Return `ESP_OK` with zero points for a valid release; other read errors release the touch.
+
 To enable independent multi-touch control for discrete widgets on LVGL v9:
 
 ```c
@@ -392,15 +443,17 @@ touch_cfg.multi_touch.pointers = 2;
 
 #### Encoder/Knob
 
-Requires Kconfig option `ESP_LV_ADAPTER_ENABLE_KNOB`. See `esp_lv_adapter_input.h` for `esp_lv_adapter_encoder_config_t`.
+Requires Kconfig option `ESP_LVGL_ADAPTER_ENABLE_KNOB`. See `esp_lv_adapter_input.h` for `esp_lv_adapter_encoder_config_t`.
 
 #### Navigation Buttons
 
-Requires Kconfig option `ESP_LV_ADAPTER_ENABLE_BUTTON`. Use `esp_lv_adapter_register_navigation_buttons()`.
+Requires Kconfig option `ESP_LVGL_ADAPTER_ENABLE_BUTTON`. Use `esp_lv_adapter_register_navigation_buttons()`.
 
 ### Filesystem Bridge (Optional)
 
-If `ESP_LV_ADAPTER_ENABLE_FS` is enabled, mount a memory-mapped asset partition as an LVGL drive. Indexing comes from `esp_mmap_assets`.
+Native FatFs requires `CONFIG_LV_USE_FS_FATFS=y`, a drive letter (e.g. `CONFIG_LV_FS_FATFS_LETTER=65` for A) and a mounted volume. Add `fatfs` to `REQUIRES`.
+
+If `ESP_LVGL_ADAPTER_ENABLE_FS` is enabled, mount a memory-mapped asset partition as an LVGL drive. Indexing comes from `esp_mmap_assets`.
 
 ```c
 #include "esp_lv_fs.h"
@@ -432,7 +485,7 @@ lv_img_set_src(img, "A:my_image.png");
 
 ### Image Decoding (Optional)
 
-Enable `ESP_LV_ADAPTER_ENABLE_DECODER` to integrate `esp_lv_decoder` with LVGL. Use LVGL image widgets as usual; load from the mounted drive:
+Enable `ESP_LVGL_ADAPTER_ENABLE_DECODER` to integrate `esp_lv_decoder` with LVGL. Use LVGL image widgets as usual; load from the mounted drive:
 
 ```c
 // Use LVGL image widget to load images
@@ -449,7 +502,7 @@ lv_img_set_src(img, "I:red_png.png");  // I: is the decoder drive letter
 
 ### FreeType Fonts (Optional)
 
-Enable `ESP_LV_ADAPTER_ENABLE_FREETYPE` and ensure LVGL FreeType is enabled. Then initialize fonts from file or memory:
+Enable `ESP_LVGL_ADAPTER_ENABLE_FREETYPE` and ensure LVGL FreeType is enabled. Then initialize fonts from file or memory:
 
 ```c
 #include "esp_lv_adapter.h" // FreeType APIs under this header
@@ -489,7 +542,9 @@ Enable `ESP_LVGL_ADAPTER_LVGL_THREAD_STACK_IN_PSRAM` only after validating PSRAM
 
 #### FPS Statistics
 
-Requires `ESP_LV_ADAPTER_ENABLE_FPS_STATS`.
+The adapter reports software FPS when `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS` is enabled.
+
+**CPU stuck at 100%?** For LVGL 9.6.1 on non-SMP FreeRTOS, check `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y` in menuconfig. Both benchmark examples enable it for system CPU usage.
 
 ```c
 // Enable FPS statistics
@@ -663,7 +718,7 @@ If tickless auto Light Sleep is enabled, `esp_lv_adapter_pause()` / `resume()` c
 
 **Notes:**
 - Use `pause()` / `resume()` for pause-only auto sleep flows; use `sleep_prepare()` / `sleep_recover()` when LCD hardware must be deleted and recreated
-- While paused, the internal `LVGL tick` timer is stopped; in `esp_timer_dump(stdout)` it may remain visible but should be disarmed (`Period = 0`, `Alarm = 0`)
+- On LVGL v9, ticks are read on demand via `lv_tick_set_cb()` (no periodic `LVGL tick` timer in `esp_timer_dump(stdout)`) and freeze automatically while paused; on LVGL v8, the internal `LVGL tick` timer is stopped (`Period = 0`, `Alarm = 0`)
 - Do not mix manual `pause()` with `sleep_prepare()`
 
 ---
@@ -674,13 +729,13 @@ Configure via `idf.py menuconfig`:
 
 | Option | Description |
 |--------|-------------|
-| `ESP_LV_ADAPTER_ENABLE_FS` | Enable filesystem bridge (`esp_lv_fs`) |
-| `ESP_LV_ADAPTER_ENABLE_DECODER` | Enable image decoder (`esp_lv_decoder`) |
-| `ESP_LV_ADAPTER_ENABLE_FREETYPE` | Enable FreeType vector font support |
-| `ESP_LV_ADAPTER_ENABLE_FPS_STATS` | Enable FPS monitoring APIs |
-| `ESP_LV_ADAPTER_ENABLE_BUTTON` | Enable navigation button input support |
-| `ESP_LV_ADAPTER_ENABLE_KNOB` | Enable rotary encoder input support |
-| `ESP_LV_ADAPTER_PARTIAL_AUX_IMG_CACHE` | Resolve repeated decoding issues in partial modes by setting image cache to max |
+| `ESP_LVGL_ADAPTER_ENABLE_FS` | Enable filesystem bridge (`esp_lv_fs`) |
+| `ESP_LVGL_ADAPTER_ENABLE_DECODER` | Enable image decoder (`esp_lv_decoder`) |
+| `ESP_LVGL_ADAPTER_ENABLE_FREETYPE` | Enable FreeType vector font support |
+| `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS` | Enable FPS monitoring APIs |
+| `ESP_LVGL_ADAPTER_ENABLE_BUTTON` | Enable navigation button input support |
+| `ESP_LVGL_ADAPTER_ENABLE_KNOB` | Enable rotary encoder input support |
+| `ESP_LVGL_ADAPTER_PARTIAL_AUX_IMG_CACHE` | Resolve repeated decoding issues in partial modes by setting image cache to max |
 
 **Default Task Stack Size**:
 - LVGL adapter task stack: 8KB
@@ -693,7 +748,7 @@ Configure via `idf.py menuconfig`:
 
 | Interface Type | Supported Tearing Modes |
 |---------------|------------------------|
-| RGB / MIPI DSI | `NONE`, `DOUBLE_FULL`, `TRIPLE_FULL`, `DOUBLE_DIRECT`, `TRIPLE_PARTIAL` |
+| RGB / MIPI DSI | `NONE`, `DOUBLE_FULL`, `TRIPLE_FULL`, `DOUBLE_DIRECT`, `DOUBLE_PARTIAL`, `TRIPLE_PARTIAL` |
 | OTHER (SPI/I2C/I80/QSPI) | `NONE`, `TE_SYNC` |
 
 ### Rotation Limitations
@@ -702,9 +757,8 @@ Configure via `idf.py menuconfig`:
   - `TEAR_AVOID_MODE_NONE` **forbids rotation** (any non-zero rotation is rejected)
 
 - **OTHER (SPI/I2C/I80/QSPI)**:
-  - Adapter does not apply 90°/270° rotation
-  - For rotation, configure panel orientation (swap XY/mirror) during LCD initialization
-  - Must also adjust touch coordinate mapping
+  - `NONE` and synchronous `TE_SYNC` do not apply adapter-side 90°/270° rotation; configure panel orientation and matching touch mapping
+  - High-performance asynchronous `TE_SYNC` applies adapter-side software rotation; keep the panel in native orientation and map touch coordinates to the logical orientation
 
 - **MONO (Monochrome)**:
   - **Fully supports rotation** (0°/90°/180°/270°)
@@ -717,11 +771,13 @@ Configure via `idf.py menuconfig`:
 - **Mode Mapping**:
   - `DOUBLE_FULL` / `TRIPLE_FULL` → FULL render mode
   - `DOUBLE_DIRECT` → DIRECT render mode
-  - Others (incl. `TRIPLE_PARTIAL`) → PARTIAL render mode
+  - `TE_SYNC`: synchronous mode → FULL; asynchronous high-performance mode → DIRECT
+  - Others (incl. `DOUBLE_PARTIAL`, `TRIPLE_PARTIAL`) → PARTIAL render mode
   
 - **LVGL Draw Buffer Count**:
-  - `TRIPLE_PARTIAL`: 1 buffer
-  - `TRIPLE_FULL` / `DOUBLE_*`: 2 buffers
+  - `DOUBLE_PARTIAL` / `TRIPLE_PARTIAL`: 1 buffer
+  - `DOUBLE_FULL` / `DOUBLE_DIRECT` / `TRIPLE_FULL`: 2 buffers
+  - `TE_SYNC`: 1 LVGL draw buffer; asynchronous high-performance mode adds 1 adapter staging buffer
   - FULL/DIRECT default: 2 buffers
   - Otherwise: 1 buffer
   
@@ -731,11 +787,12 @@ Configure via `idf.py menuconfig`:
 
 ### PPA/DMA2D Acceleration
 
-- With PPA acceleration, set `LV_DRAW_SW_DRAW_UNIT_CNT == 1` for best behavior
-- Rotation uses PPA when possible; otherwise CPU copy with cache-friendly blocks
-- **Effect**:
-  - PPA reduces CPU load
-  - Usually does not deliver noticeable FPS gains
+| Drawing path | Display profile | sdkconfig |
+|---|---|---|
+| Adapter (LVGL v9) | `profile.enable_ppa_accel = true` | `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1`, native PPA off |
+| Native LVGL 9.6.1 (`esp_lv_decoder` ≥ 0.5.2) | `profile.enable_ppa_accel = false` | `CONFIG_LV_USE_PPA=y`, set `CONFIG_LV_DRAW_BUF_ALIGN` to the data cache line size (e.g. 128 bytes) |
+
+The adapter accelerates eligible RGB565/RGB888 draws per display. For canvas drawing, set `base.obj` to the owning object. Unsupported operations use software. Rotation selects PPA independently.
 
 ---
 
@@ -774,42 +831,17 @@ esp_lv_adapter_deinit();
 
 ## Compatibility
 
-- **ESP-IDF**: >= 5.5
+- **ESP-IDF**: >= 5.5.5
 - **LVGL**: >= 8, < 10 (v8/v9 supported)
 
-### ESP-IDF Patches
+### ESP32-P4 PPA Rotation
 
-#### PPA Freeze Fix (ESP32-P4)
+For 90° or 270° display rotation using PPA on ESP32-P4, use [ESP-IDF v6.1.1](https://github.com/espressif/esp-idf/releases/tag/v6.1.1) or another release that includes the [SRM rotation fix](https://github.com/espressif/esp-idf/commit/469aa16c3502c6860dbc70511dcb2f922bc6c57d).
 
-If you encounter display freeze when using `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` mode with screen rotation enabled on ESP32-P4, you need to apply the following patch:
+For projects pinned to `v5.5.5`, `v5.5.6`, `v6.0` through `v6.0.3`, or `v6.1`, apply the [bundled patch](0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch) in the ESP-IDF checkout.
 
-**Target Version**: ESP-IDF `tags/v6.0` (commit `662a3be354759d9487bf4b1a629fadb766cb1800`)
-
-**Patch File**: `0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch`
-
-**How to Apply**:
-
-In your ESP-IDF repository root directory:
-
-```bash
-cd $IDF_PATH
-git apply /path/to/esp_lvgl_adapter/0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch
-```
-
-**Issue Description**:
-- This patch fixes a display freeze issue on ESP32-P4 when using `ESP_LV_ADAPTER_TEAR_AVOID_MODE_TRIPLE_PARTIAL` mode with rotation enabled, caused by PPA hardware acceleration
-- Only affects scenarios that meet ALL of the following conditions:
-  - Using ESP32-P4 chip
-  - Using `TRIPLE_PARTIAL` tear avoidance mode
-  - Screen rotation enabled (90°/270°)
-- Not required for other configuration combinations or chips
-
-**Verify Patch Applied**:
-
-Check if `components/esp_driver_ppa/src/ppa_srm.c` contains the following code:
-
-```c
-ppa_ll_srm_bypass_mb_order(platform->hal.dev, true);
+```sh
+git -C "$IDF_PATH" apply /path/to/0001-bugfix-ppa-Temporary-fix-for-the-PPA-hang-issue.patch
 ```
 
 ---

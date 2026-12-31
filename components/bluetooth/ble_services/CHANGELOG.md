@@ -1,3 +1,14 @@
+## v1.5.0~1 - 2026.10.15
+
+Documentation:
+- Correct BLE example links in README (no API or behavior changes).
+
+## v1.5.0 - 2026.07.28
+
+Features:
+- ESL: Support Electronic Shelf Label Service
+- ESL: Add deinit API for ESL Service
+
 ## v1.4.0 - 2026.04.17
 
 Features:

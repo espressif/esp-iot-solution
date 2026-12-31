@@ -32,6 +32,20 @@
   - ⚠️ **Streamable HTTP（MCP 2025-11-25）**: 当前已支持 POST；在未启用 SSE 时 GET 返回 405
   - ⚠️ **鉴权（resource server）**: OAuth resource-server 元数据端点尚未完整实现
 
+## 小智按请求 metadata 兼容
+
+保留现有 MCP `2025-11-25` 会话 API，同时支持小智 `2026-07-28` 的 **discovery 和 tools 子集**；本次没有把 HTTP transport 或所有 MCP 方法迁移到该版本。
+
+小智模式默认关闭。在启动专用小智 transport 前调用 `esp_mcp_set_xiaozhi_compatibility(mcp, true)`。`esp_xiaozhi` 在聊天期间启用该模式，停止或启动失败时恢复借用引擎原先的模式。需要同时提供通用 MCP 和小智 transport 时，分别使用独立引擎实例。通用参数转换、分页、resources、prompts 和 tasks 保留现有行为。
+
+通过 `esp_mcp_set_xiaozhi_server_identity()` 提供外部 Board 名称和固件版本，作为小智 serverInfo。引擎复制字符串，NULL 恢复应用 descriptor 默认值，不改变通用 serverInfo。
+
+`server/discover`、`tools/list`、`tools/call` 每次请求通过 `params._meta` 携带 `io.modelcontextprotocol/protocolVersion` 和 `io.modelcontextprotocol/clientCapabilities`。小智模式支持 `2026-07-28` 和 `2024-11-05`，两版都允许在 initialize 前调用工具、复用请求 ID。新版响应包含 `resultType: complete` 和 server metadata；discovery/list 响应有 60 秒 private TTL。小智请求不修改通用 initialize 状态或请求 ID 缓存。
+
+`esp_mcp_tool_create_with_context()` 提供借用的请求 metadata、session 和认证主体；回调结束后仍需使用的字段必须复制。`esp_mcp_tool_set_required_capabilities_json()` 声明客户端能力要求，`esp_mcp_tool_set_request_validator()` 校验扩展值，`esp_mcp_tool_set_user_only()` 控制列表可见性。以上配置及 `esp_mcp_set_extensions_json()` 应在处理请求前设置。HTTP 鉴权机制保持原样，metadata 不能作为身份认证。
+
+小智新版工具错误使用 `result.isError`，旧版使用 JSON-RPC `-32603`。旧版图片内容使用上游 JSON 字符串包装，新版使用直接字段。上述约定仅用于显式启用小智兼容模式的引擎，原有工具回调继续保留。
+
 ## 🌟 特性
 
 - **🚀 简洁 API**：直观的工具注册和管理接口
@@ -708,6 +722,22 @@ curl -X POST http://your-esp32-ip/mcp \
   - 通过 HTTP POST 发起出站 MCP 请求
   - 默认发送 `Accept: application/json, text/event-stream`
   - 默认发送 `MCP-Protocol-Version` 请求头
+
+### HTTP 服务端集成
+
+**拒绝含未读正文的请求。** 发送鉴权拒绝响应后，MCP 在 HTTPD 任务内尽力丢弃已到达的数据。最多尝试读取 256 次，每次最多 256 字节，总量不超过 `min(Content-Length, 64 KiB)`。随后请求处理函数返回错误，由 HTTPD 删除会话并跳过对剩余正文的读取。
+
+仅当 `httpd_config_t.open_fn` 和 `close_fn` 均未配置时，MCP 才选择默认 TCP 路径。另行设置会话收发回调时，请显式配置至少一个钩子，以选用自定义路径，避开默认 TCP 的 `shutdown(SHUT_WR)` 和原始 `recv()`。默认 TCP 的丢弃操作本身不投递事件。自定义接收回调必须遵守非阻塞模式，在暂无数据或 TLS 返回 `WANT_READ` 等重试状态时立即返回。避免在该回调中等待后续数据、锁、事件入队或对端确认。
+
+**自定义传输的关闭与送达。** MCP 保留写端和原会话发送回调。HTTPD 在释放会话上下文前调用 `close_fn`，此时 socket 可能已失效。仅在 socket 有效时按协议需要通过传输层的发送路径写出终止帧，例如 TLS `close_notify`。处理部分写入和发送失败，并在 socket 仍有效时关闭它。回调只直接清理自身的私有对象。已注册的用户及传输会话上下文由 HTTPD 通过已登记的释放函数清理。如需提前释放，将相应 setter（`httpd_sess_set_ctx()` 或 `httpd_sess_set_transport_ctx()`）的上下文参数设为 `NULL`，由 HTTPD 执行一次释放。回调返回后，异步任务不得继续使用这些会话状态。
+
+写入成功表示本地传输层已接受数据。请求数据仍未读完时，立即关闭可能触发 TCP 复位，导致已排队的响应截断或终止帧丢失。高时延或迟到的正文分段会增加这一风险。宿主测试中，自定义 TCP 传输在单向 0–10 ms 时延下完整交付了所测的中小正文请求的响应。64 KiB 和 65537 B 的自然突发在单向 10 ms 下出现响应截断和终止帧丢失。70 KB 和 200 KB 的自然突发在单向 2、5、10 ms 下也出现同样的情况。附加时延为 0 ms 时也偶有截断，或在收齐 JSON 响应后缺失终止帧，主要集中在最大几档的突发。如果集成要求在高时延链路上可靠交付大请求的终止帧，请在传输层提供交付机制，并在目标链路上验证。
+
+**HTTPD 与 HTTPS 事件队列。** 每个 HTTPD 实例使用单一任务处理会话。正常请求通过 `httpd_req_recv()` 读取正文时可投递 `HTTP_SERVER_EVENT_ON_DATA`。使用 ESP-IDF 的 `esp_https_server` 时，`httpd_ssl_recv()` 回调在正常读取和拒绝清理时都可投递 `HTTPS_SERVER_EVENT_ON_DATA`。HTTPD 生命周期事件也会投递到默认事件循环。启用事件时，单次投递默认等待队列空间最多 2000 ms。超时设为 `-1` 时可无限等待。队列满时，该任务的等待会延后其他连接的响应。队列持续饱和时，拒绝清理的等待可能随每次最多 256 字节的读取而累加。
+
+如果要求在事件队列满时其他会话仍可继续处理，请在同时提供两个开关的版本上关闭两类事件（`CONFIG_HTTPD_ENABLE_EVENTS` 和 `CONFIG_ESP_HTTPS_SERVER_EVENTS`），或将 `CONFIG_HTTPD_SERVER_EVENT_POST_TIMEOUT` 和 `CONFIG_ESP_HTTPS_SERVER_EVENT_POST_TIMEOUT` 都设为 `0`，并接受队列满时丢弃事件。TLS 运算、握手和应用回调仍可能耗时。
+
+**HEAD 鉴权拒绝。** 受保护路由使用原生 `httpd_resp_send(req, NULL, payload_len)`，线上正文为零字节，`Content-Length` 与同条件的 `GET` 一致。在 ESP-IDF v5.4.5、v5.5.6 和 v6.1 上，原生 `HTTP_SERVER_EVENT_SENT_DATA` 事件的 `data_len` 仍报告声明的表示长度。
 
 ### 自定义传输
 

@@ -3,55 +3,86 @@ GUI 优化解决方案
 
 :link_to_translation:`en:[English]`
 
+.. _ESP GSP:
+
+ESP-GSP
+-------
+
+ESP-GSP 是独立的嵌入式 UI 框架。编译器将场景描述和资源生成 Bundle，
+C API 用于连接控件、图片、动画与应用状态，并支持 ESP-IDF 显示接入
+与 PC 模拟器开发流程。
+
+组件链接：https://components.espressif.com/components/espressif/esp-gsp
+
+相关示例：
+
+- :example:`display/gui/gsp_showcase`
+
 .. _ESP LVGL Adapter:
 
 ESP LVGL Adapter
 -------------------------
 
-ESP LVGL Adapter 是专为 ESP32 全系列芯片设计的高性能 LVGL 适配层，针对屏幕撕裂与帧率进行了深度优化，并无缝集成了图片解码、FreeType 字体渲染和 Dummy Draw 等高级特性，为开发者提供真正的开箱即用体验。
+ESP LVGL Adapter 是面向 ESP-IDF 的统一 LVGL 适配层，兼容 LVGL v8/v9，提供显示注册、防撕裂、线程安全访问和输入设备接入等核心能力，帮助开发者快速构建高性能 GUI 应用。组件支持 RGB、MIPI DSI、SPI、QSPI、I2C、I80 及单色显示等多种显示类型，支持多屏管理，并提供多种防撕裂模式与 TE 同步机制，可根据接口类型、旋转角度和帧缓冲数量灵活平衡流畅度、内存占用与显示稳定性。在支持的芯片上，它还可结合 PPA/DMA2D 加速、立即刷新、区域对齐、FPS 统计和 Dummy Draw 等能力，进一步优化显示性能与调试体验。
+
+此外，ESP LVGL Adapter 还支持触摸、按键和旋钮等输入设备适配，提供多点触控独立控制、任务/中断唤醒通知，以及与 Tickless Light Sleep 配合的手动睡眠和 Auto Sleep 机制，可在保留 UI 状态的同时实现低功耗运行。通过 Kconfig 按需启用后，组件还能无缝集成文件系统桥接、图片解码和 FreeType 字体渲染，并针对 FreeType 栈占用、Flash 占用以及 Flash 加密场景下的 DMA 对齐约束做了适配与优化，为 ESP 平台上的 LVGL 应用提供更完整、更稳健的开箱即用支持。
 
 组件链接：https://components.espressif.com/components/espressif/esp_lvgl_adapter
 
 相关示例：
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_common_demo
+- :example:`display/gui/lvgl_common_demo`
+- :example:`display/gui/lvgl_dummy_draw`
+- :example:`display/gui/lvgl_decode_image`
+- :example:`display/gui/lvgl_freetype_font`
+- :example:`display/gui/lvgl_multi_screen`
+- :example:`display/gui/lvgl_mono_demo`
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_dummy_draw
+.. _ESP Display Present:
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_decode_image
+ESP Display Present
+-------------------------
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_freetype_font
+``esp_display_present`` 把渲染器像素送到 ``esp_lcd`` 面板。应用持有面板和
+Presenter，LVGL 9、GSP 或自绘 GUI 轮流独占生产。
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_multi_screen
+``esp_lv_present`` 只在已有 Presenter 上安装 LVGL 9 的 flush 路径。
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_mono_demo
+组件链接：
+
+- https://components.espressif.com/components/espressif/esp_display_present
+- https://components.espressif.com/components/espressif/esp_lv_present
+
+相关示例：
+
+- :example:`display/gui/lvgl_present_benchmark`
 
 .. _ESP LVGL EAF Player:
 
 ESP LVGL EAF Player
 -------------------------
 
-esp_lv_eaf_player 是一款专为 LVGL v8/v9 设计的轻量级高效 EAF 动画播放器。它可以将压缩动画序列无缝集成到 LVGL 项目中。EAF 格式支持多种压缩方法，包括 RLE、Huffman 编码和 JPEG 压缩，在保持高质量动画的同时最大限度地减少内存占用。
+``esp_lv_eaf_player`` 是支持传统 ``EAF/AAF`` 与新一代 ``EAF4`` 容器的动画编解码与播放组件，提供与 GUI 解耦的播放器核心接口（``esp_eaf_player.h``）以及可选的 LVGL v8/v9 控件适配层（``lv_eaf.h``）。支持 ``BGRA8888``、``RGB565``、``RGB565A8`` 像素格式，涵盖调色板 RLE/Huffman、JPEG、EAF Lossless（含 ``HSUB`` 与 ``TILE_SUB_PACKED``）、有界误差 EAF Bounded（4×4 BTC）、JPEG Delta 及可选 H.264 模式。
 
 特性：
 
-- 支持多种压缩方式：RLE、Huffman、JPEG
-- 针对嵌入式优化：内存占用小，解码效率高
-- LVGL 集成：与 LVGL 控件系统无缝集成
-- 动画控制：播放、暂停、重启和循环控制
+- 统一支持 ``EAF/AAF`` 与 ``EAF4`` 容器及脏矩形局部刷新
+- 支持多种压缩方式：RLE、Huffman、JPEG、EAF Lossless、EAF Bounded、JPEG Delta、H.264
+- GUI 无关核心接口 + LVGL v8/v9 控件无缝集成
+- 组件内置 Python CLI 转换、对齐打包与离线检查工具（``tools/eaf_cli.py``）
 
 适用场景：
 
-- 使用 LVGL v8/v9 需要播放高质量动画的用户
-- 需要在资源受限平台上实现高效动画播放
+- 使用 LVGL v8/v9 或自绘 GUI 播放带 Alpha 半透明特效或全屏动画
+- 在 ESP32、ESP32-S3、ESP32-P4、ESP32-S31 等平台上兼顾高压缩率与快速解码
 
-EAF 文件转换：可使用在线转换工具将 GIF 或其他动画格式转换为 EAF 格式：https://esp32-gif.espressif.com/
+EAF 文件转换：新一代 EAF4 / Lossless / Bounded / 批量打包可使用组件内置 ``tools/eaf_cli.py``，传统调色板 EAF 也可使用在线转换工具：https://esp32-gif.espressif.com/
 
 组件链接：https://components.espressif.com/components/espressif/esp_lv_eaf_player
 
 相关示例：
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_eaf_player
+- :example:`display/gui/lvgl_eaf_player`
 
 .. _Thorvg component:
 
@@ -109,7 +140,7 @@ esp_lv_lottie_player 是一款专为 LVGL v8/v9 设计的轻量级高效 Lottie 
 
 相关示例：
 
-- https://github.com/espressif/esp-iot-solution/tree/master/examples/display/gui/lvgl_lottie_player
+- :example:`display/gui/lvgl_lottie_player`
 
 .. _esp_emote_gfx:
 

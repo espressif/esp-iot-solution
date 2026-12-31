@@ -1,5 +1,30 @@
 # ChangeLog
 
+## 1.4.2 - 2026-11-11
+
+### Bug Fix:
+* FOC:
+    * Fix build error on ESP-IDF release/v6.1.
+
+## 1.4.1 - 2026-7-28
+
+### Enhancements:
+* FOC:
+    * Update ``espressif/arduino-foc`` dependency to v2.4.0 (SimpleFOC v2.4.0).
+    * Include ``HybridStepperMotor``, ``InlineCurrentSense`` and ``StepDirListener`` in the ``esp_simplefoc.h`` umbrella header.
+
+### Bug Fix:
+* FOC:
+    * Add missing ``StepperDriver2PWM``/``StepperDriver4PWM`` ``setPhaseState`` implementations.
+    * Fix ``_driverSyncLowSide`` return type to match the SimpleFOC hardware API (``void*``).
+
+## 1.4.0 - 2026-7-6
+
+### Enhancements:
+* FOC:
+    * Remove the component target whitelist.
+    * Guard MCPWM-only 6PWM and lowside current sense paths with SoC capability checks.
+
 ## 1.3.0 - 2026-5-17
 
 ### Enhancements:

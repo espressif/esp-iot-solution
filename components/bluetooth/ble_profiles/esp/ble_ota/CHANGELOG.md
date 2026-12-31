@@ -1,3 +1,13 @@
+## v0.1.18 - 2026.09.09
+
+Bugfix:
+- BLE-OTA: Limit Bluedroid RECV_FW characteristic to `ESP_GATT_MAX_ATTR_LEN`
+
+## v0.1.17 - 2026.08.25
+
+Bugfix:
+- BLE-OTA: Use espressif/cjson on ESP-IDF v6.0 and later; keep the built-in json component on older IDF versions.
+
 ## v0.1.16 - 2026.04.15
 
 Bugfix:

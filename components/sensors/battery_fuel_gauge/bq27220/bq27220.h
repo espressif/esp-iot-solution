@@ -1,11 +1,14 @@
 /*
- * SPDX-FileCopyrightText: 2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2025-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: CC0-1.0
  */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
+#include "bq27220_dm.h"
+#include "esp_assert.h"
 #include "esp_err.h"
 #include "i2c_bus.h"
 
@@ -113,9 +116,17 @@ typedef struct {
 } parameter_cedv_t;
 
 typedef struct {
+    bq27220_data_memory_name_t id;  /* Data Memory parameter ID from bq27220_dm.h */
+    int32_t value;                  /* Signed/unsigned value or raw 32-bit F4 bits (cast raw uint32_t F4 bits to int32_t in C++) */
+} bq27220_dm_param_t;
+
+typedef struct {
     i2c_bus_handle_t i2c_bus;  // I2C bus handle
     const gauging_config_t *cfg;  // Pointer to the gauging_config_t structure
     const parameter_cedv_t *cedv;  // Pointer to the CEDV structure
+    bool skip_profile_init;  // Skip profile verification and update during creation
+    const bq27220_dm_param_t *extra_dm_params;  // Optional extra Data Memory parameters to verify and write
+    size_t extra_dm_param_count;  // Number of entries in extra_dm_params
 } bq27220_config_t;
 
 typedef void *bq27220_handle_t;
@@ -128,6 +139,53 @@ typedef void *bq27220_handle_t;
  * @return bq27220_handle_t Handle to the BQ27220 device, or NULL if creation failed
  */
 bq27220_handle_t bq27220_create(const bq27220_config_t *config);
+
+/**
+ * @brief Verify the battery profile and write it only if the stored profile differs
+ *
+ * The learned full charge capacity is excluded from the comparison. If any other field differs, the profile is written and fully verified,
+ * which can take several seconds because the gauge must enter CONFIG UPDATE mode and reinitialize.
+ * The driver attempts to restore the sealed state before returning.
+ *
+ * @param bq_handle[in] Handle to the BQ27220 device
+ * @param cfg[in] Gauging configuration to write
+ * @param cedv[in] CEDV profile to write
+ *
+ * @return
+ *     - ESP_OK if successful
+ *     - ESP_ERR_INVALID_ARG if an argument is NULL
+ *     - ESP_ERR_TIMEOUT if a CONFIG UPDATE transition times out
+ *     - ESP_ERR_INVALID_STATE if profile verification fails
+ *     - ESP_FAIL if a security transition fails
+ */
+esp_err_t bq27220_update_profile(bq27220_handle_t bq_handle, const gauging_config_t *cfg, const parameter_cedv_t *cedv);
+
+/**
+ * @brief Verify the battery profile and optional extra Data Memory parameters, updating only on mismatch
+ *
+ * Behaves identically to bq27220_update_profile(), and additionally verifies and writes any entries in
+ * extra_dm_params during the same CONFIG UPDATE pass. Parameter addresses, byte widths, and type ranges are
+ * resolved automatically from the BQ_DM_* table. Consecutive entries with contiguous ascending addresses up to
+ * 32 bytes are coalesced into a single Data Memory block transfer. Entries must not duplicate or overlap each other
+ * or any base profile field.
+ *
+ * @param bq_handle[in] Handle to the BQ27220 device
+ * @param cfg[in] Gauging configuration to write
+ * @param cedv[in] CEDV profile to write
+ * @param extra_dm_params[in] Optional array of extra Data Memory parameters (may be NULL when count is 0)
+ * @param extra_dm_param_count[in] Number of entries in extra_dm_params
+ *
+ * @return
+ *     - ESP_OK if successful
+ *     - ESP_ERR_INVALID_ARG if an argument is invalid, or an extra_dm_params entry has an invalid ID,
+ *       out-of-range value, or overlaps another entry or base profile field
+ *     - ESP_ERR_TIMEOUT if a CONFIG UPDATE transition times out
+ *     - ESP_ERR_INVALID_STATE if profile verification fails
+ *     - ESP_FAIL if a security transition fails
+ */
+esp_err_t bq27220_update_profile_with_dm(bq27220_handle_t bq_handle, const gauging_config_t *cfg,
+                                         const parameter_cedv_t *cedv,
+                                         const bq27220_dm_param_t *extra_dm_params, size_t extra_dm_param_count);
 
 /**
  * @brief Delete a BQ27220 handle
@@ -161,6 +219,9 @@ uint16_t bq27220_get_hw_version(bq27220_handle_t bq_handle);
 /**
  * @brief Seal the BQ27220 device to prevent unauthorized access to configuration data
  *
+ * @note The SEALED subcommand is only sent when the gauge is not sealed, because sending it to a sealed gauge makes the
+ *       gauge reject unseal keys for several seconds.
+ *
  * @param bq_handle[in] Handle to the BQ27220 device
  *
  * @return
@@ -173,6 +234,10 @@ esp_err_t bq27220_seal(bq27220_handle_t bq_handle);
 /**
  * @brief Unseal the BQ27220 device to allow access to configuration data
  *
+ * @note Unseal keys are only sent when the gauge is sealed, because keys sent while unsealed block FULL ACCESS for several
+ *       seconds. The gauge rejects unseal keys for a few seconds after a battery profile update, so this function retries
+ *       for up to 8 s before returning ESP_FAIL.
+ *
  * @param bq_handle[in] Handle to the BQ27220 device
  *
  * @return
@@ -184,6 +249,10 @@ esp_err_t bq27220_unseal(bq27220_handle_t bq_handle);
 
 /**
  * @brief Set a 16-bit parameter in the BQ27220 device
+ *
+ * @note The caller must place the device in FULL ACCESS and confirm CFGUPDATE before calling this function.
+ *       This function only writes and commits the parameter. The caller is responsible for readback verification,
+ *       exiting CFGUPDATE, waiting for reinitialization, and restoring the required security state.
  *
  * @param bq_handle[in] Handle to the BQ27220 device
  * @param address[in] Parameter address

@@ -1,5 +1,66 @@
 # Changelog
 
+## v0.2.0
+
+### Added
+
+- Shared bootstrap/hello capabilities and font metadata, WebSocket framing v1/v2/v3, packet metadata callbacks, raw JSON/MCP send and receive APIs, and negotiated audio parameter queries.
+- Authenticated MQTT+UDP probes with strict PONG validation, retry/deadline scheduling, independent health queries, and IDF 5.5 Mbed TLS / IDF 6 PSA implementations.
+- Application adapters for board JSON, bootstrap identity, full response handling, and activation v1/v2 signing.
+- Queued MCP dispatch with connection isolation, request-scoped vision metadata, and compatibility with the 2026-07-28 discovery/tools subset in mcp-c-sdk 2.2.0.
+
+### Fixed
+
+- Fragment reassembly, MQTT keepalive and callback-safe enqueueing, hello validation and cancellation, and transport shutdown error handling.
+- Optional server hello session IDs and matching-session goodbye handling; borrowed MCP engines regain their original compatibility mode after stop or failed start.
+
+
+## v0.1.5
+
+### Added
+
+- **Optional vision endpoint storage**: Add `CONFIG_XIAOZHI_VISION_ENABLE`, enabled by default. Disabling it saves 1024 bytes per chat context; `esp_xiaozhi_chat_get_vision_explain()` returns `ESP_ERR_NOT_SUPPORTED`. Standalone camera and video APIs are unchanged.
+
+### Changed
+
+- **MCP dependency**: Require `mcp-c-sdk` `^2.1.0` for memory optimizations and session cleanup fixes.
+
+## v0.1.4
+
+### Fixed
+
+- **Board UUID**: Generate and save a UUID when the NVS `uuid` key is missing or empty. A missing key was treated as success with an empty default, so `Client-Id` and the MQTT client id third segment stayed empty. If the new UUID cannot be written or committed, return that error instead of publishing an unsaved value.
+- **MCP request ids**: On server hello, clear remembered JSON-RPC ids for the default MCP session without resetting initialize state. The cloud restarts those ids each dialogue.
+- **MCP error replies**: Send a JSON-RPC error payload when request handling fails, and release that buffer.
+
+## v0.1.3~1 - 2026-10-23
+
+### Bundled example updates
+
+- Update the bundled `examples/ai/xiaozhi_chat` example for ESP Board Manager v0.7.1 and `esp_codec_dev` v2.0.0-beta3.
+- Migrate touch and ADC audio configuration to current Board Manager APIs and generated board defaults; require ESP-IDF >=5.5.3 for the example.
+- No changes to the `esp_xiaozhi` component API or runtime behavior relative to v0.1.3.
+
+## v0.1.3
+
+### Fixed
+
+- **MCP session lifecycle**: Do not clear MCP manager session state on server hello, goodbye, or audio channel close. Clearing it dropped tool state that the server still uses for the same MCP session.
+- **MCP request context**: Handle inbound MCP with a NULL request context. Stamp the current audio `session_id` only on the reply.
+- **Vision explain endpoint**: Store `initialize.params.capabilities.vision` on the chat handle through `esp_xiaozhi_vision_t`, and copy it out with `esp_xiaozhi_chat_get_vision_explain()`. Each agent keeps its own endpoint.
+- **Vision endpoint refresh**: A re-initialize without a usable vision URL clears the previous endpoint. Oversized URLs or tokens are rejected with `ESP_ERR_INVALID_SIZE` instead of being truncated on save or copy-out.
+- **MCP message logging**: Log only the MCP method and payload length. The full payload is no longer printed because `initialize` carries the vision bearer token.
+
+## v0.1.2
+
+### Fixed
+
+- **MCP session lifecycle**: Clear MCP manager session state on server hello, goodbye, and audio channel close so MCP runtime state stays aligned with the audio session lifecycle.
+- **MCP request context**: Set and reset per-request MCP context with the current audio `session_id` while handling inbound MCP messages.
+- **MCP response logging**: Avoid warning logs when MCP request handling returns `ESP_OK` without a response payload.
+- **Board JSON heap field**: Export `minimum_free_heap_size` as a string in board JSON to avoid a type/format mismatch when serializing `esp_get_minimum_free_heap_size()`.
+- **MQTT endpoint parsing**: Added `esp_xiaozhi_mqtt_parse_endpoint()` to correctly parse broker URLs (`mqtt://`, `tcp://`, `mqtts://`, `ssl://`), optional ports, and bracketed IPv6 hosts; infer TCP vs SSL transport and attach the certificate bundle only for SSL connections.
+
 ## v0.1.1
 
 This release updates `esp_xiaozhi` for build compatibility with both **ESP-IDF 5.5** and **ESP-IDF 6.0+**, while keeping the existing WebSocket and MQTT+UDP Xiaozhi chat APIs compatible with v0.1.0.

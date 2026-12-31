@@ -2,6 +2,56 @@
 
 This directory contains unit tests for the MCP C SDK component.
 
+## 64-bit Linux handle regression
+
+With ESP-IDF 6.1 and its Linux target build dependencies installed, run the
+following from this directory:
+
+```sh
+idf.py --preview -C host set-target linux
+idf.py -C host build
+./host/build/mcp_handles_host_test.elf
+```
+
+The test uses a custom transport to exercise manager initialization, start,
+engine notifications, stop, and teardown on the host.
+
+## HTTP server auth short-circuit regression (Linux host)
+
+After Origin validation, authorization takes precedence over protocol and session
+checks on protected routes. A rejection ends request processing. HEAD returns
+the GET representation length with no body. For rejections with unread
+request data, the component discards immediately available data within a fixed
+budget and asks HTTPD to close the connection, skipping HTTPD's remaining-body
+purge. Custom transport callbacks and event queue operations can still block.
+
+With ESP-IDF 6.1 and its Linux target build dependencies installed, run the
+following from this directory to test the production HTTP server transport
+against both a fake HTTPD responder and real `esp_http_server` loopback TCP
+connections across bearer-only, bearer/scope, JWT claims, JWT signature
+verification, and auth-off profiles. The matrix also exercises runtime Bearer
+updates with a long Kconfig credential and with SSE disabled. The listener
+tests use stock HTTPD to exercise callback ownership, retry, and HTTPS
+challenge policy over loopback. The `listener_https` profile disables SSE and
+OAuth metadata. TLS handshakes require a separate ESP32-C3 run.
+
+```sh
+for cfg in bearer_no_scope bearer_scope jwt jwt_sig auth_off long_bearer sse_off listener_https; do
+  if [ "${cfg}" = "bearer_scope" ]; then
+    defaults="sdkconfig.defaults"
+  else
+    defaults="sdkconfig.defaults;sdkconfig.defaults.${cfg}"
+  fi
+  idf.py --preview -C host_http_auth -B "host_http_auth/build/${cfg}" \
+    -DSDKCONFIG="$(pwd)/host_http_auth/build/${cfg}/sdkconfig" \
+    -DSDKCONFIG_DEFAULTS="${defaults}" set-target linux
+  idf.py -C host_http_auth -B "host_http_auth/build/${cfg}" \
+    -DSDKCONFIG="$(pwd)/host_http_auth/build/${cfg}/sdkconfig" \
+    -DSDKCONFIG_DEFAULTS="${defaults}" build
+  "./host_http_auth/build/${cfg}/mcp_http_auth_host_test.elf"
+done
+```
+
 ## Test Coverage
 
 The test application covers all public APIs:

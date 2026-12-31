@@ -42,6 +42,9 @@ lv_display_t *display_manager_register(const esp_lv_adapter_display_config_t *cf
  */
 esp_err_t display_manager_unregister(lv_display_t *disp);
 
+/* Caller holds the adapter lock. */
+esp_err_t display_manager_dump_config(lv_display_t *disp);
+
 /**
  * @brief Set area rounding callback for display
  *
@@ -149,6 +152,11 @@ bool display_manager_notify_color_trans_done_from_isr(lv_display_t *disp);
 bool display_manager_notify_frame_done_from_isr(lv_display_t *disp);
 
 /**
+ * @brief Notify bridge that an LCD frame-buffer transfer completed from an ISR.
+ */
+bool display_manager_notify_frame_buf_complete_from_isr(lv_display_t *disp);
+
+/**
  * @brief Calculate number of panel frame buffers required
  *
  * @param tear_avoid_mode Tearing effect avoidance mode
@@ -180,6 +188,8 @@ struct esp_lv_adapter_display_node *display_manager_get_node(lv_display_t *disp)
  *      - ESP_ERR_INVALID_ARG: Invalid display handle
  */
 esp_err_t display_manager_wait_flush_done(lv_display_t *disp, int32_t timeout_ms);
+
+esp_err_t display_manager_wait_dummy_draw_done(lv_display_t *disp, int32_t timeout_ms);
 
 /**
  * @brief Refetch framebuffers from LCD panel and update all references

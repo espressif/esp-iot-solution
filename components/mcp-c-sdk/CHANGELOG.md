@@ -1,5 +1,70 @@
 # ChangeLog
 
+## Unreleased
+
+### Added
+
+- Add opt-in paired listener callbacks for the built-in MCP HTTP transport and an ESP32-C3 example using the ESP-IDF HTTPS server with JSON and preconfigured Bearer authentication.
+- Add per-instance runtime maintenance rotation for the built-in HTTP server's non-JWT Bearer token. Set and clear can change the credential only when no SDK SSE request is reserved, active, or still being handed back to HTTPD. While SSE is busy, a change returns `ESP_ERR_INVALID_STATE`, leaves the current credential, sessions, replay history and stream state intact, and must be retried by the application. Setting the same valid value or repeating a clear has no effect when the instance's lifecycle state permits the call. A successful change invalidates prior sessions and replay history. Clients using those sessions must initialize again. Already authorized ordinary requests may finish.
+
+### Fixed
+
+- Allow retrying the built-in HTTP server stop after a teardown failure. Keep the manager and engine binding intact if deinitialization fails.
+- Reject malformed runtime Bearer tokens for the built-in HTTP server before changing the credential or invalidating sessions and SSE replay history.
+
+## [v2.2.1]
+
+### Fixed
+
+- Synchronous and task-based `tools/call` requests now apply declared defaults to omitted optional parameters and validate required parameters even when the entire `arguments` object is omitted.
+- Prevent pointer truncation in MCP manager and transport handles on 64-bit Linux. Keep the `uint32_t` handle types on 32-bit targets for source and ABI compatibility.
+- Stop protected HTTP requests at authorization failure, before protocol negotiation, session changes or tool dispatch. Rejected HEAD requests send only headers with the same Content-Length as GET. The server closes rejected connections with unread request bodies after attempting to discard available data.
+
+## [v2.2.0]
+
+### Added
+
+- Xiaozhi 2026-07-28 request metadata for server/discover, tools/list and tools/call, independent of the legacy initialize lifecycle.
+- Tool request context callbacks and validators, required client capabilities, user-only list filtering, and string maxLength constraints.
+- Xiaozhi legacy JSON-RPC tool error compatibility within the explicit Xiaozhi mode.
+- Explicit per-engine Xiaozhi compatibility mode, disabled by default, with stateless legacy requests, upstream version advertisements, registration-order listing and legacy image wrapping.
+
+### Fixed
+
+- Xiaozhi argument defaults, modern strict integer validation, complete-response pagination budgets and long cursors are isolated from the generic SDK argument and pagination paths.
+- Exact safe-integer response IDs and bounded, strict JSON input parsing in Xiaozhi mode; generic response metadata, parsing and reinitialization behavior remain unchanged.
+
+
+## [v2.1.0]
+
+### Added
+
+- **Request ID cache size**: Add `CONFIG_MCP_RECENT_REQUEST_IDS_MAX` with a range of 1–64 and a default of 64. Smaller values reduce RAM use and the duplicate-detection window.
+
+### Changed
+
+- **Session and subscription memory**: Allocate named sessions and resource subscriptions on demand, and release their storage during cleanup. Existing capacity limits remain in effect.
+- **Response memory**: Transfer the JSON-RPC response buffer to the caller without making an additional copy. Release it with `esp_mcp_free_response()`, including error responses returned with a non-`ESP_OK` status.
+
+### Fixed
+
+- **Session cleanup synchronization**: Serialize cleanup with message handling and protect session state snapshots. Cleanup from a synchronous engine callback returns `ESP_ERR_INVALID_STATE`; defer it until message handling returns.
+- **HTTP session lock order**: Clear expired and deleted engine sessions after releasing the SSE mutex, avoiding a lock inversion with notification callbacks.
+- **Response allocator**: Free response buffers through `cJSON_free()` to respect custom cJSON allocation hooks.
+
+## [v2.0.2]
+
+### Fixed
+
+- **Request id reuse**: `initialize` is no longer rejected as a duplicate request id, so a repeated initialize can clear the remembered ids. Added `esp_mcp_clear_recent_request_ids()` / `esp_mcp_mgr_clear_recent_request_ids()` to drop only that cache. A NULL session id clears ids recorded when no session id was set, and leaves initialize state in place. Re-initialize clears only that session's request ids, resource subscriptions, and tasks.
+
+## [v2.0.1~1] - 2026-10-22
+
+### Bundled example updates
+
+- Enlarge the ESP32-C6 MCP Client example's factory partition to `0x140000`, so the built example fits the partition.
+- No changes to the MCP SDK component implementation or public API.
+
 ## [v2.0.1] - 2026-05-18
 
 This release keeps `mcp-c-sdk` build-compatible with **ESP-IDF 5.5** and **ESP-IDF 6.0.1+** while preserving the v2.0.0 Streamable HTTP, SSE, OAuth/JWT, and task-capable MCP behavior.

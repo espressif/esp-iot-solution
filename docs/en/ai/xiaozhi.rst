@@ -1,6 +1,6 @@
 Xiaozhi AI Chatbot
 ===================
-:link_to_translation:`en:[English]`
+:link_to_translation:`zh_CN:[中文]`
 
 ==================  =============
 Supported chips     ESP32-S3
@@ -56,6 +56,11 @@ Device information
 ~~~~~~~~~~~~~~~~~~
 
 .. include-build-file:: inc/esp_xiaozhi_info.inc
+
+Protocol capabilities and health
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. include-build-file:: inc/esp_xiaozhi_protocol.inc
 
 NVS operations
 ~~~~~~~~~~~~~~

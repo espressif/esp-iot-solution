@@ -1,8 +1,22 @@
+components/elf_loader/tests/idf_dlopen:
+  enable:
+    - if: IDF_TARGET == "esp32s3" and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5
+
+components/elf_loader/tests/idf_runtime:
+  enable:
+    # S3 boards run 5.5; P4 CI boards have 1.x silicon and require 5.4.
+    - if: IDF_TARGET == "esp32s3" and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5
+    - if: IDF_TARGET == "esp32p4" and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 4
+
+components/elf_loader/tests/idf_cpp_lifecycle:
+  enable:
+    - if: IDF_TARGET in ["esp32s3", "esp32p4"] and IDF_VERSION >= "5.4"
+
 components/audio/adc_mic/test_apps:
   enable:
     - if: SOC_ADC_DMA_SUPPORTED == 1
   disable:
-    - if: IDF_TARGET in ["esp32h2"] and (IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 0)
+    - if: IDF_TARGET == "esp32h2" and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 0
 
 components/audio/pwm_audio/test_apps:
   enable:
@@ -21,25 +35,21 @@ components/dali/test_apps:
 
 components/touch/touch_button/test_apps:
   enable:
-    - if: IDF_TARGET in ["esp32s2", "esp32s3", "esp32p4"]
-
-components/touch/touch_button_sensor/test_apps:
-  enable:
-    - if: SOC_TOUCH_SENSOR_SUPPORTED == 1
-  disable:
-    - if: (IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR < 5) and CONFIG_NAME == "p4rev3"
+    - if: IDF_TARGET in ["esp32s2", "esp32s3", "esp32p4"] and IDF_VERSION >= "5.5"
+    - if: IDF_TARGET in ["esp32h4", "esp32s31"] and (IDF_VERSION_MAJOR == 6 and IDF_VERSION_MINOR >= 1)
 
 components/touch/touch_proximity_sensor/test_apps:
   enable:
-    - if: IDF_TARGET in ["esp32s3"]
+    - if: IDF_TARGET in ["esp32s3"] and IDF_VERSION >= "5.5"
 
 components/touch/touch_slider_sensor/test_apps:
   enable:
-    - if: SOC_TOUCH_SENSOR_SUPPORTED == 1
+    - if: IDF_TARGET in ["esp32s2", "esp32s3", "esp32p4"] and IDF_VERSION >= "5.5"
+    - if: IDF_TARGET in ["esp32h4", "esp32s31"] and IDF_VERSION >= "6.1"
 
 components/usb/esp_msc_ota/test_apps:
   enable:
-    - if: IDF_TARGET in ["esp32s3"]
+    - if: SOC_USB_OTG_SUPPORTED == 1
 
 components/usb/iot_usbh_rndis/test_apps:
   enable:
@@ -51,7 +61,7 @@ components/usb/usb_stream/test_apps:
 
 components/usb/usb_stream/examples/usb_stream_lcd_display:
   enable:
-    - if: IDF_TARGET == "esp32s3" and (IDF_VERSION_MAJOR >= 5 and IDF_VERSION_MINOR >= 0)
+    - if: IDF_TARGET == "esp32s3" and IDF_VERSION_MAJOR >= 5 and IDF_VERSION_MINOR >= 0
 
 components/usb/usb_stream/examples/usb_stream_mic_spk:
   enable:
@@ -73,7 +83,7 @@ components/usb/iot_usbh_cdc/test_apps:
   enable:
     - if: SOC_USB_OTG_SUPPORTED == 1
   disable:
-    - if: (IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR < 5) and CONFIG_NAME == "p4rev3"
+    - if: IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR < 5 and CONFIG_NAME == "p4rev3"
 
 components/usb/iot_usbh_modem/test_apps:
   enable:
@@ -87,9 +97,21 @@ components/i2c_bus/test_apps:
   enable:
     - if: IDF_TARGET in ["esp32","esp32s2","esp32s3","esp32c3","esp32c6"]
 
-components/ir/ir_learn/test_apps:
+components/imu_gesture/test_apps:
   enable:
     - if: INCLUDE_DEFAULT == 1
+
+components/imu_gesture/test_apps/inference:
+  enable:
+    - if: INCLUDE_DEFAULT == 1 and IDF_VERSION >= "5.3"
+
+components/imu_quaternion/test_apps:
+  enable:
+    - if: INCLUDE_DEFAULT == 1
+
+components/ir/ir_learn/test_apps:
+  enable:
+    - if: IDF_TARGET in ["esp32s3"]
 
 components/knob/test_apps:
   enable:
@@ -121,7 +143,7 @@ components/motor/esp_sensorless_bldc_control/test_apps/bldc_test_step_by_step:
 
 components/motor/esp_simplefoc/test_apps:
   enable:
-    - if: IDF_TARGET in ["esp32","esp32s2","esp32s3","esp32c3","esp32c6"]
+    - if: IDF_TARGET in ["esp32","esp32s2","esp32s3","esp32c3","esp32c6","esp32p4"]
 
 components/openai/test_apps:
   enable:
@@ -132,6 +154,14 @@ components/sensors/adc/mcp3201:
     - if: IDF_TARGET in ["esp32s3"]
 
 components/sensors/gas/bme690/test_apps:
+  enable:
+    - if: INCLUDE_DEFAULT == 1
+
+components/sensors/magnetometer/bmm150/test_apps:
+  enable:
+    - if: INCLUDE_DEFAULT == 1
+
+components/sensors/magnetometer/bmm350/test_apps:
   enable:
     - if: INCLUDE_DEFAULT == 1
 
@@ -239,11 +269,19 @@ components/display/lcd/esp_lcd_usb_display/test_apps:
   enable:
     - if: IDF_TARGET in ["esp32p4"]
 
+components/display/lcd_touch/esp_lcd_touch_cst9220/test_apps:
+  enable:
+    - if: INCLUDE_DEFAULT == 1
+
 components/display/lcd_touch/esp_lcd_touch_ft6336u/test_apps:
   enable:
     - if: INCLUDE_DEFAULT == 1
 
 components/display/lcd_touch/esp_lcd_touch_ili2118/test_apps:
+  enable:
+    - if: INCLUDE_DEFAULT == 1
+
+components/display/lcd_touch/esp_lcd_touch_mux/test_apps:
   enable:
     - if: INCLUDE_DEFAULT == 1
 
@@ -259,24 +297,40 @@ components/display/lcd_touch/esp_lcd_touch_st77926/test_apps:
   enable:
     - if: INCLUDE_DEFAULT == 1
 
+components/display/tools/esp_display_present/test_apps/smoke:
+  enable:
+    - if: IDF_TARGET in ["esp32s3", "esp32c3", "esp32p4"] and IDF_VERSION_MAJOR == 6
+
+components/display/tools/esp_lv_present/test_apps:
+  enable:
+    - if: IDF_TARGET in ["esp32s3", "esp32c3", "esp32p4"] and IDF_VERSION_MAJOR == 6
+
 components/display/tools/esp_lv_decoder/test_apps:
   enable:
     - if: IDF_TARGET in ["esp32s3","esp32c3", "esp32p4"] and IDF_VERSION_MAJOR == 6
-    - if: IDF_TARGET in ["esp32s3","esp32c3", "esp32p4"] and (IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR >=3)
+    - if: IDF_TARGET in ["esp32s3","esp32c3", "esp32p4"] and (IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR >= 3)
   disable:
-    - if: (IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR < 5) and CONFIG_NAME == "p4rev3"
+    - if: IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR < 5 and CONFIG_NAME == "p4rev3"
 
 components/display/tools/esp_lvgl_adapter/test_apps:
   enable:
-    - if: IDF_TARGET in ["esp32s3", "esp32p4", "esp32c3"] and ((IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5) or IDF_VERSION_MAJOR == 6)
+    - if: IDF_TARGET in ["esp32s3", "esp32p4", "esp32c3"] and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5
+    - if: IDF_TARGET in ["esp32s3", "esp32p4", "esp32c3"] and IDF_VERSION_MAJOR == 6
+
+components/display/tools/esp_lv_eaf_player/test_apps:
+  enable:
+    - if: IDF_TARGET in ["esp32s3", "esp32p4", "esp32c3"] and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5
+    - if: IDF_TARGET in ["esp32s3", "esp32p4", "esp32s31", "esp32c3"] and IDF_VERSION_MAJOR == 6
 
 components/display/tools/esp_lvgl_adapter/benchmark:
   enable:
-    - if: IDF_TARGET in ["esp32s3", "esp32p4", "esp32c2", "esp32c3", "esp32c5", "esp32c6"] and ((IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5) or IDF_VERSION_MAJOR == 6)
+    - if: IDF_TARGET in ["esp32s3", "esp32p4", "esp32c2", "esp32c3", "esp32c5", "esp32c6"] and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR == 5
+    - if: IDF_TARGET in ["esp32s3", "esp32p4", "esp32c2", "esp32c3", "esp32c5", "esp32c6"] and IDF_VERSION_MAJOR == 6
 
 components/expander/io_expander/mcp23017/test_apps:
   enable:
-    - if: INCLUDE_DEFAULT == 1
+    - if: INCLUDE_DEFAULT == 1 and IDF_VERSION_MAJOR >= 6
+    - if: INCLUDE_DEFAULT == 1 and IDF_VERSION_MAJOR == 5 and IDF_VERSION_MINOR >= 2
 
 components/keyboard_button/test_apps:
   enable:
@@ -317,3 +371,27 @@ components/mcp-c-sdk/test_apps:
 components/esp_xiaozhi/test_apps:
   enable:
     - if: INCLUDE_DEFAULT == 1
+
+components/storage/ramfs/test_apps:
+  enable:
+    - if: INCLUDE_DEFAULT == 1
+
+components/esp_gmp/test:
+  enable:
+    - if: SOC_BLE_SUPPORTED == 1 and IDF_VERSION_MAJOR >= 5
+
+components/protocomm_ext/test_apps:
+  enable:
+    - if: IDF_TARGET in ["esp32","esp32s3","esp32c2","esp32c3","esp32c5","esp32c6","esp32c61","esp32p4"] and IDF_VERSION >= "5.3"
+
+components/network_provisioner/test_apps:
+  enable:
+    - if: IDF_TARGET in ["esp32","esp32s3","esp32c2","esp32c3","esp32c5","esp32c6","esp32c61","esp32p4"] and IDF_VERSION >= "5.3"
+
+examples/display/gui/gsp_showcase:
+  enable:
+    - if: IDF_TARGET in ["esp32p4", "esp32s3", "esp32s31", "esp32c3"]
+
+components/esp_local_controller/test_apps:
+  enable:
+    - if: IDF_TARGET in ["esp32","esp32s3","esp32c2","esp32c3","esp32c5","esp32c6","esp32c61","esp32p4"] and IDF_VERSION >= "5.3"

@@ -83,19 +83,40 @@ typedef enum {
 #define ESP_LV_ADAPTER_TE_WINDOW_MARGIN_PERCENT       5  /*!< Extra window percentage used when expanding TE timing */
 #define ESP_LV_ADAPTER_TE_DATA_LINES_DEFAULT          1  /*!< Default data lines when TE config omits it */
 #define ESP_LV_ADAPTER_TE_BITS_PER_PIXEL_DEFAULT     16  /*!< Default bits-per-pixel when TE config omits it */
+#define ESP_LV_ADAPTER_TE_BOUNCE_BUFFER_ROWS_DEFAULT 16  /*!< Default async TE bounce buffer height */
+
+/**
+ * @brief TE rendering and transfer pipeline
+ */
+typedef enum {
+    ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL = 0, /*!< Wait for TE and transfer a full LVGL frame synchronously */
+    ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL,    /*!< Merge dirty rendering into a staging frame and transfer it fully after TE */
+} esp_lv_adapter_te_pipeline_t;
 
 /**
  * @brief TE (Tearing Effect) synchronization configuration
  *
  * This structure configures GPIO-based TE synchronization for SPI/I2C/I80 panels.
- * TE sync uses ISR + semaphore mechanism (no dedicated task required).
+ * The synchronous pipeline uses an ISR and semaphore. The asynchronous pipeline
+ * also creates a worker task and uses a full-screen staging buffer. ASYNC_FULL
+ * is the recommended high-performance mode: LVGL rendering may continue while
+ * the worker transfers a coherent frame after TE.
  *
- * @note Set gpio_num to -1 to disable TE synchronization
+ * @note TE_SYNC requires a valid GPIO. For panels without TE, use a non-TE display configuration.
  * @note Set time_tvdl_ms/time_tvdh_ms to 0 to use defaults
  * @note Set refresh_window_percent to 0 to use default (66%)
+ * @note Disabling bounce_buffer_enabled submits the complete staging frame in one
+ *       panel draw call. SPI panel IO splits it according to the bus transaction
+ *       limit, keeping CS active between internal segments and notifying completion
+ *       after the final segment. Configure the SPI bus max_transfer_sz and panel IO
+ *       trans_queue_depth to bound segment size and allow queued transfers.
+ *       PSRAM DMA support depends on the target and panel IO configuration; the
+ *       driver may allocate temporary DMA buffers when direct transfer is unavailable.
+ *       Custom panel drivers must notify completion only after the entire draw call.
+ *       Draw errors drain the configured panel IO; custom drivers must use that IO.
  */
 typedef struct {
-    int gpio_num;                   /*!< TE GPIO number (-1 to disable) */
+    int gpio_num;                   /*!< TE GPIO number (-1 when TE is not used) */
     uint32_t time_tvdl_ms;          /*!< Panel refresh window (Tvdl), 0 for default (13ms) */
     uint32_t time_tvdh_ms;          /*!< Panel idle window (Tvdh), 0 for default (1ms) */
     uint32_t bus_freq_hz;           /*!< LCD bus frequency (Hz) for auto-calculation */
@@ -103,6 +124,9 @@ typedef struct {
     uint8_t bits_per_pixel;         /*!< Bits per pixel for auto-calculation */
     gpio_int_type_t intr_type;      /*!< TE interrupt edge (GPIO_INTR_DISABLE for auto-detect) */
     uint8_t refresh_window_percent; /*!< TE period percentage for transmission, 0 for default (66%) */
+    esp_lv_adapter_te_pipeline_t pipeline; /*!< TE rendering and transfer pipeline */
+    bool bounce_buffer_enabled;     /*!< Use adapter-owned async TE bounce buffers; false submits the staging frame in one draw */
+    uint16_t bounce_buffer_rows;    /*!< Bounce buffer height, 0 for default */
 } esp_lv_adapter_te_sync_config_t;
 
 /**
@@ -121,11 +145,14 @@ typedef struct {
     esp_lv_adapter_rotation_t rotation;           /*!< Display rotation angle */
     uint16_t hor_res;                       /*!< Horizontal resolution in pixels */
     uint16_t ver_res;                       /*!< Vertical resolution in pixels */
-    uint16_t buffer_height;                 /*!< Draw buffer height in pixels */
-    bool use_psram;                         /*!< Use PSRAM for buffers if available */
-    bool enable_ppa_accel;                  /*!< Enable PPA hardware acceleration */
+    uint16_t buffer_height;                 /*!< Draw buffer height in logical rows */
+    bool use_psram;                         /*!< Use PSRAM for adapter draw/conversion buffers where applicable.
+                                               RGB/MIPI DOUBLE_PARTIAL/TRIPLE_PARTIAL draw buffers always use internal SRAM.
+                                               Panel frame buffers and TE bounce buffers are not controlled by this flag. */
+    bool enable_ppa_accel;                  /*!< Enable PPA drawing for this display; rotation is independent */
     bool require_double_buffer;             /*!< Require double buffering */
     esp_lv_adapter_mono_layout_t mono_layout;      /*!< Monochrome layout selection */
+    bool disable_rgb565_swap;              /*!< LVGL 9 OTHER panels: send RGB565 in native byte order instead of swapping bytes */
 } esp_lv_adapter_display_profile_t;
 
 /**
@@ -150,7 +177,8 @@ typedef struct {
     .use_psram             = false,                                                       \
     .enable_ppa_accel      = false,                                                       \
     .require_double_buffer = false,                                                       \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                             \
+    .disable_rgb565_swap   = false
 
 /* RGB interface default configuration */
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_RGB_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation)  \
@@ -160,25 +188,29 @@ typedef struct {
     .use_psram             = false,                                                       \
     .enable_ppa_accel      = false,                                                       \
     .require_double_buffer = false,                                                       \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                             \
+    .disable_rgb565_swap   = false
 
 /* SPI/I2C and other interfaces default configuration with PSRAM*/
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_BASE_CONFIG(_hor_res, _ver_res, _rotation)     \
     .interface             = ESP_LV_ADAPTER_PANEL_IF_OTHER,                                          \
     ESP_LV_ADAPTER_DISPLAY_PROFILE_BASE_CONFIG(_hor_res, _ver_res, _rotation)                        \
-    .buffer_height         = _ver_res,                                                               \
+    .buffer_height         = ((_rotation) == ESP_LV_ADAPTER_ROTATE_90 ||                              \
+                              (_rotation) == ESP_LV_ADAPTER_ROTATE_270) ? (_hor_res) : (_ver_res),    \
     .use_psram             = true,                                                                   \
     .enable_ppa_accel      = false
 
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation)    \
     ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_BASE_CONFIG(_hor_res, _ver_res, _rotation),          \
     .require_double_buffer = true,                                                                     \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                                          \
+    .disable_rgb565_swap   = false
 
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation) \
     ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_BASE_CONFIG(_hor_res, _ver_res, _rotation),          \
     .require_double_buffer = false,                                                                    \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                                          \
+    .disable_rgb565_swap   = false
 
 /* SPI/I2C and other interfaces default configuration without PSRAM*/
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITHOUT_PSRAM_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation) \
@@ -188,7 +220,8 @@ typedef struct {
     .use_psram             = false,                                                                    \
     .enable_ppa_accel      = false,                                                                    \
     .require_double_buffer = false,                                                                    \
-    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE
+    .mono_layout           = ESP_LV_ADAPTER_MONO_LAYOUT_NONE,                                          \
+    .disable_rgb565_swap   = false
 
 #define ESP_LV_ADAPTER_DISPLAY_PROFILE_MONO_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation, _mono_layout) \
     .interface             = ESP_LV_ADAPTER_PANEL_IF_OTHER,                                            \
@@ -197,7 +230,8 @@ typedef struct {
     .use_psram             = false,                                                                    \
     .enable_ppa_accel      = false,                                                                    \
     .require_double_buffer = false,                                                                    \
-    .mono_layout           = (_mono_layout)
+    .mono_layout           = (_mono_layout),                                                           \
+    .disable_rgb565_swap   = false
 
 /**
  * @brief Display configuration structure
@@ -251,12 +285,7 @@ typedef struct {
                                   ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT,                                                            \
                                   ESP_LV_ADAPTER_TE_SYNC_DISABLED())
 
-/**
- * @brief SPI with PSRAM and TE synchronization default configuration
- *
- * Simplified macro that creates a complete display configuration with TE sync enabled
- */
-#define ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG(_panel, _panel_io, _hor_res, _ver_res, _rotation, _te_gpio, _bus_freq, _data_lines, _bpp) \
+#define ESP_LV_ADAPTER_PRIVATE_DISPLAY_SPI_WITH_PSRAM_TE_CONFIG(_panel, _panel_io, _hor_res, _ver_res, _rotation, _te_gpio, _bus_freq, _data_lines, _bpp, _pipeline) \
     ESP_LV_ADAPTER_DISPLAY_CONFIG(_panel, _panel_io,                                                                             \
                                   ESP_LV_ADAPTER_DISPLAY_PROFILE_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG(_hor_res, _ver_res, _rotation),\
                                   ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC,                                                        \
@@ -269,7 +298,27 @@ typedef struct {
                                       .bits_per_pixel = (_bpp),                                                                  \
                                       .intr_type = GPIO_INTR_DISABLE,                                                            \
                                       .refresh_window_percent = ESP_LV_ADAPTER_TE_WINDOW_PERCENT_DEFAULT,                        \
+                                      .pipeline = (_pipeline),                                                                  \
+                                      .bounce_buffer_enabled = ((_pipeline) == ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL),           \
+                                      .bounce_buffer_rows = ((_pipeline) == ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL ?              \
+                                                             ESP_LV_ADAPTER_TE_BOUNCE_BUFFER_ROWS_DEFAULT : 0),                  \
                                   }))
+
+/**
+ * @brief SPI with PSRAM and synchronous full-frame TE configuration
+ */
+#define ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_DEFAULT_CONFIG(_panel, _panel_io, _hor_res, _ver_res, _rotation, _te_gpio, _bus_freq, _data_lines, _bpp) \
+    ESP_LV_ADAPTER_PRIVATE_DISPLAY_SPI_WITH_PSRAM_TE_CONFIG(_panel, _panel_io, _hor_res, _ver_res, _rotation, _te_gpio, _bus_freq, _data_lines, _bpp, ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL)
+
+/**
+ * @brief Recommended high-performance SPI/QSPI TE configuration
+ *
+ * Keeps the default configuration backward compatible while enabling an
+ * asynchronous coherent-frame pipeline for applications that explicitly opt in.
+ * Rotation is applied by the adapter; keep the panel in its native orientation.
+ */
+#define ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_TE_HIGH_PERFORMANCE_CONFIG(_panel, _panel_io, _hor_res, _ver_res, _rotation, _te_gpio, _bus_freq, _data_lines, _bpp) \
+    ESP_LV_ADAPTER_PRIVATE_DISPLAY_SPI_WITH_PSRAM_TE_CONFIG(_panel, _panel_io, _hor_res, _ver_res, _rotation, _te_gpio, _bus_freq, _data_lines, _bpp, ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL)
 
 /**
  * @brief Calculate required frame buffer count based on rotation and tearing mode
@@ -280,10 +329,11 @@ typedef struct {
  * frame buffers before registering the display.
  *
  * Buffer count logic:
- * - Rotation 90° or 270°: Always requires 3 buffers (for rotation processing)
+ * - TE_SYNC: Returns 1; panel frame buffers are not used
+ * - Any non-zero rotation except DOUBLE_PARTIAL: Requires 3 buffers
  * - Triple buffering modes: Requires 3 buffers
- * - Double buffering modes: Requires 2 buffers
- * - Single buffer mode (TEAR_AVOID_MODE_NONE): Returns 1 (minimum required by RGB/MIPI DSI hardware)
+ * - Double buffering modes without rotation, and DOUBLE_PARTIAL: Require 2 buffers
+ * - Unrotated TEAR_AVOID_MODE_NONE: Returns 1 (minimum required by RGB/MIPI DSI hardware)
  *
  * @param[in] tear_avoid_mode Tearing effect avoidance mode
  * @param[in] rotation Display rotation angle
@@ -327,6 +377,20 @@ lv_display_t *esp_lv_adapter_register_display(const esp_lv_adapter_display_confi
  *      - ESP_ERR_NOT_FOUND: Display not found in registered list
  */
 esp_err_t esp_lv_adapter_unregister_display(lv_display_t *disp);
+
+/**
+ * @brief Log the current display configuration at INFO level
+ *
+ * Reports panel geometry, logical resolution, render mode, bound panel buffers
+ * and current LVGL draw-buffer capacities and memory locations. This is not a
+ * total heap-usage report. Buffer details are omitted while the panel is detached.
+ * Call from task context; this function acquires the adapter's recursive lock.
+ *
+ * @param[in] disp Registered LVGL display (must not be NULL)
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if not initialized,
+ *         ESP_ERR_INVALID_ARG for NULL, or ESP_ERR_NOT_FOUND if not registered
+ */
+esp_err_t esp_lv_adapter_dump_display_config(lv_display_t *disp);
 
 /**
  * @brief Set area rounding callback for display
@@ -440,6 +504,21 @@ bool esp_lv_adapter_display_notify_color_trans_done_from_isr(lv_display_t *disp)
  * @return Whether a high-priority task should yield.
  */
 bool esp_lv_adapter_display_notify_frame_done_from_isr(lv_display_t *disp);
+
+/**
+ * @brief Notify adapter-side display logic that an LCD frame-buffer transfer completed from an ISR.
+ *
+ * Releases pipeline buffers for buffer-switch tear-avoid modes and dummy-draw. Required when an
+ * external owner registers the LCD panel callbacks (after
+ * esp_lv_adapter_set_default_display_idf_callback_registration_enabled(false)); otherwise the
+ * flush path can block forever waiting for a free buffer. For RGB, also forward
+ * on_color_trans_done so completion during draw_bitmap can be associated with
+ * the current submission rather than an idle frame event.
+ *
+ * @param[in] disp LVGL display handle.
+ * @return Whether a high-priority task should yield.
+ */
+bool esp_lv_adapter_display_notify_frame_buf_complete_from_isr(lv_display_t *disp);
 
 #ifdef __cplusplus
 }

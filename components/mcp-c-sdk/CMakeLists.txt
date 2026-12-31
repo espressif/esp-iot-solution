@@ -10,7 +10,8 @@ set(srcs
     "src/esp_mcp_task.c"
 )
 
-set(priv_req "esp_common" "app_update" "cjson" "esp_http_server" "esp_http_client" "http_parser" "esp_timer" "mbedtls")
+# The engine uses esp_app_desc.h. Depend on its provider directly for Linux builds.
+set(priv_req "esp_common" "esp_app_format" "esp_hw_support" "cjson" "esp_http_client" "http_parser" "esp_timer" "lwip" "mbedtls")
 
 # Conditionally compile built-in HTTP transport
 if(CONFIG_MCP_TRANSPORT_HTTP_SERVER)
@@ -22,7 +23,7 @@ if(CONFIG_MCP_TRANSPORT_HTTP_CLIENT)
 endif()
 
 set(include "include")
-set(req "")
+set(req "esp_http_server")
 set(priv_includes "src/priv_include")
 
 idf_component_register(SRCS "${srcs}"

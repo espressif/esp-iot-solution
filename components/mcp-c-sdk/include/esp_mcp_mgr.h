@@ -26,7 +26,11 @@ extern "C" {
  * the MCP protocol over various transport layers (HTTP, BLE, etc.).
  * Created by esp_mcp_mgr_init() and used for all subsequent MCP transport operations.
  */
+#if UINTPTR_MAX > UINT32_MAX
+typedef uintptr_t esp_mcp_mgr_handle_t;
+#else
 typedef uint32_t esp_mcp_mgr_handle_t;
+#endif
 
 /**
  * @brief MCP transport handle type
@@ -35,7 +39,11 @@ typedef uint32_t esp_mcp_mgr_handle_t;
  * A transport defines how MCP protocol messages are transmitted (e.g., HTTP, BLE).
  * Created by the transport's new() function and used for transport-specific operations.
  */
+#if UINTPTR_MAX > UINT32_MAX
+typedef uintptr_t esp_mcp_transport_handle_t;
+#else
 typedef uint32_t esp_mcp_transport_handle_t;
+#endif
 
 /**
  * @brief Response callback type for outbound requests
@@ -262,12 +270,15 @@ esp_err_t esp_mcp_mgr_init(esp_mcp_mgr_config_t config, esp_mcp_mgr_handle_t *ha
  * Deinitializes the MCP transport manager and releases all associated resources,
  * including transport instances and configurations. The transport must
  * be stopped (via esp_mcp_mgr_stop()) before deinitialization.
+ * For the built-in HTTP server, a failed deinitialization leaves the manager
+ * and its engine binding intact. Stop the server successfully before retrying.
  *
  * @param[in] handle MCP transport manager handle
  *
  * @return
  *      - ESP_OK: MCP transport manager deinitialized successfully
  *      - ESP_ERR_INVALID_ARG: Invalid handle
+ *      - ESP_ERR_INVALID_STATE: Built-in HTTP server is still running or in use
  */
 esp_err_t esp_mcp_mgr_deinit(esp_mcp_mgr_handle_t handle);
 
@@ -618,6 +629,11 @@ esp_err_t esp_mcp_mgr_post_initialized(esp_mcp_mgr_handle_t handle, const char *
 esp_err_t esp_mcp_mgr_open_stream(esp_mcp_mgr_handle_t handle);
 
 /**
+ * @brief Maximum byte length of a runtime HTTP server Bearer token (excluding null terminator)
+ */
+#define ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN 128
+
+/**
  * @brief Configure a static bearer token for the built-in HTTP client transport
  *
  * Passing NULL clears the configured token.
@@ -631,6 +647,69 @@ esp_err_t esp_mcp_mgr_open_stream(esp_mcp_mgr_handle_t handle);
  *      - ESP_ERR_NO_MEM: Out of memory
  */
 esp_err_t esp_mcp_mgr_set_bearer_token(esp_mcp_mgr_handle_t handle, const char *bearer_token);
+
+/**
+ * @brief Set or rotate the shared Bearer token for the built-in HTTP server transport
+ *
+ * Copies @p bearer_token into the server transport's fixed internal buffer (up to
+ * ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN bytes plus null terminator) without heap allocation.
+ * A credential change replaces the previous Kconfig or runtime token and invalidates
+ * its sessions and replay history. Clients using those sessions must initialize again.
+ * Already authorized ordinary requests may finish.
+ *
+ * A change requires idle SDK SSE work on this instance. SSE work is busy from the
+ * SDK reservation, before HTTPD begins asynchronous handling, until the SDK finishes
+ * handing the request back to HTTPD. This includes streams that have started closing.
+ * The call does not wait for SSE to drain or schedule an update. If SSE is busy,
+ * the application controls when to retry. On failure, the call leaves the current
+ * credential, sessions, replay history and stream state intact.
+ *
+ * Setting the same valid token has no effect, even while SSE is busy, when the
+ * instance's lifecycle state permits the call.
+ *
+ * @param[in] handle MCP transport manager handle
+ * @param[in] bearer_token Non-empty null-terminated Bearer token string
+ *                         (at most ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN bytes).
+ *                         Must match the b64token syntax in RFC 6750 Section 2.1.
+ *                         With auth scopes enabled, it must differ from the configured low-scope token.
+ * @return
+ *      - ESP_OK: Token updated or the same valid token was already active
+ *      - ESP_ERR_INVALID_ARG: Invalid handle, NULL, empty or malformed token, or the
+ *                             configured low-scope token
+ *      - ESP_ERR_INVALID_SIZE: Token length exceeds ESP_MCP_SERVER_BEARER_TOKEN_MAX_LEN
+ *      - ESP_ERR_NOT_SUPPORTED: Underlying transport is not the built-in HTTP server,
+ *                               HTTP Bearer auth is disabled, or JWT verification mode is enabled
+ *      - ESP_ERR_INVALID_STATE: Transport instance is starting, stopping, stopped or not initialized,
+ *                               an actual change would occur in a synchronous engine callback,
+ *                               or SDK SSE work on this instance is busy
+ */
+esp_err_t esp_mcp_mgr_set_server_bearer_token(esp_mcp_mgr_handle_t handle, const char *bearer_token);
+
+/**
+ * @brief Clear the shared Bearer token for the built-in HTTP server transport
+ *
+ * Clearing an active credential wipes the server transport's stored Bearer token
+ * without heap allocation, increments the credential generation, and invalidates
+ * existing sessions and replay history. After clearing, protected HTTP endpoints
+ * reject all Bearer tokens until a new token is set. The Kconfig token stays inactive.
+ * Already authorized ordinary requests may finish.
+ *
+ * An actual clear follows the same SSE idle and retry rules as
+ * esp_mcp_mgr_set_server_bearer_token(). On failure, the call leaves the current
+ * credential, sessions, replay history and stream state intact. Repeating a clear
+ * has no effect when the instance's lifecycle state permits the call.
+ *
+ * @param[in] handle MCP transport manager handle
+ * @return
+ *      - ESP_OK: Token cleared or no active token remained
+ *      - ESP_ERR_INVALID_ARG: Invalid handle
+ *      - ESP_ERR_NOT_SUPPORTED: Underlying transport is not the built-in HTTP server,
+ *                               HTTP Bearer auth is disabled, or JWT verification mode is enabled
+ *      - ESP_ERR_INVALID_STATE: Transport instance is starting, stopping, stopped or not initialized,
+ *                               an actual change would occur in a synchronous engine callback,
+ *                               or SDK SSE work on this instance is busy
+ */
+esp_err_t esp_mcp_mgr_clear_server_bearer_token(esp_mcp_mgr_handle_t handle);
 
 /**
  * @brief Configure an auth callback for the built-in HTTP client transport
@@ -738,13 +817,32 @@ esp_err_t esp_mcp_mgr_set_request_context(esp_mcp_mgr_handle_t handle,
  * @brief Clear manager-side session state
  *
  * Clears state associated with a specific session, including duplicate-request
- * tracking and other per-session runtime caches.
+ * tracking and other per-session runtime caches. Serialized with engine message
+ * handling. Calls from synchronous engine callbacks return ESP_ERR_INVALID_STATE
+ * without changing state; defer cleanup until message handling returns or use
+ * another task that does not block the callback.
+ *
+ * @param[in] handle MCP manager handle
+ * @param[in] session_id Non-empty target session id
+ * @return
+ *       - ESP_OK                 On success, including an unknown session
+ *       - ESP_ERR_INVALID_ARG    If handle or session_id is NULL, or session_id is empty
+ *       - ESP_ERR_INVALID_STATE  If no engine is configured, called from a synchronous engine callback,
+ *                                or a state mutex cannot be acquired
+ */
+esp_err_t esp_mcp_mgr_clear_session_state(esp_mcp_mgr_handle_t handle, const char *session_id);
+
+/**
+ * @brief Forget remembered JSON-RPC request ids for one session
+ *
+ * Does not reset initialize lifecycle or other session state.
+ * A NULL or empty session_id clears ids recorded when no session id was set.
  *
  * @param[in] handle MCP manager handle
  * @param[in] session_id Target session id (nullable)
  * @return ESP_OK on success
  */
-esp_err_t esp_mcp_mgr_clear_session_state(esp_mcp_mgr_handle_t handle, const char *session_id);
+esp_err_t esp_mcp_mgr_clear_recent_request_ids(esp_mcp_mgr_handle_t handle, const char *session_id);
 
 /**
  * @brief Track a server-initiated JSON-RPC request for response correlation

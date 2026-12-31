@@ -43,9 +43,9 @@ esp_err_t esp_ble_conn_set_mtu(uint16_t mtu)
     return ESP_OK;
 }
 
-esp_err_t esp_ble_conn_connect(void)
+esp_err_t esp_ble_conn_connect(int32_t duration_ms)
 {
-    return ESP_OK;
+    return duration_ms > 0 ? ESP_OK : ESP_ERR_INVALID_ARG;
 }
 
 esp_err_t esp_ble_conn_disconnect(void)

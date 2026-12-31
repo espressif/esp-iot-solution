@@ -128,10 +128,12 @@ def check_readme_links(args: argparse.Namespace) -> int:
     web_links = defaultdict(list)
     file_links = []
 
-    # Sort links into file and web links
+    # Sort links into file and web links. mailto is an address, not a file.
     for link in links:
         if link.url.startswith('http'):
                 web_links[link.url].append(link.file)
+        elif link.url.startswith('mailto:'):
+            continue
         else:
             file_links.append(link)
 

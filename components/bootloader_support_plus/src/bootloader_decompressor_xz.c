@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2022-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -7,8 +7,6 @@
 #include "esp_log.h"
 
 #include "xz_decompress.h"
-
-#include "bootloader_flash_priv.h"
 
 #include "bootloader_decompressor_xz.h"
 

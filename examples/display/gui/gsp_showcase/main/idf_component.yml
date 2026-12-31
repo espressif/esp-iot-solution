@@ -1,0 +1,7 @@
+dependencies:
+  idf:
+    version: ">=6.1"
+  espressif/esp-gsp:
+    version: "1.5.*"
+  hw_init:
+    path: "../../common/hw_init"

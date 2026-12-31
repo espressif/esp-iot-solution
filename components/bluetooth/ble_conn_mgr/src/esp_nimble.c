@@ -11,6 +11,7 @@
 
 #include "esp_log.h"
 #include "esp_event.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
 #include "esp_mac.h"
@@ -44,8 +45,10 @@
 #define BLE_CONN_MGR_NIMBLE_USE_EXT_GAP 0
 #endif
 
-#if MYNEWT_VAL(BLE_SM_SC)
+#if MYNEWT_VAL(BLE_SM_SC) || defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
 #include "ble_hs_priv.h"
+#endif
+#if MYNEWT_VAL(BLE_SM_SC)
 #include "ble_sm_priv.h"
 #endif
 #include "os/os_mempool.h"
@@ -101,7 +104,19 @@ typedef struct {
     uint16_t conn_handle;
     uint8_t peer_addr[6];
     uint8_t peer_addr_type;
+    uint32_t attempt_id;
 } blecm_evt_connected_t;
+
+typedef struct {
+    int status;
+    uint8_t peer_addr[6];
+    uint8_t peer_addr_type;
+    uint32_t attempt_id;
+} blecm_evt_connect_failed_t;
+
+typedef struct {
+    uint16_t conn_handle;
+} blecm_evt_disc_complete_t;
 
 typedef struct {
     uint16_t conn_handle;
@@ -124,12 +139,24 @@ _Static_assert(sizeof(blecm_evt_passkey_action_t) == sizeof(((esp_ble_conn_event
                "passkey_action event layout");
 _Static_assert(sizeof(blecm_evt_connected_t) == sizeof(((esp_ble_conn_event_data_t *)0)->connected),
                "connected event layout");
+_Static_assert(sizeof(blecm_evt_connect_failed_t) == sizeof(((esp_ble_conn_event_data_t *)0)->connect_failed),
+               "connect_failed event layout");
+_Static_assert(sizeof(blecm_evt_disc_complete_t) == sizeof(((esp_ble_conn_event_data_t *)0)->disc_complete),
+               "disc_complete event layout");
 _Static_assert(sizeof(blecm_evt_disconnected_t) == sizeof(((esp_ble_conn_event_data_t *)0)->disconnected),
                "disconnected event layout");
 _Static_assert(sizeof(blecm_evt_mtu_update_t) == sizeof(((esp_ble_conn_event_data_t *)0)->mtu_update),
                "mtu_update event layout");
 
 static const char *TAG = "blecm_nimble";
+
+/* Apps may disallow new pairing; default allowed. */
+static bool s_pairing_allowed = true;
+#if NIMBLE_BLE_SM
+/* When pairing is disallowed, set sm_sec_lvl to 1 so NimBLE rejects Pairing Request. */
+static uint8_t s_saved_sm_sec_lvl;
+static bool s_sm_sec_lvl_overridden;
+#endif
 #if defined(CONFIG_BLE_CONN_MGR_GATT_CHANGED_AUTO) && defined(CONFIG_BT_NIMBLE_GATT_CACHING) && \
     (defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH))
 static const char *NVS_NS_BLE_CONN_MGR = "ble_conn_mgr";
@@ -141,6 +168,13 @@ static void esp_ble_conn_gatt_schema_commit_nvs(uint32_t ver);
 
 /* BLE disconnect reason sentinel value: indicates no disconnect has occurred yet */
 #define BLE_CONN_DISCONNECT_REASON_INVALID 0xFFFF
+/* Owner key for attribute values held by the local GATT server. Independent of
+ * L2CAP CoC: GATT register / access / notify always need this, including
+ * peripheral-only examples that leave BLE_L2CAP_COC_MAX_NUM at 0. Remote
+ * (client) reads are cached under their own connection handle: an ATT handle
+ * is only unique within one GATT database, and the local server's handles
+ * overlap with every peer's. */
+#define BLE_CONN_ATTR_LOCAL_CONN BLE_CONN_HANDLE_INVALID
 
 #if MYNEWT_VAL(BLE_L2CAP_COC_MAX_NUM) >= 1
 #define L2CAP_COC_MTU CONFIG_BLE_CONN_MGR_L2CAP_COC_MTU
@@ -151,10 +185,6 @@ static void esp_ble_conn_gatt_schema_commit_nvs(uint32_t ver);
  */
 #define L2CAP_COC_MTU_MIN 23
 #define L2CAP_COC_MTU_MAX L2CAP_COC_MTU
-/* BLE connection handle valid range: 0x0000 - 0x0EFF. Invalid sentinel: BLE_CONN_HANDLE_INVALID (from esp_ble_conn_mgr.h) */
-#ifndef BLE_CONN_HANDLE_MAX
-#define BLE_CONN_HANDLE_MAX 0x0EFF
-#endif
 /* BLE L2CAP CoC PSM range for LE: 0x0001 - 0x00FF
  * Per Bluetooth Core Specification Vol 3, Part A, Section 4.2.22 (SPSM for LE Credit Based Flow Control)
  * - 0x0001 - 0x007F: Fixed Bluetooth SIG-defined services
@@ -215,12 +245,14 @@ SLIST_HEAD(chr_uuid_list, chr_uuid_t);
  */
 typedef struct svc_uuid_t {
     SLIST_ENTRY(svc_uuid_t) next;
+    uint16_t conn_handle;                                 /* Peer owner; BLE_CONN_HANDLE_INVALID for local services */
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
     struct ble_gatt_svc gatt_svc;
 
     struct chr_uuid_list chrs;
 #endif
     esp_ble_conn_svc_t svc;
+    uint16_t *chr_handles;                              /* Characteristic value handles filled after GATT register */
 } svc_uuid_t;
 SLIST_HEAD(svc_uuid_list_t, svc_uuid_t);
 
@@ -229,6 +261,7 @@ SLIST_HEAD(svc_uuid_list_t, svc_uuid_t);
  */
 typedef struct attr_mbuf_t {
     SLIST_ENTRY(attr_mbuf_t) next;
+    uint16_t conn_handle;                               /* Owning link, or BLE_CONN_ATTR_LOCAL_CONN for the local GATT server */
     uint8_t *outbuf;                                    /* Data buffer as read or write for characteristics */
     uint16_t outlen;                                    /* Data length as read or write for characteristics */
     uint16_t attr_handle;                               /* Executed handle when characteristic is read or written */
@@ -251,21 +284,25 @@ typedef struct esp_ble_conn_pending_t {
     SLIST_ENTRY(esp_ble_conn_pending_t) next;
     uint8_t peer_addr[6];
     uint8_t peer_addr_type;
+    uint32_t attempt_id;
+    int64_t start_us;
 } esp_ble_conn_pending_t;
 SLIST_HEAD(esp_ble_conn_pending_list_t, esp_ble_conn_pending_t);
 
 typedef struct esp_ble_conn_link_t {
     SLIST_ENTRY(esp_ble_conn_link_t) next;
     uint16_t conn_handle;
-    uint16_t gatt_mtu;
     uint16_t disconnect_reason;
     uint8_t peer_addr[6];
     uint8_t peer_addr_type;
     uint16_t refcount;
     bool removed;
     SemaphoreHandle_t semaphore;
+    SemaphoreHandle_t op_mutex;                    /* Serializes GATT procedures that wait on `semaphore` */
     QueueHandle_t queue;
     esp_err_t last_read_rc;
+    esp_err_t last_notify_rc;
+    esp_err_t last_write_rc;
 #if MYNEWT_VAL(BLE_SM_SC)
     struct ble_sm_sc_oob_data sc_oob_local_store;   /* Per-link local SC OOB backing storage */
     struct ble_sm_sc_oob_data sc_oob_remote_store;  /* Per-link peer SC OOB backing storage */
@@ -277,6 +314,9 @@ typedef struct {
     esp_ble_conn_scan_cb_t scan_cb;
     void *scan_cb_arg;
     SemaphoreHandle_t list_lock;
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    SemaphoreHandle_t connect_lock; /* Serializes GAP submissions with ID-scoped cancellation. */
+#endif
     struct esp_ble_conn_link_list_t link_list;
     struct esp_ble_conn_pending_list_t pending_list;
 } esp_ble_conn_mgr_ctx_t;
@@ -298,6 +338,7 @@ SLIST_HEAD(esp_ble_conn_l2cap_coc_cb_ctx_list, esp_ble_conn_l2cap_coc_cb_ctx_t);
 typedef struct esp_ble_conn_session_t {
     uint8_t                    *device_name;           /* Local name for peripheral (broadcast when advertising) */
     uint8_t                    *remote_name;           /* Remote name for central (target to connect when scan_cb is NULL) */
+    int32_t                     auto_connect_timeout_ms; /* GAP duration when a scan result triggers a connection */
 
     uint16_t                    adv_data_len;           /* Advertisement data length, it is also used by extended */
     uint16_t                    adv_rsp_data_len;       /* Scan responses data length, it is also used by extended */
@@ -309,13 +350,21 @@ typedef struct esp_ble_conn_session_t {
     uint16_t                    per_adv_data_len;       /* Periodic advertisement data length */
     uint8_t                    *per_adv_data_buf;       /* Periodic advertisement data buffer */
 #endif
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    esp_ble_conn_pawr_params_t  pawr_params;            /* PAwR / periodic adv parameters (AP) */
+    bool                        pawr_params_set;        /* True if pawr_params was configured by app */
+#endif
 
     struct svc_uuid_list_t      uuid_list;              /* List required by UUID which are used to BLE services */
     struct attr_mbuf_list       mbuf_list;              /* List required by UUID which are used to BLE characteristics */
+    SemaphoreHandle_t           gatt_lock;              /* Serializes UUID discovery and attribute caches */
 
     uint8_t                     ext_adv_handle;         /* NimBLE ext-adv set index; must be < BLE_ADV_INSTANCES */
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+    uint16_t                    periodic_sync_handle;   /* Last periodic sync handle from the stack */
+    bool                        periodic_sync_active;   /* True while a sync is held (handle 0 is valid) */
+#endif
 #if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC)
-    uint16_t                    periodic_sync_handle;   /* Periodic sync handle; 0 when not synced */
     uint8_t                     secondary_adv_max_skip; /* Secondary advertising maximum skip */
 #endif
     uint8_t                     own_addr_type;         /* Figure out address to use while advertising */
@@ -335,7 +384,6 @@ typedef struct esp_ble_conn_session_t {
 
     QueueHandle_t               queue;
 
-    esp_ble_conn_nimble_cb_t    *connect_cb;            /* Client connect callback */
     esp_ble_conn_nimble_cb_t    *disconnect_cb;         /* Client disconnect callback */
     esp_ble_conn_nimble_cb_t    *set_mtu_cb;            /* MTU set callback */
 
@@ -345,7 +393,10 @@ typedef struct esp_ble_conn_session_t {
     esp_ble_conn_scan_params_t   scan_params_cfg;
     bool                         adv_params_set;
     bool                         scan_params_set;
-    bool                         adv_data_auto_built;   /* Legacy auto-built adv_data_buf includes Local Name */
+    bool                         nimble_initialized;
+    bool                         adv_data_auto_built;   /* Legacy auto-built adv_data_buf includes Flags + Local Name */
+    bool                         adv_rsp_auto_built;    /* Legacy scan rsp includes manufacturer (+ optional name) */
+    uint8_t                      broadcast_data[BROADCAST_PARAM_LEN];
     bool                         adv_data_auto_include_uuid;
     esp_ble_conn_uuid_type_t     adv_data_auto_uuid_type;
     uint16_t                     adv_data_auto_uuid16;
@@ -385,12 +436,25 @@ _Static_assert(offsetof(esp_ble_conn_sc_oob_data_t, c) == offsetof(struct ble_sm
 /* Keep legacy API behavior: report the most recent disconnection reason. */
 static uint16_t s_last_disconnect_reason = BLE_CONN_DISCONNECT_REASON_INVALID;
 static uint16_t s_last_disconnect_conn_handle = BLE_CONN_HANDLE_INVALID;
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+static SemaphoreHandle_t s_connect_cancel_sem;
+static volatile bool s_connect_cancelling;
+static bool esp_ble_conn_on_outgoing_connect_failed(uint32_t attempt_id, ble_addr_t *addr);
+static bool esp_ble_conn_pending_take(uint32_t attempt_id, ble_addr_t *addr);
+#endif
 #define BLE_CONN_MGR_LIST_LOCK_TIMEOUT_MS 2000
 #define BLE_CONN_EVENT_WAIT_TIMEOUT_MS 5000
+#define BLE_CONN_MGR_AUTO_CONNECT_TIMEOUT_MS 30000
+/* Only reclaim old bookkeeping when NimBLE has no active initiating procedure. */
+#define BLE_CONN_MGR_CONNECT_PENDING_STALE_MS 35000
 
 static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg);
+static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg, uint32_t attempt_id);
 static void esp_ble_conn_gap_chr_changed(uint16_t uuid);
 static esp_err_t esp_ble_conn_refresh_adv_if_active(esp_ble_conn_session_t *conn_session);
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+static void esp_ble_conn_peer_gatt_purge(uint16_t conn_handle);
+#endif
 
 /* Multi-connection helpers: always compiled for both Central and Peripheral */
 static bool esp_ble_conn_mgr_lock(void)
@@ -409,6 +473,19 @@ static void esp_ble_conn_mgr_unlock(void)
     }
 }
 
+static bool esp_ble_conn_gatt_lock(void)
+{
+    return s_conn_session && s_conn_session->gatt_lock &&
+           xSemaphoreTakeRecursive(s_conn_session->gatt_lock, portMAX_DELAY) == pdTRUE;
+}
+
+static void esp_ble_conn_gatt_unlock(void)
+{
+    if (s_conn_session && s_conn_session->gatt_lock) {
+        xSemaphoreGiveRecursive(s_conn_session->gatt_lock);
+    }
+}
+
 static void esp_ble_conn_link_free(esp_ble_conn_link_t *link)
 {
     if (!link) {
@@ -417,10 +494,41 @@ static void esp_ble_conn_link_free(esp_ble_conn_link_t *link)
     if (link->semaphore) {
         vSemaphoreDelete(link->semaphore);
     }
+    if (link->op_mutex) {
+        vSemaphoreDelete(link->op_mutex);
+    }
     if (link->queue) {
         vQueueDelete(link->queue);
     }
     free(link);
+}
+
+/* One outstanding GATT procedure per link. NimBLE allows only one anyway, and
+ * `semaphore` is a single binary semaphore: with two tasks in flight, a
+ * completion meant for one of them is consumed by the other, which then waits
+ * out the full WAIT_DURATION. */
+static bool esp_ble_conn_link_op_begin(esp_ble_conn_link_t *link)
+{
+    if (!link || !link->op_mutex) {
+        return false;
+    }
+
+    if (xSemaphoreTake(link->op_mutex, pdMS_TO_TICKS(CONFIG_BLE_CONN_MGR_WAIT_DURATION * 1000)) != pdPASS) {
+        ESP_LOGW(TAG, "Timed out waiting for an in-flight GATT procedure on conn=%d", link->conn_handle);
+        return false;
+    }
+
+    /* A previous procedure may have timed out and been answered afterwards. */
+    while (xSemaphoreTake(link->semaphore, 0) == pdPASS) {}
+
+    return true;
+}
+
+static void esp_ble_conn_link_op_end(esp_ble_conn_link_t *link)
+{
+    if (link && link->op_mutex) {
+        xSemaphoreGive(link->op_mutex);
+    }
 }
 
 static void esp_ble_conn_link_unref(esp_ble_conn_link_t *link)
@@ -517,30 +625,24 @@ static esp_ble_conn_link_t *esp_ble_conn_link_add(uint16_t conn_handle, const bl
     }
 
     link->conn_handle = conn_handle;
-    link->gatt_mtu = GATT_DEF_BLE_MTU_SIZE;
     link->disconnect_reason = BLE_CONN_DISCONNECT_REASON_INVALID;
     link->last_read_rc = ESP_OK;
+    link->last_notify_rc = ESP_OK;
+    link->last_write_rc = ESP_OK;
     link->refcount = 0;
     link->removed = false;
     link->peer_addr_type = peer_addr->type;
     memcpy(link->peer_addr, peer_addr->val, sizeof(link->peer_addr));
     link->semaphore = xSemaphoreCreateBinary();
+    link->op_mutex = xSemaphoreCreateMutex();
     link->queue = xQueueCreate(1, sizeof(esp_ble_conn_event_ctx_t));
-    if (!link->semaphore || !link->queue) {
-        if (link->semaphore) {
-            vSemaphoreDelete(link->semaphore);
-        }
-        if (link->queue) {
-            vQueueDelete(link->queue);
-        }
-        free(link);
+    if (!link->semaphore || !link->op_mutex || !link->queue) {
+        esp_ble_conn_link_free(link);
         return NULL;
     }
 
     if (!esp_ble_conn_mgr_lock()) {
-        vSemaphoreDelete(link->semaphore);
-        vQueueDelete(link->queue);
-        free(link);
+        esp_ble_conn_link_free(link);
         return NULL;
     }
     SLIST_FOREACH(exist, &s_mgr_ctx.link_list, next) {
@@ -595,25 +697,32 @@ static void esp_ble_conn_link_remove(uint16_t conn_handle, uint16_t reason)
         should_free = true;
     }
     esp_ble_conn_mgr_unlock();
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    esp_ble_conn_peer_gatt_purge(conn_handle);
+#endif
     if (should_free) {
         esp_ble_conn_link_free(link);
     }
 }
 
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
-static esp_ble_conn_pending_t *esp_ble_conn_pending_find(const ble_addr_t *addr)
+/* Returns true if a connect attempt for addr is pending; age_ms gets its elapsed time. */
+static bool esp_ble_conn_pending_find(const ble_addr_t *addr, uint32_t *age_ms)
 {
-    esp_ble_conn_pending_t *found = NULL;
+    bool found = false;
     esp_ble_conn_pending_t *pending = NULL;
 
     if (!addr || !esp_ble_conn_mgr_lock()) {
-        return NULL;
+        return false;
     }
 
     SLIST_FOREACH(pending, &s_mgr_ctx.pending_list, next) {
         if (pending->peer_addr_type == addr->type &&
                 memcmp(pending->peer_addr, addr->val, sizeof(pending->peer_addr)) == 0) {
-            found = pending;
+            found = true;
+            if (age_ms) {
+                *age_ms = (uint32_t)((esp_timer_get_time() - pending->start_us) / 1000);
+            }
             break;
         }
     }
@@ -622,7 +731,37 @@ static esp_ble_conn_pending_t *esp_ble_conn_pending_find(const ble_addr_t *addr)
     return found;
 }
 
-static esp_err_t esp_ble_conn_pending_add(const ble_addr_t *addr)
+static bool esp_ble_conn_pending_remove_stale(void)
+{
+    esp_ble_conn_pending_t *pending = NULL;
+    uint32_t age_ms = 0;
+
+    /* Do not discard bookkeeping for a connect procedure that NimBLE still owns. */
+    if (ble_gap_conn_active() || !esp_ble_conn_mgr_lock()) {
+        return false;
+    }
+
+    pending = SLIST_FIRST(&s_mgr_ctx.pending_list);
+    if (pending) {
+        age_ms = (uint32_t)((esp_timer_get_time() - pending->start_us) / 1000);
+        if (age_ms > BLE_CONN_MGR_CONNECT_PENDING_STALE_MS) {
+            SLIST_REMOVE_HEAD(&s_mgr_ctx.pending_list, next);
+        } else {
+            pending = NULL;
+        }
+    }
+    esp_ble_conn_mgr_unlock();
+
+    if (!pending) {
+        return false;
+    }
+    ESP_LOGW(TAG, "Dropping stale pending connect to "MACSTR" (age=%"PRIu32" ms)",
+             MAC2STR(pending->peer_addr), age_ms);
+    free(pending);
+    return true;
+}
+
+static esp_err_t esp_ble_conn_pending_add(const ble_addr_t *addr, uint32_t attempt_id)
 {
     esp_ble_conn_pending_t *pending = NULL;
 
@@ -635,7 +774,9 @@ static esp_err_t esp_ble_conn_pending_add(const ble_addr_t *addr)
         return ESP_ERR_NO_MEM;
     }
     pending->peer_addr_type = addr->type;
+    pending->attempt_id = attempt_id;
     memcpy(pending->peer_addr, addr->val, sizeof(pending->peer_addr));
+    pending->start_us = esp_timer_get_time();
     if (!esp_ble_conn_mgr_lock()) {
         free(pending);
         return ESP_ERR_TIMEOUT;
@@ -663,7 +804,7 @@ static bool esp_ble_conn_pending_remove(const ble_addr_t *addr)
     }
 
     SLIST_FOREACH(pending, &s_mgr_ctx.pending_list, next) {
-        if (pending->peer_addr_type == addr->type &&
+        if (!pending->attempt_id && pending->peer_addr_type == addr->type &&
                 memcmp(pending->peer_addr, addr->val, sizeof(pending->peer_addr)) == 0) {
             break;
         }
@@ -796,7 +937,6 @@ static void esp_ble_conn_set_default_adv_params(esp_ble_conn_session_t *conn_ses
     conn_session->adv_params_cfg.adv_event_properties = 0;
     conn_session->adv_params_cfg.ext_adv_cap = 0;
 #endif
-    conn_session->ext_adv_handle = conn_session->adv_params_cfg.adv_handle;
 }
 
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
@@ -806,13 +946,14 @@ typedef struct {
     esp_ble_conn_session_t *conn_session;
     uint16_t conn_handle;
     uint16_t disc_chr_cursor;     /* Discovery state: 0=done, 1=continue to chrs/dscs, else=last chr val_handle */
-    svc_uuid_t *svcs_handle;      /* Handle of the service discovery process */
+    uint16_t svc_start_handle;    /* Current service; avoids retaining a cache pointer across disconnect */
 } esp_ble_conn_disc_ctx_t;
 
 static void esp_ble_conn_disc_chrs(esp_ble_conn_disc_ctx_t *ctx);
 static void esp_ble_conn_disc_dscs(esp_ble_conn_disc_ctx_t *ctx);
 
-static esp_err_t esp_ble_conn_on_gatts_attr_value_set(uint16_t attr_handle, const ble_uuid_t *ble_uuid, uint16_t outlen, uint8_t *outbuf);
+static esp_err_t esp_ble_conn_on_gatts_attr_value_set(uint16_t conn_handle, uint16_t attr_handle,
+                                                       const ble_uuid_t *ble_uuid, uint16_t outlen, uint8_t *outbuf);
 
 static void esp_ble_conn_disc_complete(esp_ble_conn_disc_ctx_t *ctx, int rc)
 {
@@ -821,7 +962,11 @@ static void esp_ble_conn_disc_complete(esp_ble_conn_disc_ctx_t *ctx, int rc)
         ble_gap_terminate(ctx->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
     } else {
         ESP_LOGD(TAG, "Service discovery complete; rc=%d, conn_handle=%d", rc, ctx->conn_handle);
-        esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_DISC_COMPLETE, NULL, 0, portMAX_DELAY);
+        {
+            uint16_t conn_handle = ctx->conn_handle;
+            esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_DISC_COMPLETE,
+                           &conn_handle, sizeof(conn_handle), portMAX_DELAY);
+        }
     }
     free(ctx);
 }
@@ -831,12 +976,14 @@ static int esp_ble_conn_svc_is_empty(const svc_uuid_t *svc)
     return svc->gatt_svc.end_handle <= svc->gatt_svc.start_handle;
 }
 
-static svc_uuid_t *esp_ble_conn_svc_find_uuid(esp_ble_conn_session_t *conn_session, const ble_uuid_t *uuid)
+static svc_uuid_t *esp_ble_conn_svc_find_uuid(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                               const ble_uuid_t *uuid)
 {
     svc_uuid_t *svc = NULL;
 
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
-        if (ble_uuid_cmp(&svc->gatt_svc.uuid.u, uuid) == 0) {
+        if (svc->conn_handle == conn_handle &&
+                ble_uuid_cmp(&svc->gatt_svc.uuid.u, uuid) == 0) {
             return svc;
         }
     }
@@ -844,13 +991,17 @@ static svc_uuid_t *esp_ble_conn_svc_find_uuid(esp_ble_conn_session_t *conn_sessi
     return NULL;
 }
 
-static svc_uuid_t *esp_ble_conn_svc_find_prev(esp_ble_conn_session_t *conn_session, uint16_t svc_start_handle)
+static svc_uuid_t *esp_ble_conn_svc_find_prev(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                               uint16_t svc_start_handle)
 {
     svc_uuid_t *prev = NULL;
     svc_uuid_t *svc = NULL;
 
     prev = NULL;
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
+        if (svc->conn_handle != conn_handle) {
+            continue;
+        }
         if (svc->gatt_svc.start_handle >= svc_start_handle) {
             break;
         }
@@ -861,16 +1012,24 @@ static svc_uuid_t *esp_ble_conn_svc_find_prev(esp_ble_conn_session_t *conn_sessi
     return prev;
 }
 
-static svc_uuid_t *esp_ble_conn_svc_find(esp_ble_conn_session_t *conn_session, uint16_t svc_start_handle, svc_uuid_t **out_prev)
+static svc_uuid_t *esp_ble_conn_svc_find(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                         uint16_t svc_start_handle, svc_uuid_t **out_prev)
 {
     svc_uuid_t *prev = NULL;
     svc_uuid_t *svc = NULL;
 
-    prev = esp_ble_conn_svc_find_prev(conn_session, svc_start_handle);
+    prev = esp_ble_conn_svc_find_prev(conn_session, conn_handle, svc_start_handle);
     if (prev == NULL) {
-        svc = SLIST_FIRST(&conn_session->uuid_list);
+        SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
+            if (svc->conn_handle == conn_handle) {
+                break;
+            }
+        }
     } else {
         svc = SLIST_NEXT(prev, next);
+        while (svc != NULL && svc->conn_handle != conn_handle) {
+            svc = SLIST_NEXT(svc, next);
+        }
     }
 
     if (svc != NULL && svc->gatt_svc.start_handle != svc_start_handle) {
@@ -883,12 +1042,14 @@ static svc_uuid_t *esp_ble_conn_svc_find(esp_ble_conn_session_t *conn_session, u
     return svc;
 }
 
-static svc_uuid_t *esp_ble_conn_svc_find_range(esp_ble_conn_session_t *conn_session, uint16_t attr_handle)
+static svc_uuid_t *esp_ble_conn_svc_find_range(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                               uint16_t attr_handle)
 {
     svc_uuid_t *svc = NULL;
 
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
-        if (svc->gatt_svc.start_handle <= attr_handle &&
+        if (svc->conn_handle == conn_handle &&
+                svc->gatt_svc.start_handle <= attr_handle &&
                 svc->gatt_svc.end_handle >= attr_handle) {
             return svc;
         }
@@ -897,22 +1058,37 @@ static svc_uuid_t *esp_ble_conn_svc_find_range(esp_ble_conn_session_t *conn_sess
     return NULL;
 }
 
-static esp_err_t esp_ble_conn_svc_add(esp_ble_conn_session_t *conn_session, const struct ble_gatt_svc *gatt_svc)
+static esp_err_t esp_ble_conn_svc_add(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                      const struct ble_gatt_svc *gatt_svc)
 {
     svc_uuid_t *prev = NULL;
     svc_uuid_t *svc = NULL;
+    esp_ble_conn_link_t *link = NULL;
 
-    svc = esp_ble_conn_svc_find(conn_session, gatt_svc->start_handle, &prev);
+    if (!esp_ble_conn_gatt_lock()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    link = esp_ble_conn_link_find_by_handle(conn_handle);
+    if (!link) {
+        esp_ble_conn_gatt_unlock();
+        return BLE_HS_ENOTCONN;
+    }
+    esp_ble_conn_link_unref(link);
+    svc = esp_ble_conn_svc_find(conn_session, conn_handle, gatt_svc->start_handle, &prev);
     if (svc != NULL) {
-        ESP_LOGW(TAG, "Service already discovered, start handle=%d", gatt_svc->start_handle);
+        ESP_LOGW(TAG, "Service already discovered, conn=%u start handle=%d",
+                 (unsigned)conn_handle, gatt_svc->start_handle);
+        esp_ble_conn_gatt_unlock();
         return ESP_OK;
     }
 
     svc = calloc(1, sizeof(svc_uuid_t));
     if (svc == NULL) {
         ESP_LOGE(TAG, "Service discovered out of memory, start handle=%d", gatt_svc->start_handle);
+        esp_ble_conn_gatt_unlock();
         return ESP_ERR_NO_MEM;
     }
+    svc->conn_handle = conn_handle;
     svc->gatt_svc = *gatt_svc;
     SLIST_INIT(&svc->chrs);
 
@@ -922,6 +1098,7 @@ static esp_err_t esp_ble_conn_svc_add(esp_ble_conn_session_t *conn_session, cons
         SLIST_INSERT_AFTER(prev, svc, next);
     }
 
+    esp_ble_conn_gatt_unlock();
     return ESP_OK;
 }
 
@@ -935,6 +1112,40 @@ static void esp_ble_conn_svc_uuid_del(svc_uuid_t *svc)
     }
 }
 
+static void esp_ble_conn_peer_gatt_purge(uint16_t conn_handle)
+{
+    svc_uuid_t *svc = NULL;
+    svc_uuid_t *tmp = NULL;
+    attr_mbuf_t *attr = NULL;
+    attr_mbuf_t *attr_tmp = NULL;
+
+    if (!s_conn_session || conn_handle == BLE_CONN_HANDLE_INVALID) {
+        return;
+    }
+    if (!esp_ble_conn_gatt_lock()) {
+        ESP_LOGW(TAG, "Timed out purging peer GATT cache conn=%u", (unsigned)conn_handle);
+        return;
+    }
+
+    SLIST_FOREACH_SAFE(svc, &s_conn_session->uuid_list, next, tmp) {
+        if (svc->conn_handle != conn_handle) {
+            continue;
+        }
+        SLIST_REMOVE(&s_conn_session->uuid_list, svc, svc_uuid_t, next);
+        esp_ble_conn_svc_uuid_del(svc);
+        free(svc);
+    }
+    SLIST_FOREACH_SAFE(attr, &s_conn_session->mbuf_list, next, attr_tmp) {
+        if (attr->conn_handle != conn_handle) {
+            continue;
+        }
+        SLIST_REMOVE(&s_conn_session->mbuf_list, attr, attr_mbuf_t, next);
+        free(attr->outbuf);
+        free(attr);
+    }
+    esp_ble_conn_gatt_unlock();
+}
+
 static esp_err_t esp_ble_conn_svc_disced(uint16_t conn_handle, const struct ble_gatt_error *error, const struct ble_gatt_svc *service, void *arg)
 {
     esp_ble_conn_disc_ctx_t *ctx = arg;
@@ -945,7 +1156,7 @@ static esp_err_t esp_ble_conn_svc_disced(uint16_t conn_handle, const struct ble_
 
     switch (error->status) {
     case 0:
-        rc = esp_ble_conn_svc_add(conn_session, service);
+        rc = esp_ble_conn_svc_add(conn_session, ctx->conn_handle, service);
         break;
 
     case BLE_HS_EDONE:
@@ -970,6 +1181,9 @@ static esp_err_t esp_ble_conn_svc_disced(uint16_t conn_handle, const struct ble_
 
 static void esp_ble_conn_disc_svcs(esp_ble_conn_disc_ctx_t *ctx)
 {
+    /* A controller can reuse an ACL handle after disconnect. Never merge a
+     * fresh discovery with stale entries left by that handle. */
+    esp_ble_conn_peer_gatt_purge(ctx->conn_handle);
     ctx->disc_chr_cursor = 1;
     esp_err_t rc = ble_gattc_disc_all_svcs(ctx->conn_handle, esp_ble_conn_svc_disced, ctx);
     if (rc != 0) {
@@ -995,12 +1209,13 @@ static int esp_ble_conn_chr_is_empty(const svc_uuid_t *svc, const chr_uuid_t *ch
     return esp_ble_conn_chr_end_handle(svc, chr) <= chr->chr.val_handle;
 }
 
-static chr_uuid_t *esp_ble_conn_chr_find_uuid(esp_ble_conn_session_t *conn_session, const ble_uuid_t *svc_uuid, const ble_uuid_t *chr_uuid)
+static chr_uuid_t *esp_ble_conn_chr_find_uuid(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                              const ble_uuid_t *svc_uuid, const ble_uuid_t *chr_uuid)
 {
     svc_uuid_t *svc = NULL;
     chr_uuid_t *chr = NULL;
 
-    svc = esp_ble_conn_svc_find_uuid(conn_session, svc_uuid);
+    svc = esp_ble_conn_svc_find_uuid(conn_session, conn_handle, svc_uuid);
     if (svc == NULL) {
         return NULL;
     }
@@ -1066,27 +1281,41 @@ static void esp_ble_conn_chr_uuid_del(chr_uuid_t *chr)
     free(chr);
 }
 
-static esp_err_t esp_ble_conn_chr_uuid_add(esp_ble_conn_session_t *conn_session,  uint16_t svc_start_handle, const struct ble_gatt_chr *gatt_chr)
+static esp_err_t esp_ble_conn_chr_uuid_add(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                           uint16_t svc_start_handle, const struct ble_gatt_chr *gatt_chr)
 {
     chr_uuid_t *prev = NULL;
     chr_uuid_t *chr = NULL;
     svc_uuid_t *svc = NULL;
+    esp_ble_conn_link_t *link = NULL;
 
-    svc = esp_ble_conn_svc_find(conn_session, svc_start_handle, NULL);
+    if (!esp_ble_conn_gatt_lock()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    link = esp_ble_conn_link_find_by_handle(conn_handle);
+    if (!link) {
+        esp_ble_conn_gatt_unlock();
+        return BLE_HS_ENOTCONN;
+    }
+    esp_ble_conn_link_unref(link);
+    svc = esp_ble_conn_svc_find(conn_session, conn_handle, svc_start_handle, NULL);
     if (svc == NULL) {
         ESP_LOGE(TAG, "Can't find service for discovered characteristic %d", svc_start_handle);
+        esp_ble_conn_gatt_unlock();
         return BLE_HS_EUNKNOWN;
     }
 
     chr = esp_ble_conn_chr_uuid_find(svc, gatt_chr->def_handle, &prev);
     if (chr != NULL) {
         ESP_LOGW(TAG, "Characteristic already discovered %d", gatt_chr->def_handle);
+        esp_ble_conn_gatt_unlock();
         return ESP_OK;
     }
 
     chr = calloc(1, sizeof(chr_uuid_t));
     if (chr == NULL) {
         ESP_LOGE(TAG, "Out of memory %d %d", svc_start_handle, gatt_chr->def_handle);
+        esp_ble_conn_gatt_unlock();
         return BLE_HS_ENOMEM;
     }
     chr->chr = *gatt_chr;
@@ -1098,6 +1327,7 @@ static esp_err_t esp_ble_conn_chr_uuid_add(esp_ble_conn_session_t *conn_session,
         SLIST_INSERT_AFTER(prev, chr, next);
     }
 
+    esp_ble_conn_gatt_unlock();
     return 0;
 }
 
@@ -1111,7 +1341,8 @@ static esp_err_t esp_ble_conn_chr_disced(uint16_t conn_handle, const struct ble_
 
     switch (error->status) {
     case 0:
-        rc = esp_ble_conn_chr_uuid_add(conn_session, ctx->svcs_handle->gatt_svc.start_handle, chr);
+        rc = esp_ble_conn_chr_uuid_add(conn_session, ctx->conn_handle,
+                                       ctx->svc_start_handle, chr);
         break;
 
     case BLE_HS_EDONE:
@@ -1139,11 +1370,24 @@ static void esp_ble_conn_disc_chrs(esp_ble_conn_disc_ctx_t *ctx)
     esp_ble_conn_session_t *conn_session = ctx->conn_session;
     svc_uuid_t *svc = NULL;
     esp_err_t rc = ESP_OK;
+    uint16_t start_handle = 0;
+    uint16_t end_handle = 0;
 
+    if (!esp_ble_conn_gatt_lock()) {
+        esp_ble_conn_disc_complete(ctx, ESP_ERR_TIMEOUT);
+        return;
+    }
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
+        if (svc->conn_handle != ctx->conn_handle) {
+            continue;
+        }
         if (!esp_ble_conn_svc_is_empty(svc) && SLIST_EMPTY(&svc->chrs)) {
-            ctx->svcs_handle = svc;
-            rc = ble_gattc_disc_all_chrs(ctx->conn_handle, svc->gatt_svc.start_handle, svc->gatt_svc.end_handle, esp_ble_conn_chr_disced, ctx);
+            start_handle = svc->gatt_svc.start_handle;
+            end_handle = svc->gatt_svc.end_handle;
+            ctx->svc_start_handle = start_handle;
+            esp_ble_conn_gatt_unlock();
+            rc = ble_gattc_disc_all_chrs(ctx->conn_handle, start_handle, end_handle,
+                                         esp_ble_conn_chr_disced, ctx);
             if (rc != 0) {
                 ESP_LOGE(TAG, "Abort the discovered service that contains undiscovered characteristics rc=%d", rc);
                 esp_ble_conn_disc_complete(ctx, rc);
@@ -1151,18 +1395,20 @@ static void esp_ble_conn_disc_chrs(esp_ble_conn_disc_ctx_t *ctx)
             return;
         }
     }
+    esp_ble_conn_gatt_unlock();
 
     /* All characteristics discovered, start discovering descriptors */
     esp_ble_conn_disc_dscs(ctx);
 }
 
-static dsc_uuid_t *esp_ble_conn_dsc_find_uuid(esp_ble_conn_session_t *conn_session, const ble_uuid_t *svc_uuid,
+static dsc_uuid_t *esp_ble_conn_dsc_find_uuid(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                              const ble_uuid_t *svc_uuid,
                                               const ble_uuid_t *chr_uuid, const ble_uuid_t *dsc_uuid)
 {
     chr_uuid_t *chr = NULL;
     dsc_uuid_t *dsc = NULL;
 
-    chr = esp_ble_conn_chr_find_uuid(conn_session, svc_uuid, chr_uuid);
+    chr = esp_ble_conn_chr_find_uuid(conn_session, conn_handle, svc_uuid, chr_uuid);
     if (chr == NULL) {
         return NULL;
     }
@@ -1215,34 +1461,49 @@ static dsc_uuid_t *esp_ble_conn_dsc_uuid_find(const chr_uuid_t *chr, uint16_t ds
     return dsc;
 }
 
-static esp_err_t esp_ble_conn_dsc_uuid_add(esp_ble_conn_session_t *conn_session, uint16_t chr_val_handle, const struct ble_gatt_dsc *gatt_dsc)
+static esp_err_t esp_ble_conn_dsc_uuid_add(esp_ble_conn_session_t *conn_session, uint16_t conn_handle,
+                                           uint16_t chr_val_handle, const struct ble_gatt_dsc *gatt_dsc)
 {
     dsc_uuid_t *prev = NULL;
     dsc_uuid_t *dsc = NULL;
     svc_uuid_t *svc = NULL;
     chr_uuid_t *chr = NULL;
+    esp_ble_conn_link_t *link = NULL;
 
-    svc = esp_ble_conn_svc_find_range(conn_session, chr_val_handle);
+    if (!esp_ble_conn_gatt_lock()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    link = esp_ble_conn_link_find_by_handle(conn_handle);
+    if (!link) {
+        esp_ble_conn_gatt_unlock();
+        return BLE_HS_ENOTCONN;
+    }
+    esp_ble_conn_link_unref(link);
+    svc = esp_ble_conn_svc_find_range(conn_session, conn_handle, chr_val_handle);
     if (svc == NULL) {
         ESP_LOGE(TAG, "Can't find service for discovered descriptor %d %d", chr_val_handle, gatt_dsc->handle);
+        esp_ble_conn_gatt_unlock();
         return BLE_HS_EUNKNOWN;
     }
 
     chr = esp_ble_conn_chr_uuid_find(svc, chr_val_handle, NULL);
     if (chr == NULL) {
         ESP_LOGE(TAG, "Can't find characteristic for discovered descriptor %d %d", chr_val_handle, gatt_dsc->handle);
+        esp_ble_conn_gatt_unlock();
         return BLE_HS_EUNKNOWN;
     }
 
     dsc = esp_ble_conn_dsc_uuid_find(chr, gatt_dsc->handle, &prev);
     if (dsc != NULL) {
         ESP_LOGW(TAG, "Descriptor already discovered %d %d", chr_val_handle, gatt_dsc->handle);
+        esp_ble_conn_gatt_unlock();
         return ESP_OK;
     }
 
     dsc = calloc(1, sizeof(dsc_uuid_t));
     if (dsc == NULL) {
         ESP_LOGE(TAG, "Out of memory %d %d", chr_val_handle, gatt_dsc->handle);
+        esp_ble_conn_gatt_unlock();
         return BLE_HS_ENOMEM;
     }
     dsc->dsc = *gatt_dsc;
@@ -1253,6 +1514,7 @@ static esp_err_t esp_ble_conn_dsc_uuid_add(esp_ble_conn_session_t *conn_session,
         SLIST_INSERT_AFTER(prev, dsc, next);
     }
 
+    esp_ble_conn_gatt_unlock();
     return ESP_OK;
 }
 
@@ -1266,7 +1528,7 @@ static esp_err_t esp_ble_conn_dsc_disced(uint16_t conn_handle, const struct ble_
 
     switch (error->status) {
     case 0:
-        rc = esp_ble_conn_dsc_uuid_add(conn_session, chr_val_handle, dsc);
+        rc = esp_ble_conn_dsc_uuid_add(conn_session, ctx->conn_handle, chr_val_handle, dsc);
         break;
 
     case BLE_HS_EDONE:
@@ -1297,25 +1559,37 @@ static void esp_ble_conn_disc_dscs(esp_ble_conn_disc_ctx_t *ctx)
     chr_uuid_t *chr = NULL;
     svc_uuid_t *svc = NULL;
     esp_err_t rc = ESP_OK;
+    uint16_t chr_val_handle = 0;
+    uint16_t chr_end_handle = 0;
 
+    if (!esp_ble_conn_gatt_lock()) {
+        esp_ble_conn_disc_complete(ctx, ESP_ERR_TIMEOUT);
+        return;
+    }
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
+        if (svc->conn_handle != ctx->conn_handle) {
+            continue;
+        }
         SLIST_FOREACH(chr, &svc->chrs, next) {
             if (!esp_ble_conn_chr_is_empty(svc, chr) &&
                     SLIST_EMPTY(&chr->dscs) &&
                     ctx->disc_chr_cursor <= chr->chr.def_handle) {
-
-                rc = ble_gattc_disc_all_dscs(ctx->conn_handle, chr->chr.val_handle, esp_ble_conn_chr_end_handle(svc, chr), esp_ble_conn_dsc_disced, ctx);
+                chr_val_handle = chr->chr.val_handle;
+                chr_end_handle = esp_ble_conn_chr_end_handle(svc, chr);
+                ctx->disc_chr_cursor = chr_val_handle;
+                esp_ble_conn_gatt_unlock();
+                rc = ble_gattc_disc_all_dscs(ctx->conn_handle, chr_val_handle, chr_end_handle,
+                                             esp_ble_conn_dsc_disced, ctx);
                 if (rc != ESP_OK) {
                     ESP_LOGE(TAG, "Abort discovered characteristics that contains undiscovered descriptors rc=%d", rc);
                     esp_ble_conn_disc_complete(ctx, rc);
                     return;
                 }
-
-                ctx->disc_chr_cursor = chr->chr.val_handle;
                 return;
             }
         }
     }
+    esp_ble_conn_gatt_unlock();
 
     /* All descriptors discovered. */
     esp_ble_conn_disc_complete(ctx, ESP_OK);
@@ -1414,29 +1688,96 @@ static esp_err_t esp_ble_conn_scan(esp_ble_conn_session_t *conn_session)
     if (rc == 0) {
         return ESP_OK;
     }
-    if (rc == BLE_HS_EALREADY) {
+    /* EALREADY: already scanning. EBUSY: a connect attempt owns the master GAP procedure. */
+    if (rc == BLE_HS_EALREADY || rc == BLE_HS_EBUSY) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Error initiating GAP discovery procedure; rc=%d", rc);
-    }
+    ESP_LOGE(TAG, "Error initiating GAP discovery procedure; rc=%d", rc);
     return ESP_FAIL;
 }
 
-static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr)
+static void esp_ble_conn_post_connect_failed(const ble_addr_t *addr, int status, uint32_t attempt_id)
+{
+    if (!addr) {
+        return;
+    }
+
+    blecm_evt_connect_failed_t event = {
+        .status = status,
+        .peer_addr_type = addr->type,
+        .attempt_id = attempt_id,
+    };
+    memcpy(event.peer_addr, addr->val, sizeof(event.peer_addr));
+    esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_CONNECT_FAILED,
+                   &event, sizeof(event), portMAX_DELAY);
+}
+
+/* NimBLE saves cb_arg on the ACL, including across connection reattempts. Use
+ * the ID itself, never a pointer to pending storage that cancellation frees. */
+static int esp_ble_conn_tracked_gap_event(struct ble_gap_event *event, void *arg)
+{
+    uint32_t attempt_id = (uint32_t)(uintptr_t)arg;
+    ble_addr_t addr;
+
+    if (!event || !attempt_id || !s_conn_session) {
+        return 0;
+    }
+    if (event->type == BLE_GAP_EVENT_DISCONNECT ||
+            (event->type == BLE_GAP_EVENT_CONNECT && event->connect.status)) {
+        /* Some NimBLE reattempt failures arrive as DISCONNECT before CONNECT. */
+        if (esp_ble_conn_on_outgoing_connect_failed(attempt_id, &addr)) {
+            int status = event->type == BLE_GAP_EVENT_CONNECT ? event->connect.status : event->disconnect.reason;
+            esp_ble_conn_post_connect_failed(&addr, status, attempt_id);
+        }
+        return 0;
+    }
+    if (event->type != BLE_GAP_EVENT_CONNECT) {
+        return 0;
+    }
+
+    uint16_t handle = event->connect.conn_handle;
+    bool accepted = esp_ble_conn_pending_take(attempt_id, NULL);
+    /* A delayed callback can name a recycled handle, even for the same peer.
+     * Verify the live ACL's callback and token before acting on that handle. */
+    ble_hs_lock();
+    struct ble_hs_conn *conn = ble_hs_conn_find(handle);
+    bool owned = conn && conn->bhc_cb == esp_ble_conn_tracked_gap_event && conn->bhc_cb_arg == arg;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
+    if (owned && !accepted) {
+        (void)ble_gap_terminate_with_conn(conn, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    ble_hs_unlock();
+#else
+    ble_hs_unlock();
+    /* Older hosts only expose the locking API. GAP runs on the host task. */
+    if (owned && !accepted) {
+        (void)ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+#endif
+    /* Only accepted links switch to the session callback for MTU, security,
+     * data and disconnect. A retired ACL's disconnect stays isolated here. */
+    if (owned && accepted && ble_gap_set_event_cb(handle, esp_ble_conn_gap_event, s_conn_session) == 0) {
+        esp_ble_conn_connect_cb(event, s_conn_session, attempt_id);
+    }
+    return 0;
+}
+
+static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr, int32_t duration_ms, uint32_t attempt_id)
 {
     esp_ble_conn_link_t *exist_link = NULL;
     esp_err_t rc = ESP_OK;
+    /* 31.25–32.5 ms interval, latency 1. Supervision must survive dual ACL
+     * (phone NUS + Tag) plus scan; 200 ms (20) dropped the Tag link under load. */
     struct ble_gap_conn_params conn_params = {
         .scan_itvl = 0x12,
         .scan_window = 0x11,
         .itvl_min = 25,
         .itvl_max = 26,
         .latency = 1,
-        .supervision_timeout = 20
+        .supervision_timeout = 200
     };
 
-    if (!addr || !s_conn_session) {
+    if (!addr || !s_conn_session || duration_ms <= 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -1452,7 +1793,11 @@ static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr)
         return ESP_ERR_INVALID_STATE;
     }
 
-    if (esp_ble_conn_pending_find(addr)) {
+    /* A lost completion event can leave the singleton occupied by a different peer.
+     * Reclaim that stale entry before applying address-specific and singleton checks. */
+    (void)esp_ble_conn_pending_remove_stale();
+
+    if (esp_ble_conn_pending_find(addr, NULL)) {
         ESP_LOGD(TAG, "Peer already pending, skip connect");
         return ESP_ERR_INVALID_STATE;
     }
@@ -1472,23 +1817,34 @@ static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr)
         ESP_LOGW(TAG, "Failed to cancel scan; rc=%d", rc);
     }
 
-    rc = esp_ble_conn_pending_add(addr);
+    xSemaphoreTake(s_mgr_ctx.connect_lock, portMAX_DELAY);
+    rc = esp_ble_conn_pending_add(addr, attempt_id);
     if (rc != ESP_OK) {
+        xSemaphoreGive(s_mgr_ctx.connect_lock);
         ESP_LOGW(TAG, "Failed to add pending connect context");
+        esp_ble_conn_post_connect_failed(addr, rc, attempt_id);
         return rc;
     }
 
+    ble_gap_event_fn *cb = attempt_id ? esp_ble_conn_tracked_gap_event : esp_ble_conn_gap_event;
+    void *cb_arg = attempt_id ? (void *)(uintptr_t)attempt_id : s_conn_session;
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
-    rc = ble_gap_ext_connect(s_conn_session->own_addr_type, addr, 30000,
-                             BLE_GAP_LE_PHY_1M_MASK,
-                             &conn_params, NULL, NULL,
-                             esp_ble_conn_gap_event, s_conn_session);
+    /* Default peripheral extended adv uses 1M primary + 2M AUX. A 1M-only
+     * initiator never sends AUX_CONNECT_REQ on that secondary PHY. */
+    rc = ble_gap_ext_connect(s_conn_session->own_addr_type, addr, duration_ms,
+                             BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK,
+                             &conn_params, &conn_params, NULL,
+                             cb, cb_arg);
 #else
-    rc = ble_gap_connect(s_conn_session->own_addr_type, addr, 30000, &conn_params, esp_ble_conn_gap_event, s_conn_session);
+    rc = ble_gap_connect(s_conn_session->own_addr_type, addr, duration_ms, &conn_params, cb, cb_arg);
 #endif
     if (rc) {
-        esp_ble_conn_pending_remove(addr);
+        esp_ble_conn_pending_take(attempt_id, NULL);
+    }
+    xSemaphoreGive(s_mgr_ctx.connect_lock);
+    if (rc) {
         ESP_LOGE(TAG, "Error: Failed to connect to device; addr_type=%d, addr="MACSTR", rc=%d", addr->type, MAC2STR(addr->val), rc);
+        esp_ble_conn_post_connect_failed(addr, rc, attempt_id);
         return ESP_FAIL;
     }
 
@@ -1496,7 +1852,7 @@ static esp_err_t esp_ble_conn_do_connect(const ble_addr_t *addr)
 }
 
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
-static void esp_ble_conn_should_connect(const struct ble_gap_ext_disc_desc *ed)
+static void esp_ble_conn_should_connect(const struct ble_gap_ext_disc_desc *ed, int32_t duration_ms)
 {
     bool connectable;
 
@@ -1512,10 +1868,10 @@ static void esp_ble_conn_should_connect(const struct ble_gap_ext_disc_desc *ed)
         return;
     }
 
-    (void)esp_ble_conn_do_connect(&ed->addr);
+    (void)esp_ble_conn_do_connect(&ed->addr, duration_ms, 0);
 }
 #else
-static void esp_ble_conn_should_connect_from_disc(const struct ble_gap_disc_desc *disc)
+static void esp_ble_conn_should_connect_from_disc(const struct ble_gap_disc_desc *disc, int32_t duration_ms)
 {
     if (disc->event_type != BLE_HCI_ADV_RPT_EVTYPE_ADV_IND &&
             disc->event_type != BLE_HCI_ADV_RPT_EVTYPE_DIR_IND) {
@@ -1523,7 +1879,7 @@ static void esp_ble_conn_should_connect_from_disc(const struct ble_gap_disc_desc
         return;
     }
 
-    (void)esp_ble_conn_do_connect(&disc->addr);
+    (void)esp_ble_conn_do_connect(&disc->addr, duration_ms, 0);
 }
 #endif
 
@@ -1536,15 +1892,26 @@ static esp_err_t esp_ble_conn_on_complete(esp_ble_conn_session_t *conn_session, 
 
     svc_uuid_t *svc = NULL;
     chr_uuid_t *chr = NULL;
+    ble_uuid_any_t chr_uuid = {0};
+    bool chr_found = false;
 
+    if (!esp_ble_conn_gatt_lock()) {
+        return ESP_ERR_TIMEOUT;
+    }
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
+        if (svc->conn_handle != conn_handle) {
+            continue;
+        }
         chr = esp_ble_conn_chr_uuid_find(svc, attr_handle, &chr);
         if (chr) {
+            chr_uuid = chr->chr.uuid;
+            chr_found = true;
             break;
         }
     }
+    esp_ble_conn_gatt_unlock();
 
-    if (!chr) {
+    if (!chr_found) {
         ESP_LOGE(TAG, "Incorrect attr_handle %d", attr_handle);
         return ESP_ERR_INVALID_ARG;
     }
@@ -1564,7 +1931,12 @@ static esp_err_t esp_ble_conn_on_complete(esp_ble_conn_session_t *conn_session, 
         return BLE_ATT_ERR_UNLIKELY;
     }
 
-    return esp_ble_conn_on_gatts_attr_value_set(attr_handle, &chr->chr.uuid.u, data_len, data_buf);
+    rc = esp_ble_conn_on_gatts_attr_value_set(conn_handle, attr_handle,
+                                               &chr_uuid.u, data_len, data_buf);
+    if (rc != ESP_OK) {
+        free(data_buf);
+    }
+    return rc;
 }
 
 static esp_err_t esp_ble_conn_on_write(uint16_t conn_handle,
@@ -1577,8 +1949,13 @@ static esp_err_t esp_ble_conn_on_write(uint16_t conn_handle,
 
     ESP_LOGD(TAG, "Write complete; status=%d conn_handle=%d attr_handle=%d\n",
                 error->status, conn_handle, attr->handle);
-    if (!error->status) {
-        if (link && link->semaphore) {
+    if (error->status) {
+        ESP_LOGW(TAG, "GATT write failed; status=%d conn_handle=%d attr_handle=%d",
+                 error->status, conn_handle, attr->handle);
+    }
+    if (link) {
+        link->last_write_rc = error->status ? ESP_FAIL : ESP_OK;
+        if (link->semaphore) {
             xSemaphoreGive(link->semaphore);
         }
     }
@@ -1645,22 +2022,37 @@ static esp_err_t esp_ble_conn_on_read(uint16_t conn_handle,
     return ESP_OK;
 }
 
-/* Remove the only pending entry (used when connect fails; NimBLE event has no peer_addr) */
-static void esp_ble_conn_pending_remove_first(void)
+/* Claim only this attempt. Zero is reserved for legacy, untracked callbacks. */
+static bool esp_ble_conn_pending_take(uint32_t attempt_id, ble_addr_t *addr)
 {
-    esp_ble_conn_pending_t *pending = NULL;
-
     if (!esp_ble_conn_mgr_lock()) {
-        return;
+        return false;
     }
-    if (!SLIST_EMPTY(&s_mgr_ctx.pending_list)) {
-        pending = SLIST_FIRST(&s_mgr_ctx.pending_list);
-        SLIST_REMOVE_HEAD(&s_mgr_ctx.pending_list, next);
+    esp_ble_conn_pending_t *pending = SLIST_FIRST(&s_mgr_ctx.pending_list);
+    if (!pending || pending->attempt_id != attempt_id) {
+        esp_ble_conn_mgr_unlock();
+        return false;
     }
+    SLIST_REMOVE_HEAD(&s_mgr_ctx.pending_list, next);
     esp_ble_conn_mgr_unlock();
-    if (pending) {
-        free(pending);
+    if (addr) {
+        addr->type = pending->peer_addr_type;
+        memcpy(addr->val, pending->peer_addr, sizeof(addr->val));
     }
+    free(pending);
+    return true;
+}
+
+static bool esp_ble_conn_on_outgoing_connect_failed(uint32_t attempt_id, ble_addr_t *addr)
+{
+    bool pending_removed = esp_ble_conn_pending_take(attempt_id, addr);
+    if (pending_removed && s_connect_cancelling) {
+        s_connect_cancelling = false;
+        if (s_connect_cancel_sem) {
+            xSemaphoreGive(s_connect_cancel_sem);
+        }
+    }
+    return pending_removed;
 }
 #endif
 
@@ -1681,6 +2073,7 @@ static esp_err_t esp_ble_conn_event_send(esp_ble_conn_session_t *conn_session, e
 static esp_ble_conn_character_t *esp_ble_conn_find_character_with_uuid(const ble_uuid_t *ble_uuid)
 {
     svc_uuid_t *svc_uuid = NULL;
+    esp_ble_conn_character_t *found = NULL;
     uint8_t type = 0;
     esp_ble_conn_uuid_t uuid;
 
@@ -1701,27 +2094,129 @@ static esp_ble_conn_character_t *esp_ble_conn_find_character_with_uuid(const ble
             break;
     }
 
+    if (!esp_ble_conn_gatt_lock()) {
+        return NULL;
+    }
     SLIST_FOREACH(svc_uuid, &s_conn_session->uuid_list, next) {
+        if (svc_uuid->conn_handle != BLE_CONN_HANDLE_INVALID) {
+            continue;
+        }
         for (int i = 0; i < svc_uuid->svc.nu_lookup_count; i ++) {
             if (BLE_UUID_CMP(type, svc_uuid->svc.nu_lookup[i].uuid, uuid)) {
-                return &svc_uuid->svc.nu_lookup[i];
+                found = &svc_uuid->svc.nu_lookup[i];
+                goto done;
             }
         }
     }
 
+done:
+    esp_ble_conn_gatt_unlock();
+    return found;
+}
+
+static esp_ble_conn_character_t *esp_ble_conn_find_character_with_handle(uint16_t attr_handle)
+{
+    svc_uuid_t *svc_uuid = NULL;
+    esp_ble_conn_character_t *found = NULL;
+
+    if (!s_conn_session || attr_handle == 0 || !esp_ble_conn_gatt_lock()) {
+        return NULL;
+    }
+
+    SLIST_FOREACH(svc_uuid, &s_conn_session->uuid_list, next) {
+        if (svc_uuid->conn_handle != BLE_CONN_HANDLE_INVALID || !svc_uuid->chr_handles) {
+            continue;
+        }
+        for (int i = 0; i < svc_uuid->svc.nu_lookup_count; i++) {
+            if (svc_uuid->chr_handles[i] == attr_handle) {
+                found = &svc_uuid->svc.nu_lookup[i];
+                goto done;
+            }
+        }
+    }
+
+done:
+    esp_ble_conn_gatt_unlock();
+    return found;
+}
+
+static size_t esp_ble_conn_svc_list_count(void)
+{
+    size_t n = 0;
+    svc_uuid_t *svc_uuid = NULL;
+
+    if (!s_conn_session) {
+        return 0;
+    }
+
+    SLIST_FOREACH(svc_uuid, &s_conn_session->uuid_list, next) {
+        if (svc_uuid->conn_handle == BLE_CONN_HANDLE_INVALID) {
+            n++;
+        }
+    }
+
+    return n;
+}
+
+static svc_uuid_t *esp_ble_conn_svc_at_from_oldest(size_t index)
+{
+    size_t n;
+    size_t from_head;
+    size_t i = 0;
+    svc_uuid_t *svc_uuid = NULL;
+
+    n = esp_ble_conn_svc_list_count();
+    if (index >= n) {
+        return NULL;
+    }
+
+    from_head = n - 1 - index;
+    SLIST_FOREACH(svc_uuid, &s_conn_session->uuid_list, next) {
+        if (svc_uuid->conn_handle != BLE_CONN_HANDLE_INVALID) {
+            continue;
+        }
+        if (i == from_head) {
+            return svc_uuid;
+        }
+        i++;
+    }
+
     return NULL;
 }
 
-static attr_mbuf_t *esp_ble_conn_find_attr_with_uuid(uint8_t type, esp_ble_conn_uuid_t uuid)
+static void esp_ble_conn_chr_set_handle(esp_ble_conn_character_t *chr, uint16_t attr_handle)
+{
+    svc_uuid_t *svc_uuid = NULL;
+
+    if (!chr || !s_conn_session) {
+        return;
+    }
+
+    SLIST_FOREACH(svc_uuid, &s_conn_session->uuid_list, next) {
+        if (svc_uuid->conn_handle != BLE_CONN_HANDLE_INVALID ||
+                !svc_uuid->svc.nu_lookup || !svc_uuid->chr_handles) {
+            continue;
+        }
+        if (chr >= svc_uuid->svc.nu_lookup &&
+                chr < svc_uuid->svc.nu_lookup + svc_uuid->svc.nu_lookup_count) {
+            svc_uuid->chr_handles[(int)(chr - svc_uuid->svc.nu_lookup)] = attr_handle;
+            return;
+        }
+    }
+}
+
+static attr_mbuf_t *esp_ble_conn_find_attr_with_uuid(uint16_t conn_handle, uint8_t type,
+                                                     esp_ble_conn_uuid_t uuid)
 {
     attr_mbuf_t *attr_mbuf = NULL;
 
     SLIST_FOREACH(attr_mbuf, &s_conn_session->mbuf_list, next) {
-        if (!attr_mbuf) {
+        if (!attr_mbuf || attr_mbuf->conn_handle != conn_handle) {
             continue;
         }
 
-        if (BLE_UUID_CMP(type, attr_mbuf->uuid, uuid)) {
+        if (attr_mbuf->conn_handle == conn_handle &&
+                (BLE_UUID_CMP(type, attr_mbuf->uuid, uuid))) {
             return attr_mbuf;
         }
     }
@@ -1729,12 +2224,13 @@ static attr_mbuf_t *esp_ble_conn_find_attr_with_uuid(uint8_t type, esp_ble_conn_
     return NULL;
 }
 
-static attr_mbuf_t *esp_ble_conn_find_attr_with_handle(uint16_t attr_handle)
+static attr_mbuf_t *esp_ble_conn_find_attr_with_handle(uint16_t conn_handle, uint16_t attr_handle)
 {
     attr_mbuf_t *attr_mbuf = NULL;
 
     SLIST_FOREACH(attr_mbuf, &s_conn_session->mbuf_list, next) {
-        if (attr_mbuf && attr_mbuf->attr_handle == attr_handle) {
+        if (attr_mbuf && attr_mbuf->conn_handle == conn_handle &&
+                attr_mbuf->attr_handle == attr_handle) {
             return attr_mbuf;
         }
     }
@@ -1742,11 +2238,26 @@ static attr_mbuf_t *esp_ble_conn_find_attr_with_handle(uint16_t attr_handle)
     return NULL;
 }
 
-static esp_err_t esp_ble_conn_on_gatts_attr_value_set(uint16_t attr_handle, const ble_uuid_t *ble_uuid, uint16_t outlen, uint8_t *outbuf)
+static esp_err_t esp_ble_conn_on_gatts_attr_value_set(uint16_t conn_handle, uint16_t attr_handle,
+                                                       const ble_uuid_t *ble_uuid, uint16_t outlen, uint8_t *outbuf)
 {
-    attr_mbuf_t *attr_mbuf = esp_ble_conn_find_attr_with_handle(attr_handle);
+    attr_mbuf_t *attr_mbuf = NULL;
+    esp_ble_conn_link_t *link = NULL;
     uint8_t type = 0;
-    esp_ble_conn_uuid_t uuid;
+    esp_ble_conn_uuid_t uuid = {0};
+
+    if (!s_conn_session || !ble_uuid || !esp_ble_conn_gatt_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (conn_handle != BLE_CONN_HANDLE_INVALID) {
+        link = esp_ble_conn_link_find_by_handle(conn_handle);
+        if (!link) {
+            esp_ble_conn_gatt_unlock();
+            return ESP_ERR_INVALID_STATE;
+        }
+        esp_ble_conn_link_unref(link);
+    }
+    attr_mbuf = esp_ble_conn_find_attr_with_handle(conn_handle, attr_handle);
 
     switch (ble_uuid->type) {
         case BLE_UUID_TYPE_16:
@@ -1762,16 +2273,19 @@ static esp_err_t esp_ble_conn_on_gatts_attr_value_set(uint16_t attr_handle, cons
             memcpy(uuid.uuid128, BLE_UUID128(ble_uuid)->value, BLE_UUID128_VAL_LEN);
             break;
         default:
-            break;
+            esp_ble_conn_gatt_unlock();
+            return ESP_ERR_INVALID_ARG;
     }
 
     if (!attr_mbuf) {
         attr_mbuf = calloc(1, sizeof(attr_mbuf_t));
         if (!attr_mbuf) {
             ESP_LOGE(TAG, "Failed to allocate memory for storing outbuf and outlen");
+            esp_ble_conn_gatt_unlock();
             return ESP_ERR_NO_MEM;
         }
         SLIST_INSERT_HEAD(&s_conn_session->mbuf_list, attr_mbuf, next);
+        attr_mbuf->conn_handle = conn_handle;
         attr_mbuf->attr_handle = attr_handle;
         attr_mbuf->type = type;
         memcpy(&attr_mbuf->uuid, &uuid, sizeof(uuid));
@@ -1780,31 +2294,70 @@ static esp_err_t esp_ble_conn_on_gatts_attr_value_set(uint16_t attr_handle, cons
             free(attr_mbuf->outbuf);
             attr_mbuf->outbuf = NULL;
         }
+        /* A peer may re-enumerate and reuse a handle for another characteristic. */
+        attr_mbuf->type = type;
+        memcpy(&attr_mbuf->uuid, &uuid, sizeof(uuid));
     }
 
     attr_mbuf->outbuf = outbuf;
     attr_mbuf->outlen = outlen;
 
+    esp_ble_conn_gatt_unlock();
     return ESP_OK;
 }
 
-static esp_err_t esp_ble_conn_on_gatts_attr_value_get(uint16_t attr_handle, uint16_t *outlen, uint8_t **outbuf)
+static esp_err_t esp_ble_conn_on_gatts_attr_value_get(uint16_t conn_handle, uint16_t attr_handle,
+                                                       uint16_t *outlen, uint8_t **outbuf)
 {
-    attr_mbuf_t *attr_mbuf = esp_ble_conn_find_attr_with_handle(attr_handle);
+    attr_mbuf_t *attr_mbuf = NULL;
+
+    if (!outlen || !outbuf || !esp_ble_conn_gatt_lock()) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    attr_mbuf = esp_ble_conn_find_attr_with_handle(conn_handle, attr_handle);
 
     if (!attr_mbuf) {
         ESP_LOGE(TAG, "Outbuf with handle %d not found", attr_handle);
+        esp_ble_conn_gatt_unlock();
         return ESP_ERR_NOT_FOUND;
     }
 
     *outbuf = attr_mbuf->outbuf;
     *outlen = attr_mbuf->outlen;
 
+    esp_ble_conn_gatt_unlock();
     return ESP_OK;
 }
 
+/* PAwR owns the set even when the AP temporarily disables extended advertising
+ * for an ACL. Automatic advertising restarts would reconfigure the live train. */
+static bool esp_ble_conn_pawr_owns_instance(esp_ble_conn_session_t *conn_session)
+{
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP) && BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
+    return conn_session && conn_session->pawr_params_set;
+#else
+    (void)conn_session;
+    return false;
+#endif
+}
+
+/* A peripheral holding a periodic sync (PAST/PAwR) must not connectable-
+ * advertise: on a single radio that starves sync reception, so the AP's
+ * PAwR AUX_CONNECT_REQ never reaches the peer. Handle 0 is a valid sync
+ * handle, so occupancy is tracked with a separate flag. */
+static bool esp_ble_conn_periodic_sync_held(esp_ble_conn_session_t *conn_session)
+{
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && \
+    (defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER))
+    return conn_session && conn_session->periodic_sync_active;
+#else
+    (void)conn_session;
+    return false;
+#endif
+}
+
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV) && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV)
-static void esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session)
+static esp_err_t esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session)
 {
     esp_err_t rc = ESP_OK;
 
@@ -1812,28 +2365,45 @@ static void esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session
     struct os_mbuf *data = NULL;
 
     memset(&adv_params, 0, sizeof(adv_params));
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+    if (conn_session->pawr_params_set) {
+        adv_params.include_tx_power = conn_session->pawr_params.include_tx_power ? 1 : 0;
+        adv_params.itvl_min = conn_session->pawr_params.itvl_min;
+        adv_params.itvl_max = conn_session->pawr_params.itvl_max;
+        adv_params.num_subevents = conn_session->pawr_params.num_subevents;
+        adv_params.subevent_interval = conn_session->pawr_params.subevent_interval;
+        adv_params.response_slot_delay = conn_session->pawr_params.response_slot_delay;
+        adv_params.response_slot_spacing = conn_session->pawr_params.response_slot_spacing;
+        adv_params.num_response_slots = conn_session->pawr_params.num_response_slots;
+    } else {
+        adv_params.include_tx_power = (CONFIG_BLE_CONN_MGR_PERIODIC_ADV_CAP & BIT(0));
+        adv_params.itvl_min = 160;
+        adv_params.itvl_max = 240;
+    }
+#else
     adv_params.include_tx_power = (CONFIG_BLE_CONN_MGR_PERIODIC_ADV_CAP & BIT(0));
     adv_params.itvl_min = 160;
     adv_params.itvl_max = 240;
+#endif
 
     rc = ble_gap_periodic_adv_configure(conn_session->ext_adv_handle, &adv_params);
     if (rc) {
         ESP_LOGE(TAG, "Configure periodic advertising error; rc=%d", rc);
-        return;
+        return ESP_FAIL;
     }
 
     if (conn_session->per_adv_data_buf) {
         data = os_msys_get_pkthdr(conn_session->per_adv_data_len, 0);
         if (!data) {
             ESP_LOGE(TAG, "Allocate memory for periodic adv data error!");
-            return;
+            return ESP_ERR_NO_MEM;
         }
 
         rc = os_mbuf_append(data, conn_session->per_adv_data_buf, conn_session->per_adv_data_len);
-        if (rc){
+        if (rc) {
             ESP_LOGE(TAG, "Append periodic adv data onto a mbuf error; rc=%d", rc);
             os_mbuf_free_chain(data);
-            return;
+            return ESP_FAIL;
         }
 
 #if MYNEWT_VAL(BLE_PERIODIC_ADV_ENH)
@@ -1843,22 +2413,31 @@ static void esp_ble_conn_periodic_advertise(esp_ble_conn_session_t *conn_session
 #endif
         if (rc != 0) {
             ESP_LOGE(TAG, "Setting periodic adv data error; rc = %d", rc);
-            return;
+            return ESP_FAIL;
         }
     }
 
+#if MYNEWT_VAL(BLE_PERIODIC_ADV_ENH)
+    {
+        struct ble_gap_periodic_adv_start_params start_params;
+        memset(&start_params, 0, sizeof(start_params));
+        rc = ble_gap_periodic_adv_start(conn_session->ext_adv_handle, &start_params);
+    }
+#else
     rc = ble_gap_periodic_adv_start(conn_session->ext_adv_handle);
+#endif
     if (rc) {
         ESP_LOGE(TAG, "Start periodic advertising error; rc=%d", rc);
-        return;
+        return ESP_FAIL;
     }
 
     ESP_LOGD(TAG, "Instance %u started (periodic)", conn_session->ext_adv_handle);
+    return ESP_OK;
 }
 #endif
 
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
-static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session)
+static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session, bool start_periodic)
 {
     esp_err_t rc = ESP_OK;
 
@@ -1948,6 +2527,26 @@ static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session
     /* configure instance */
     rc = ble_gap_ext_adv_configure(conn_session->ext_adv_handle, &adv_params, NULL,
                                    esp_ble_conn_gap_event, conn_session);
+    if (rc == BLE_HS_EBUSY) {
+        /* The instance is still enabled, which ble_gap_ext_adv_configure()
+           refuses to reprogram. Stop it and take one more run: returning here
+           leaves the instance advertising with the previous parameters, which
+           is harder to notice than a failure to advertise at all.
+
+           Only disable the instance once it is known to be enabled. A PAwR
+           train shares this instance, and toggling its enable state under a
+           configured periodic train upsets the controller's subevent
+           scheduler. */
+        int stop_rc = ble_gap_ext_adv_stop(conn_session->ext_adv_handle);
+        /* EALREADY means the set ended between the two calls (a connection, or
+           duration expiry). The disable was still sent, so the retry is valid. */
+        if (stop_rc != 0 && stop_rc != BLE_HS_EALREADY) {
+            ESP_LOGE(TAG, "Stop extended advertising instance for reconfigure error; rc=%d", stop_rc);
+            return ESP_FAIL;
+        }
+        rc = ble_gap_ext_adv_configure(conn_session->ext_adv_handle, &adv_params, NULL,
+                                       esp_ble_conn_gap_event, conn_session);
+    }
     if (rc) {
         ESP_LOGE(TAG, "Configure extended advertising instance error; rc=%d", rc);
         return ESP_FAIL;
@@ -1969,8 +2568,8 @@ static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session
     }
 
     memset(&fields, 0, sizeof(fields));
-#if !defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV)
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+#if !defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV)
     fields.tx_pwr_lvl_is_present = 1;
     fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
 #endif
@@ -1978,6 +2577,26 @@ static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session
     if (fields.name) {
         fields.name_len = strlen((const char *)fields.name);
         fields.name_is_complete = 1;
+    }
+
+    ble_uuid16_t adv_uuid16;
+    ble_uuid128_t adv_uuid128;
+    if (!conn_session->adv_data_buf && conn_session->adv_data_auto_include_uuid) {
+        if (conn_session->adv_data_auto_uuid_type == 0 ||
+                conn_session->adv_data_auto_uuid_type == BLE_CONN_UUID_TYPE_16) {
+            adv_uuid16 = (ble_uuid16_t)BLE_UUID16_INIT(conn_session->adv_data_auto_uuid16);
+            fields.uuids16 = &adv_uuid16;
+            fields.num_uuids16 = 1;
+            fields.uuids16_is_complete = 1;
+        } else if (conn_session->adv_data_auto_uuid_type == BLE_CONN_UUID_TYPE_128) {
+            memset(&adv_uuid128, 0, sizeof(adv_uuid128));
+            adv_uuid128.u.type = BLE_UUID_TYPE_128;
+            memcpy(adv_uuid128.value, conn_session->adv_data_auto_uuid128,
+                   sizeof(adv_uuid128.value));
+            fields.uuids128 = &adv_uuid128;
+            fields.num_uuids128 = 1;
+            fields.uuids128_is_complete = 1;
+        }
     }
 
     if (conn_session->adv_data_buf) {
@@ -2075,7 +2694,11 @@ static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session
     }
 
 #if defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV) && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV)
-    esp_ble_conn_periodic_advertise(conn_session);
+    if (start_periodic && !adv_params.connectable && !adv_params.scannable && !adv_params.legacy_pdu) {
+        return esp_ble_conn_periodic_advertise(conn_session);
+    }
+#else
+    (void)start_periodic;
 #endif
 
     ESP_LOGD(TAG, "Instance %u started (extended)", conn_session->ext_adv_handle);
@@ -2083,44 +2706,52 @@ static esp_err_t esp_ble_conn_ext_advertise(esp_ble_conn_session_t *conn_session
 }
 #endif /* BLE_CONN_MGR_NIMBLE_USE_EXT_GAP */
 
+#if !BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
+static uint8_t esp_ble_conn_legacy_adv_disc_flags(const esp_ble_conn_session_t *conn_session);
+#endif
+
 static esp_err_t esp_ble_conn_advertise(esp_ble_conn_session_t *conn_session)
 {
+    /* Defense in depth: never start connectable ADV while a periodic sync is
+     * held. NimBLE's internal slave 0x3e path can still bypass this; disable
+     * CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT on synced peripherals. */
+    if (esp_ble_conn_periodic_sync_held(conn_session)) {
+        ESP_LOGD(TAG, "Refuse advertise; periodic sync held");
+        return ESP_OK;
+    }
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
     esp_err_t err = esp_ble_conn_ext_adv_handle_assign(conn_session, conn_session->adv_params_cfg.adv_handle);
     if (err != ESP_OK) {
         return err;
     }
-    return esp_ble_conn_ext_advertise(conn_session);
+    return esp_ble_conn_ext_advertise(conn_session, true);
 #else
     esp_err_t rc = ESP_OK;
 
     struct ble_gap_adv_params adv_params;
     struct ble_hs_adv_fields fields;
 
-    memset(&fields, 0, sizeof(fields));
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.tx_pwr_lvl_is_present = 1;
-    fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
-
-    fields.name = (const uint8_t *)ble_svc_gap_device_name();
-    if (fields.name) {
-        fields.name_len = strlen((const char *)fields.name);
-        fields.name_is_complete = 1;
-    }
-
-    fields.num_uuids128 = 1;
-    fields.uuids128_is_complete = 1;
-
-    rc = ble_gap_adv_set_fields(&fields);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "error setting advertisement data; rc=%d", rc);
-        return ESP_FAIL;
-    }
-
     if (conn_session->adv_data_buf) {
         rc = ble_gap_adv_set_data(conn_session->adv_data_buf, conn_session->adv_data_len);
         if (rc != 0) {
-            ESP_LOGE(TAG, "Error in setting name; rc = %d", rc);
+            ESP_LOGE(TAG, "Error in setting advertisement data; rc = %d", rc);
+            return ESP_FAIL;
+        }
+    } else {
+        memset(&fields, 0, sizeof(fields));
+        fields.flags = esp_ble_conn_legacy_adv_disc_flags(conn_session);
+        fields.tx_pwr_lvl_is_present = 1;
+        fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
+
+        fields.name = (const uint8_t *)ble_svc_gap_device_name();
+        if (fields.name) {
+            fields.name_len = strlen((const char *)fields.name);
+            fields.name_is_complete = 1;
+        }
+
+        rc = ble_gap_adv_set_fields(&fields);
+        if (rc != 0) {
+            ESP_LOGE(TAG, "error setting advertisement data; rc=%d", rc);
             return ESP_FAIL;
         }
     }
@@ -2150,15 +2781,26 @@ static esp_err_t esp_ble_conn_advertise(esp_ble_conn_session_t *conn_session)
     if (rc != 0) {
         if (rc == BLE_HS_EDISABLED) {
             ESP_LOGD(TAG, "BLE Host is disabled !!");
-        } else {
-            ESP_LOGE(TAG, "Error enabling advertisement; rc = %d", rc);
+            return ESP_FAIL;
         }
         if (rc == BLE_HS_EALREADY) {
+            ESP_LOGD(TAG, "Advertising already active");
             return ESP_ERR_INVALID_STATE;
         }
+        ESP_LOGE(TAG, "Error enabling advertisement; rc = %d", rc);
         return ESP_FAIL;
     }
     return ESP_OK;
+#endif
+}
+
+static void esp_ble_conn_resume_advertising_after_gap(esp_ble_conn_session_t *conn_session)
+{
+    if (!conn_session) {
+        return;
+    }
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    (void)esp_ble_conn_advertise(conn_session);
 #endif
 }
 
@@ -2182,7 +2824,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             if (ed->sid == (uint8_t)BLE_CONN_MGR_EXT_PSI_AUTO_SID) {
                 /* One active sync per session; NimBLE returns EALREADY if already synced, EBUSY if create is in flight.
                  * Do not break out of EXT_DISC: apps still need SCAN_RESULT for extended ADV reassembly / filtering. */
-                if (conn_session->periodic_sync_handle == 0 && !s_periodic_sync_create_pending) {
+                if (!conn_session->periodic_sync_active && !s_periodic_sync_create_pending) {
                     ble_addr_t per_addr;
                     struct ble_gap_periodic_sync_params params;
                     int sync_rc;
@@ -2213,6 +2855,8 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             result->addr_type = ed->addr.type;
             memcpy(result->addr, ed->addr.val, sizeof(result->addr));
             result->rssi = ed->rssi;
+            result->is_connectable = (ed->props & BLE_HCI_ADV_CONN_MASK) &&
+                                     !(ed->props & BLE_HCI_ADV_SCAN_RSP_MASK);
             result->ext_data_status = ed->data_status;
             result->prim_phy = ed->prim_phy;
             result->sec_phy = ed->sec_phy;
@@ -2231,7 +2875,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             if (s_mgr_ctx.scan_cb) {
                 /* result is valid only for the duration of scan_cb; do not retain pointers after return. */
                 if (s_mgr_ctx.scan_cb(result, s_mgr_ctx.scan_cb_arg)) {
-                    esp_ble_conn_should_connect(ed);
+                    esp_ble_conn_should_connect(ed, conn_session->auto_connect_timeout_ms);
                 }
             } else if (conn_session->remote_name) {
                 struct ble_hs_adv_fields fields;
@@ -2248,7 +2892,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 if (fields.name != NULL && conn_session->remote_name != NULL &&
                     fields.name_len == strlen((const char *)conn_session->remote_name) &&
                     !memcmp(fields.name, conn_session->remote_name, fields.name_len)) {
-                    esp_ble_conn_should_connect(ed);
+                    esp_ble_conn_should_connect(ed, conn_session->auto_connect_timeout_ms);
                 }
             } else {
                 if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_SCAN_RESULT, result, sizeof(*result),
@@ -2270,6 +2914,8 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 result->addr_type = event->disc.addr.type;
                 memcpy(result->addr, event->disc.addr.val, sizeof(result->addr));
                 result->rssi = event->disc.rssi;
+                result->is_connectable = event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND ||
+                                         event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_DIR_IND;
                 result->ext_data_status = ESP_BLE_CONN_SCAN_EXT_STATUS_LEGACY;
                 result->prim_phy = 0;
                 result->sec_phy = 0;
@@ -2280,7 +2926,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 }
                 if (s_mgr_ctx.scan_cb) {
                     if (s_mgr_ctx.scan_cb(result, s_mgr_ctx.scan_cb_arg)) {
-                        esp_ble_conn_should_connect_from_disc(&event->disc);
+                        esp_ble_conn_should_connect_from_disc(&event->disc, conn_session->auto_connect_timeout_ms);
                     }
                 } else if (conn_session->remote_name) {
                     struct ble_hs_adv_fields fields;
@@ -2292,7 +2938,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                     if (fields.name != NULL && conn_session->remote_name != NULL &&
                         fields.name_len == strlen((const char *)conn_session->remote_name) &&
                         !memcmp(fields.name, conn_session->remote_name, fields.name_len)) {
-                        esp_ble_conn_should_connect_from_disc(&event->disc);
+                        esp_ble_conn_should_connect_from_disc(&event->disc, conn_session->auto_connect_timeout_ms);
                     }
                 } else {
                     if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_SCAN_RESULT, result, sizeof(*result),
@@ -2308,26 +2954,37 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             break;
         case BLE_GAP_EVENT_NOTIFY_RX:
             ESP_LOGD(TAG, "received %s; conn_handle=%d attr_handle=%d "
-                    "attr_len=%d\n",
-                    event->notify_rx.indication ?
-                    "indication" :
-                    "notification",
-                    event->notify_rx.conn_handle,
-                    event->notify_rx.attr_handle,
-                    OS_MBUF_PKTLEN(event->notify_rx.om));
+                     "attr_len=%d\n",
+                     event->notify_rx.indication ?
+                     "indication" :
+                     "notification",
+                     event->notify_rx.conn_handle,
+                     event->notify_rx.attr_handle,
+                     OS_MBUF_PKTLEN(event->notify_rx.om));
             svc_uuid_t *svc = NULL;
             chr_uuid_t *chr = NULL;
+            ble_uuid_any_t notify_uuid = {0};
+            bool notify_chr_found = false;
 
-            SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
-                chr = esp_ble_conn_chr_uuid_find(svc, event->notify_rx.attr_handle, &chr);
-                if (chr) {
-                    break;
+            if (esp_ble_conn_gatt_lock()) {
+                SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
+                    if (svc->conn_handle != event->notify_rx.conn_handle) {
+                        continue;
+                    }
+                    chr = esp_ble_conn_chr_uuid_find(svc, event->notify_rx.attr_handle, &chr);
+                    if (chr) {
+                        notify_uuid = chr->chr.uuid;
+                        notify_chr_found = true;
+                        break;
+                    }
                 }
+                esp_ble_conn_gatt_unlock();
             }
 
-            if (!chr) {
-                ESP_LOGE(TAG, "Incorrect attr_handle %d with %s received", event->notify_rx.attr_handle,
-                              event->notify_rx.indication ? "indication" : "notification");
+            if (!notify_chr_found) {
+                /* Discovery may still be in progress; gatt_session also consumes NOTIFY_RX. */
+                ESP_LOGD(TAG, "Unknown attr_handle %d with %s received", event->notify_rx.attr_handle,
+                         event->notify_rx.indication ? "indication" : "notification");
             } else {
                 esp_ble_conn_data_t conn_data = {
                     .write_conn_id = event->notify_rx.conn_handle,
@@ -2347,19 +3004,20 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                     return BLE_ATT_ERR_UNLIKELY;
                 }
 
-                conn_data.type = chr->chr.uuid.u.type;
-                ble_uuid_flat(&chr->chr.uuid.u, &conn_data.uuid);
-                rc = esp_ble_conn_on_gatts_attr_value_set(event->notify_rx.attr_handle, &chr->chr.uuid.u, conn_data.data_len, conn_data.data);
-                /* On success, ownership passes to app (handler must free conn_data.data). On failure, clear attr cache and free buffer. */
+                conn_data.type = notify_uuid.u.type;
+                ble_uuid_flat(&notify_uuid.u, &conn_data.uuid);
+                /* esp_event copies the structure, not data. On success the handler owns
+                 * conn_data.data and must free it, as documented by esp_ble_conn_data_t. */
                 if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_DATA_RECEIVE,
                                    &conn_data, sizeof(conn_data), portMAX_DELAY) != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to post DATA_RECEIVE event");
-                    esp_ble_conn_on_gatts_attr_value_set(event->notify_rx.attr_handle, &chr->chr.uuid.u, 0, NULL);
                     free(conn_data.data);
                 }
             }
             break;
-#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC)
+#endif /* CONFIG_BLE_CONN_MGR_ROLE_CENTRAL || BOTH */
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && \
+(defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER))
         case BLE_GAP_EVENT_PERIODIC_SYNC:
             ESP_LOGD(TAG, "BLE_GAP_EVENT_PERIODIC_SYNC");
 #if CONFIG_BLE_CONN_MGR_PERIODIC_SYNC && (BLE_CONN_MGR_EXT_PSI_AUTO_SID >= 0)
@@ -2371,6 +3029,7 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             if (event->periodic_sync.status != 0) {
                 ESP_LOGW(TAG, "Periodic sync establishment failed; status=%u", (unsigned)event->periodic_sync.status);
                 conn_session->periodic_sync_handle = 0;
+                conn_session->periodic_sync_active = false;
             } else {
                 periodic_sync.sync_handle = event->periodic_sync.sync_handle;
                 periodic_sync.sid = event->periodic_sync.sid;
@@ -2379,6 +3038,13 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 periodic_sync.adv_clk_accuracy = event->periodic_sync.adv_clk_accuracy;
                 memcpy(periodic_sync.adv_addr, event->periodic_sync.adv_addr.val, 6);
                 conn_session->periodic_sync_handle = event->periodic_sync.sync_handle;
+                conn_session->periodic_sync_active = true;
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP) && MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
+                periodic_sync.num_subevents = event->periodic_sync.num_subevents;
+                periodic_sync.subevent_interval = event->periodic_sync.subevent_interval;
+                periodic_sync.response_slot_delay = event->periodic_sync.response_slot_delay;
+                periodic_sync.response_slot_spacing = event->periodic_sync.response_slot_spacing;
+#endif
             }
             if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_PERIODIC_SYNC, &periodic_sync, sizeof(periodic_sync),
                                portMAX_DELAY) != ESP_OK) {
@@ -2411,6 +3077,10 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 if (dl != 0) {
                     memcpy(periodic_report.data, src, (size_t)dl);
                 }
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP) && MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
+                periodic_report.event_counter = event->periodic_report.event_counter;
+                periodic_report.subevent = event->periodic_report.subevent;
+#endif
                 if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_PERIODIC_REPORT, &periodic_report,
                                    sizeof(periodic_report), portMAX_DELAY) != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to post PERIODIC_REPORT");
@@ -2425,23 +3095,127 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             esp_ble_conn_periodic_sync_lost_t periodic_sync_lost;
             memcpy(&periodic_sync_lost, &event->periodic_sync_lost, sizeof(esp_ble_conn_periodic_sync_lost_t));
             conn_session->periodic_sync_handle = 0;
+            conn_session->periodic_sync_active = false;
             /* NimBLE has already torn down the sync; ble_gap_periodic_adv_sync_terminate would return ENOTCONN. */
             if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_PERIODIC_SYNC_LOST, &periodic_sync_lost,
                                sizeof(esp_ble_conn_periodic_sync_lost_t), portMAX_DELAY) != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to post PERIODIC_SYNC_LOST");
             }
+            /* Sync acquisition suppresses connectable advertising (a synced
+             * peripheral must stay on the periodic train). Losing that train
+             * — AP reboot, sync timeout — has to bring advertising back, or
+             * the peer stays Unsynchronized and invisible to ACL connect.
+             * A PAwR advertiser owns this instance and must not be restarted. */
+            if (!esp_ble_conn_pawr_owns_instance(conn_session)) {
+                ESP_LOGW(TAG, "Periodic sync lost; restart connectable advertising");
+                (void)esp_ble_conn_advertise(conn_session);
+            }
+            break;
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER) && MYNEWT_VAL(BLE_PERIODIC_ADV_SYNC_TRANSFER)
+        case BLE_GAP_EVENT_PERIODIC_TRANSFER:
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP) && MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
+        /* A PAwR train is handed over with the V2 event, the only one carrying
+         * the subevent layout the receiver needs before it can pick a subevent. */
+        case BLE_GAP_EVENT_PERIODIC_TRANSFER_V2:
+#endif
+            ESP_LOGD(TAG, "BLE_GAP_EVENT_PERIODIC_TRANSFER type=%u", event->type);
+            {
+                esp_ble_conn_periodic_transfer_t transfer;
+                memset(&transfer, 0, sizeof(transfer));
+                transfer.status = event->periodic_transfer.status;
+                transfer.conn_handle = event->periodic_transfer.conn_handle;
+                transfer.service_data = event->periodic_transfer.service_data;
+                if (event->periodic_transfer.status == 0) {
+                    transfer.sync_handle = event->periodic_transfer.sync_handle;
+                    transfer.sid = event->periodic_transfer.sid;
+                    transfer.adv_phy = event->periodic_transfer.adv_phy;
+                    transfer.per_adv_itvl = event->periodic_transfer.per_adv_itvl;
+                    transfer.adv_clk_accuracy = event->periodic_transfer.adv_clk_accuracy;
+                    memcpy(transfer.adv_addr, event->periodic_transfer.adv_addr.val, 6);
+                    conn_session->periodic_sync_handle = event->periodic_transfer.sync_handle;
+                    conn_session->periodic_sync_active = true;
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP) && MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
+                    transfer.num_subevents = event->periodic_transfer.num_subevents;
+                    transfer.subevent_interval = event->periodic_transfer.subevent_interval;
+                    transfer.response_slot_delay = event->periodic_transfer.response_slot_delay;
+                    transfer.response_slot_spacing = event->periodic_transfer.response_slot_spacing;
+#endif
+                } else {
+                    ESP_LOGW(TAG, "Periodic transfer failed; status=%u", (unsigned)event->periodic_transfer.status);
+                }
+                if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_PERIODIC_TRANSFER, &transfer,
+                                   sizeof(transfer), portMAX_DELAY) != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to post PERIODIC_TRANSFER");
+                }
+            }
             break;
 #endif
+#endif
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP) && \
+    MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
+        case BLE_GAP_EVENT_PER_SUBEV_DATA_REQ:
+            ESP_LOGD(TAG, "BLE_GAP_EVENT_PER_SUBEV_DATA_REQ");
+            {
+                esp_ble_conn_pawr_subev_data_req_t req;
+                req.adv_handle = event->periodic_adv_subev_data_req.adv_handle;
+                req.subevent_start = event->periodic_adv_subev_data_req.subevent_start;
+                req.subevent_data_count = event->periodic_adv_subev_data_req.subevent_data_count;
+                if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_PER_SUBEV_DATA_REQ, &req,
+                                   sizeof(req), portMAX_DELAY) != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to post PER_SUBEV_DATA_REQ");
+                }
+            }
+            break;
+        case BLE_GAP_EVENT_PER_SUBEV_RESP:
+            ESP_LOGD(TAG, "BLE_GAP_EVENT_PER_SUBEV_RESP");
+            {
+                uint8_t dl = event->periodic_adv_response.data_length;
+                const uint8_t *src = event->periodic_adv_response.data;
+
+                if (dl != 0 && src == NULL) {
+                    ESP_LOGW(TAG, "PER_SUBEV_RESP: len=%u data=NULL; drop", (unsigned)dl);
+                    dl = 0;
+                }
+                if (dl > ESP_BLE_CONN_PERIODIC_REPORT_DATA_MAX_LEN) {
+                    ESP_LOGW(TAG, "PER_SUBEV_RESP: len=%u exceeds max=%u; truncate",
+                             (unsigned)dl, (unsigned)ESP_BLE_CONN_PERIODIC_REPORT_DATA_MAX_LEN);
+                    dl = ESP_BLE_CONN_PERIODIC_REPORT_DATA_MAX_LEN;
+                }
+
+                esp_ble_conn_pawr_subev_resp_t resp = {0};
+                resp.subevent = event->periodic_adv_response.subevent;
+                resp.adv_handle = event->periodic_adv_response.adv_handle;
+                resp.tx_status = event->periodic_adv_response.tx_status;
+                resp.tx_power = event->periodic_adv_response.tx_power;
+                resp.rssi = event->periodic_adv_response.rssi;
+                resp.cte_type = event->periodic_adv_response.cte_type;
+                resp.response_slot = event->periodic_adv_response.response_slot;
+                resp.data_status = event->periodic_adv_response.data_status;
+                resp.data_length = dl;
+                if (dl != 0) {
+                    memcpy(resp.data, src, (size_t)dl);
+                }
+                if (esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_PER_SUBEV_RESP, &resp,
+                                   sizeof(resp), portMAX_DELAY) != ESP_OK) {
+                    ESP_LOGE(TAG, "Failed to post PER_SUBEV_RESP");
+                }
+            }
+            break;
 #endif
         case BLE_GAP_EVENT_NOTIFY_TX:
             esp_ble_conn_link_t *notify_link = esp_ble_conn_link_find_by_handle(event->notify_tx.conn_handle);
             if (notify_link && notify_link->semaphore) {
                 if (event->notify_tx.indication) {
-                    if ((event->notify_tx.status == BLE_HS_EDONE) || (event->notify_tx.status == BLE_HS_ETIMEOUT)) {
+                    if (event->notify_tx.status == BLE_HS_EDONE) {
+                        notify_link->last_notify_rc = ESP_OK;
+                        xSemaphoreGive(notify_link->semaphore);
+                    } else if (event->notify_tx.status == BLE_HS_ETIMEOUT) {
+                        notify_link->last_notify_rc = ESP_ERR_TIMEOUT;
                         xSemaphoreGive(notify_link->semaphore);
                     }
                 } else {
                     if (event->notify_tx.status == 0) {
+                        notify_link->last_notify_rc = ESP_OK;
                         xSemaphoreGive(notify_link->semaphore);
                     }
                 }
@@ -2468,29 +3242,81 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 if (rc != ESP_OK) {
                     ESP_LOGE(TAG, "No open connection with the specified handle");
                 } else {
-                    conn_session->connect_cb(event, arg);
+                    ESP_LOGI(TAG, "BLE_GAP_EVENT_CONNECT success; conn_handle=%u peer_addr_type=%u peer_addr=" MACSTR,
+                             (unsigned)event->connect.conn_handle, (unsigned)desc.peer_ota_addr.type,
+                             MAC2STR(desc.peer_ota_addr.val));
+                    esp_ble_conn_connect_cb(event, arg, 0);
                 }
             } else {
+                ESP_LOGD(TAG, "connect failed; status=%d", event->connect.status);
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
                 /* Remove pending for failed connection (NimBLE connect event has no peer_addr) */
-                esp_ble_conn_pending_remove_first();
+                ble_addr_t failed_addr = {0};
+                bool pending_removed = esp_ble_conn_on_outgoing_connect_failed(0, &failed_addr);
+                if (pending_removed) {
+                    esp_ble_conn_post_connect_failed(&failed_addr, event->connect.status, 0);
+                    ESP_LOGW(TAG, "BLE_GAP_EVENT_CONNECT failed; status=%d hci_status=0x%02x conn_handle=%u pending_addr_type=%u pending_addr=" MACSTR,
+                             event->connect.status,
+                             (event->connect.status >= 0x200 && event->connect.status <= 0x2ff) ?
+                             (unsigned)(event->connect.status - 0x200) : 0xffu,
+                             (unsigned)event->connect.conn_handle,
+                             (unsigned)failed_addr.type, MAC2STR(failed_addr.val));
+                } else {
+                    ESP_LOGW(TAG, "BLE_GAP_EVENT_CONNECT failed; status=%d conn_handle=%u no pending peer",
+                             event->connect.status, (unsigned)event->connect.conn_handle);
+                }
 #endif
-                /* Connection failed; resume advertising. */
-                esp_ble_conn_advertise(conn_session);
+                /* Outgoing connect retries (e.g. 0x3e) must not tear down PAwR,
+                 * and a synced peripheral must stay quiet for AUX_CONNECT_REQ.
+                 * pawr_params_set remains true while extended advertising is paused. */
+                if (esp_ble_conn_pawr_owns_instance(conn_session) ||
+                        esp_ble_conn_periodic_sync_held(conn_session)) {
+                    ESP_LOGD(TAG, "Skip adv restart after connect fail; PAwR/sync still active");
+                } else {
+                    /* Preserve peripheral auto-advertising; central scan policy belongs to the application. */
+                    esp_ble_conn_resume_advertising_after_gap(conn_session);
+                }
             }
             break;
 
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGD(TAG, "disconnect; reason=%d ", event->disconnect.reason);
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+            /* A connect attempt that fails after the link was created (e.g. NimBLE connection
+             * reattempts exhausted with BLE_ERR_CONN_ESTABLISHMENT) is reported here instead of
+             * through BLE_GAP_EVENT_CONNECT, so drop its pending entry to keep retries possible. */
+            {
+                esp_ble_conn_link_t *link = esp_ble_conn_link_find_by_handle(event->disconnect.conn.conn_handle);
+                if (link) {
+                    /* An established link cannot own a subsequent pending initiation. */
+                    esp_ble_conn_link_unref(link);
+                } else if (!esp_ble_conn_pending_remove(&event->disconnect.conn.peer_ota_addr) &&
+                           !esp_ble_conn_pending_remove(&event->disconnect.conn.peer_id_addr) &&
+                           !ble_gap_conn_active()) {
+                    esp_ble_conn_pending_take(0, NULL);
+                }
+            }
+#endif
             conn_session->disconnect_cb(event, arg);
 
-            /* Connection terminated; resume advertising. */
-            esp_ble_conn_advertise(conn_session);
+            /* Connection terminated; resume advertising unless PAwR owns this
+             * instance (AP, including while paused) or this peripheral still
+             * holds a periodic sync (Tag). */
+            if (esp_ble_conn_pawr_owns_instance(conn_session) ||
+                    esp_ble_conn_periodic_sync_held(conn_session)) {
+                ESP_LOGD(TAG, "Skip adv restart after disconnect; PAwR/sync still active");
+            } else {
+                /* Preserve peripheral auto-advertising; central scan policy belongs to the application. */
+                esp_ble_conn_resume_advertising_after_gap(conn_session);
+            }
             break;
 
         case BLE_GAP_EVENT_CONN_UPDATE:
             rc = ble_gap_conn_find(event->conn_update.conn_handle, &desc);
             if (rc == 0) {
+                ESP_LOGD(TAG, "conn update, conn_handle=%d itvl_min=%d itvl_max=%d, latency=%d, supervision_timeout=%d",
+                    event->conn_update.conn_handle, (unsigned)desc.conn_itvl, (unsigned)desc.conn_itvl, (unsigned)desc.conn_latency, (unsigned)desc.supervision_timeout);
+
                 blecm_evt_conn_param_update_t cpe = {0};
                 cpe.conn_handle = event->conn_update.conn_handle;
                 cpe.status = event->conn_update.status;
@@ -2501,12 +3327,39 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
                 esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_CONN_PARAM_UPDATE, &cpe, sizeof(cpe), portMAX_DELAY);
             }
             break;
+        case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+            ESP_LOGD(TAG, "phy update, conn_handle=%d tx_phy=%d rx_phy=%d, status=%d", event->phy_updated.conn_handle,
+                (unsigned)event->phy_updated.tx_phy, (unsigned)event->phy_updated.rx_phy, (unsigned)event->phy_updated.status);
+
+            esp_ble_conn_event_data_t phy_event = {0};
+            phy_event.phy_update.conn_handle = event->phy_updated.conn_handle;
+            phy_event.phy_update.status = event->phy_updated.status;
+            phy_event.phy_update.tx_phy = event->phy_updated.tx_phy;
+            phy_event.phy_update.rx_phy = event->phy_updated.rx_phy;
+            esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_PHY_UPDATE_COMPLETE,
+                        &phy_event, sizeof(phy_event), portMAX_DELAY);
+            break;
         case BLE_GAP_EVENT_ADV_COMPLETE:
 #if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
             if (event->adv_complete.instance != conn_session->ext_adv_handle) {
                 break;
             }
+            /* reason 0 means the advertising set terminated because a connection
+               was established. Restarting connectable advertising with the slot
+               taken fails with BLE_HS_ENOMEM and leaves the previously
+               configured parameters in force; BLE_GAP_EVENT_DISCONNECT is what
+               resumes advertising. */
+            if (event->adv_complete.reason == 0) {
+                break;
+            }
 #endif
+            /* A synced peripheral must stay quiet (see disconnect path).
+             * PAwR AP owns instance 0 even while extended advertising is paused. */
+            if (esp_ble_conn_pawr_owns_instance(conn_session) ||
+                    esp_ble_conn_periodic_sync_held(conn_session)) {
+                ESP_LOGD(TAG, "Skip adv restart after adv complete; PAwR/sync still active");
+                break;
+            }
             esp_ble_conn_advertise(conn_session);
             break;
         case BLE_GAP_EVENT_SUBSCRIBE:
@@ -2515,40 +3368,60 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             uint16_t char_handle = event->subscribe.attr_handle;
             bool notify_enable = event->subscribe.cur_notify != 0;
             bool indicate_enable = event->subscribe.cur_indicate != 0;
+            bool attr_found = false;
+            bool chr_found = false;
+            uint8_t chr_type = 0;
+            esp_ble_conn_uuid_t chr_uuid = {0};
 
             /* Find characteristic by handle */
-            attr_mbuf_t *attr_mbuf = esp_ble_conn_find_attr_with_handle(char_handle);
-            if (attr_mbuf) {
-                /* Find characteristic by UUID */
-                esp_ble_conn_character_t *chr = NULL;
+            if (esp_ble_conn_gatt_lock()) {
+                attr_mbuf_t *attr_mbuf = esp_ble_conn_find_attr_with_handle(BLE_CONN_HANDLE_INVALID,
+                                                                            char_handle);
+                attr_found = attr_mbuf != NULL;
+                esp_ble_conn_character_t *subscribe_chr = attr_found ?
+                                                          esp_ble_conn_find_character_with_handle(char_handle) : NULL;
                 svc_uuid_t *svc_uuid = NULL;
 
-                SLIST_FOREACH(svc_uuid, &conn_session->uuid_list, next) {
-                    for (int i = 0; i < svc_uuid->svc.nu_lookup_count; i++) {
-                        if (BLE_UUID_CMP(attr_mbuf->type, svc_uuid->svc.nu_lookup[i].uuid, attr_mbuf->uuid)) {
-                            chr = &svc_uuid->svc.nu_lookup[i];
+                if (attr_found && !subscribe_chr) {
+                    SLIST_FOREACH(svc_uuid, &conn_session->uuid_list, next) {
+                        if (svc_uuid->conn_handle != BLE_CONN_HANDLE_INVALID) {
+                            continue;
+                        }
+                        for (int i = 0; i < svc_uuid->svc.nu_lookup_count; i++) {
+                            if (BLE_UUID_CMP(attr_mbuf->type, svc_uuid->svc.nu_lookup[i].uuid, attr_mbuf->uuid)) {
+                                subscribe_chr = &svc_uuid->svc.nu_lookup[i];
+                                break;
+                            }
+                        }
+                        if (subscribe_chr) {
                             break;
                         }
                     }
-                    if (chr) {
-                        break;
-                    }
                 }
 
-                if (chr) {
+                if (subscribe_chr) {
+                    chr_found = true;
+                    chr_type = subscribe_chr->type;
+                    chr_uuid = subscribe_chr->uuid;
+                }
+                esp_ble_conn_gatt_unlock();
+            }
+
+            if (attr_found) {
+                if (chr_found) {
                     /* Send CCCD update event */
                     esp_ble_conn_cccd_update_t cccd_update = {
                         .conn_handle = conn_handle_sub,
                         .char_handle = char_handle,
-                        .uuid_type = chr->type,
-                        .uuid = chr->uuid,
+                        .uuid_type = chr_type,
+                        .uuid = chr_uuid,
                         .notify_enable = notify_enable,
                         .indicate_enable = indicate_enable,
                     };
                     esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_CCCD_UPDATE,
-                                &cccd_update, sizeof(cccd_update), portMAX_DELAY);
+                                   &cccd_update, sizeof(cccd_update), portMAX_DELAY);
                     ESP_LOGD(TAG, "CCCD updated: notify=%d, indicate=%d for char handle=%d UUID type=%d",
-                            notify_enable, indicate_enable, char_handle, chr->type);
+                             notify_enable, indicate_enable, char_handle, chr_type);
                 } else {
                     ESP_LOGW(TAG, "Characteristic not found for handle=%d", char_handle);
                 }
@@ -2564,6 +3437,9 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             conn_session->set_mtu_cb(event, arg);
             break;
         case BLE_GAP_EVENT_REPEAT_PAIRING:
+            if (!s_pairing_allowed) {
+                return BLE_GAP_REPEAT_PAIRING_IGNORE;
+            }
             /* Delete old bond and retry pairing */
             rc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
             if (rc == 0) {
@@ -2584,6 +3460,19 @@ static int esp_ble_conn_gap_event(struct ble_gap_event *event, void *arg)
             }
             break;
         case BLE_GAP_EVENT_PASSKEY_ACTION:
+            if (!s_pairing_allowed) {
+                ESP_LOGW(TAG, "Reject passkey action (pairing not allowed), conn=%u",
+                         (unsigned)event->passkey.conn_handle);
+                if (event->passkey.params.action == BLE_SM_IOACT_NUMCMP) {
+                    struct ble_sm_io pkey = {
+                        .action = BLE_SM_IOACT_NUMCMP,
+                        .numcmp_accept = 0,
+                    };
+                    (void)ble_sm_inject_io(event->passkey.conn_handle, &pkey);
+                }
+                (void)ble_gap_terminate(event->passkey.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                break;
+            }
             blecm_evt_passkey_action_t pae = {0};
             pae.conn_handle = event->passkey.conn_handle;
             pae.action = event->passkey.params.action;
@@ -2644,17 +3533,24 @@ static int esp_ble_conn_access_cb(uint16_t conn_handle, uint16_t attr_handle, st
 
     uint8_t *outbuf = NULL;
     uint16_t outlen = 0;
-    esp_ble_conn_character_t *chr = esp_ble_conn_find_character_with_uuid(ctxt->chr->uuid);
+    esp_ble_conn_character_t *chr = NULL;
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR || ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        chr = (esp_ble_conn_character_t *)arg;
+    }
+    if (!chr && ctxt->chr) {
+        chr = esp_ble_conn_find_character_with_uuid(ctxt->chr->uuid);
+    }
 
     switch (ctxt->op) {
         case BLE_GATT_ACCESS_OP_READ_CHR:
             ESP_LOGD(TAG, "Read attempted for characteristic UUID = %s, attr_handle = %d",
                             ble_uuid_to_str(ctxt->chr->uuid, buf), attr_handle);
             if (chr && chr->uuid_fn && !chr->uuid_fn(NULL, 0, &outbuf, &outlen, NULL, &att_status)) {
-                esp_ble_conn_on_gatts_attr_value_set(attr_handle, ctxt->chr->uuid, outlen, outbuf);
+                esp_ble_conn_on_gatts_attr_value_set(BLE_CONN_ATTR_LOCAL_CONN, attr_handle, ctxt->chr->uuid, outlen, outbuf);
             }
 
-            if (esp_ble_conn_on_gatts_attr_value_get(attr_handle, &outlen, &outbuf) != 0) {
+            if (esp_ble_conn_on_gatts_attr_value_get(BLE_CONN_ATTR_LOCAL_CONN, attr_handle, &outlen, &outbuf) != 0) {
                 ESP_LOGE(TAG, "Failed to read characteristic with attr_handle = %d", attr_handle);
                 return ESP_IOT_ATT_INTERNAL_ERROR;
             }
@@ -2666,16 +3562,23 @@ static int esp_ble_conn_access_cb(uint16_t conn_handle, uint16_t attr_handle, st
 
             break;
         case BLE_GATT_ACCESS_OP_WRITE_CHR:
-            /* If empty packet is received, return */
-            if (ctxt->om->om_len == 0) {
-                ESP_LOGD(TAG,"Empty packet");
-                return ESP_IOT_ATT_SUCCESS;
-            }
-
-            /* Save the length of entire data */
             data_len = OS_MBUF_PKTLEN(ctxt->om);
             ESP_LOGD(TAG, "Write attempt for uuid = %s, attr_handle = %d, data_len = %d",
                             ble_uuid_to_str(ctxt->chr->uuid, buf), attr_handle, data_len);
+
+            /* Empty writes still reach characteristic callbacks. */
+            if (data_len == 0) {
+                if (chr && chr->uuid_fn) {
+                    static const uint8_t empty_byte;
+                    (void)chr->uuid_fn(&empty_byte, 0, &outbuf, &outlen, NULL, &att_status);
+                    if (outbuf) {
+                        free(outbuf);
+                    }
+                    return att_status;
+                }
+                ESP_LOGD(TAG, "Empty packet");
+                return ESP_IOT_ATT_SUCCESS;
+            }
 
             data_buf = calloc(1, data_len);
             if (data_buf == NULL) {
@@ -2714,7 +3617,7 @@ static int esp_ble_conn_access_cb(uint16_t conn_handle, uint16_t attr_handle, st
                 ESP_LOGE(TAG, "Error getting character from uuid buffers");
             }
 
-            if (esp_ble_conn_on_gatts_attr_value_set(attr_handle, ctxt->chr->uuid, outlen, outbuf) != 0) {
+            if (esp_ble_conn_on_gatts_attr_value_set(BLE_CONN_ATTR_LOCAL_CONN, attr_handle, ctxt->chr->uuid, outlen, outbuf) != 0) {
                 ESP_LOGE(TAG, "Failed to read characteristic with attr_handle = %d", attr_handle);
                 if (data_buf) {
                     free(data_buf);
@@ -2840,6 +3743,11 @@ static void esp_ble_conn_on_sync(void)
     /* Begin scanning for a peripheral to connect to. */
     esp_ble_conn_scan(s_conn_session);
 #endif
+
+    /* Notify the application that the NimBLE host is synced and the stack is
+       ready (advertising/scanning have begun). */
+    esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_STARTED,
+                   NULL, 0, portMAX_DELAY);
 }
 
 static void esp_ble_conn_on_gatts_register(struct ble_gatt_register_ctxt *ctxt, void *arg)
@@ -2863,15 +3771,19 @@ static void esp_ble_conn_on_gatts_register(struct ble_gatt_register_ctxt *ctxt, 
                  ble_uuid_to_str(ctxt->chr.chr_def->uuid, buf),
                  ctxt->chr.def_handle,
                  ctxt->chr.val_handle);
-        chr = esp_ble_conn_find_character_with_uuid(ctxt->chr.chr_def->uuid);
+        chr = (esp_ble_conn_character_t *)ctxt->chr.chr_def->arg;
+        if (!chr) {
+            chr = esp_ble_conn_find_character_with_uuid(ctxt->chr.chr_def->uuid);
+        }
         if (chr) {
+            esp_ble_conn_chr_set_handle(chr, ctxt->chr.val_handle);
             if (chr->uuid_fn) {
                 chr->uuid_fn(NULL, 0, &outbuf, &outlen, NULL, &att_status);
             }
         } else {
             ESP_LOGD(TAG, "No characteristic(%s) found", ble_uuid_to_str(ctxt->chr.chr_def->uuid, buf));
         }
-        esp_ble_conn_on_gatts_attr_value_set(ctxt->chr.val_handle, ctxt->chr.chr_def->uuid, outlen, outbuf);
+        esp_ble_conn_on_gatts_attr_value_set(BLE_CONN_ATTR_LOCAL_CONN, ctxt->chr.val_handle, ctxt->chr.chr_def->uuid, outlen, outbuf);
         break;
 
     case BLE_GATT_REGISTER_OP_DSC:
@@ -2956,12 +3868,13 @@ ble_gatt_add_char_dsc(struct ble_gatt_chr_def *characteristics, esp_ble_conn_cha
  * is already allocated while adding corresponding service. Returns 0 on
  * success and returns ESP_ERR_NO_MEM on failure to add characteristic. */
 static int
-ble_gatt_add_characteristics(struct ble_gatt_chr_def *characteristics, esp_ble_conn_character_t *nu_lookup, int index)
+ble_gatt_add_characteristics(struct ble_gatt_chr_def *characteristics, svc_uuid_t *svc_uuid, int index)
 {
     /* Allocate space for the characteristics UUID as well */
     ble_uuid_t *ble_uuid = NULL;
     uint8_t     ble_uuid_len = 0;
     ble_uuid_any_t uuid_any;
+    esp_ble_conn_character_t *nu_lookup = svc_uuid->svc.nu_lookup;
     switch (nu_lookup[index].type) {
         case BLE_CONN_UUID_TYPE_16:
             ble_uuid_init_from_buf(&uuid_any, &nu_lookup[index].uuid.uuid16, 2);
@@ -2990,6 +3903,8 @@ ble_gatt_add_characteristics(struct ble_gatt_chr_def *characteristics, esp_ble_c
     memcpy((void *)(characteristics + index)->uuid, ble_uuid, ble_uuid_len);
     (characteristics + index)->access_cb = esp_ble_conn_access_cb;
     (characteristics + index)->flags = nu_lookup[index].flag;
+    (characteristics + index)->arg = &nu_lookup[index];
+    (characteristics + index)->val_handle = &svc_uuid->chr_handles[index];
 
     return ESP_OK;
 }
@@ -3025,7 +3940,9 @@ esp_ble_conn_populate_gatt_db(esp_ble_conn_session_t *conn_session)
     {
         size_t svc_count = 0;
         SLIST_FOREACH(svc_uuid, &conn_session->uuid_list, next) {
-            svc_count++;
+            if (svc_uuid->conn_handle == BLE_CONN_HANDLE_INVALID) {
+                svc_count++;
+            }
         }
         gatt_svr_svcs = (struct ble_gatt_svc_def *) calloc(svc_count + 1, sizeof(struct ble_gatt_svc_def));
     }
@@ -3035,6 +3952,9 @@ esp_ble_conn_populate_gatt_db(esp_ble_conn_session_t *conn_session)
     }
     uint8_t         index = 0;
     SLIST_FOREACH(svc_uuid, &conn_session->uuid_list, next) {
+        if (svc_uuid->conn_handle != BLE_CONN_HANDLE_INVALID) {
+            continue;
+        }
         /* Allocate space for 1st service UUID as well*/
         ble_uuid_t *ble_uuid = NULL;
         uint8_t     ble_uuid_len = 0;
@@ -3076,7 +3996,7 @@ esp_ble_conn_populate_gatt_db(esp_ble_conn_session_t *conn_session)
 
         for (int i = 0 ; i < svc_uuid->svc.nu_lookup_count; i++) {
             /* GATT: Add characteristics to the service at index no. i*/
-            rc = ble_gatt_add_characteristics((void *)gatt_svr_svcs[index].characteristics, svc_uuid->svc.nu_lookup, i);
+            rc = ble_gatt_add_characteristics((void *)gatt_svr_svcs[index].characteristics, svc_uuid, i);
             if (rc != 0) {
                 ESP_LOGE(TAG, "Error adding GATT characteristic !!!");
                 return rc;
@@ -3120,16 +4040,18 @@ static void ble_gatt_svc_free(struct ble_gatt_svc_def *gatt_db_svcs, uint8_t nu_
     }
 }
 
-static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg)
+static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg, uint32_t attempt_id)
 {
     esp_ble_conn_session_t *conn_session = arg;
     struct ble_gap_conn_desc desc = {0};
     esp_ble_conn_link_t *link = NULL;
     bool desc_found = false;
+    bool outgoing = false;
 
     if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0) {
         desc_found = true;
-        if (!esp_ble_conn_pending_remove(&desc.peer_ota_addr)) {
+        outgoing = attempt_id != 0 || esp_ble_conn_pending_remove(&desc.peer_ota_addr);
+        if (!outgoing) {
             ESP_LOGD(TAG, "Connected peer not in pending list, may be incoming connect");
         }
         link = esp_ble_conn_link_add(event->connect.conn_handle, &desc.peer_ota_addr);
@@ -3145,14 +4067,37 @@ static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg)
     }
 
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
-    /* Perform service discovery with per-connection context. */
-    esp_ble_conn_disc_ctx_t *disc_ctx = calloc(1, sizeof(esp_ble_conn_disc_ctx_t));
-    if (disc_ctx) {
-        disc_ctx->conn_session = conn_session;
-        disc_ctx->conn_handle = event->connect.conn_handle;
-        esp_ble_conn_disc_svcs(disc_ctx);
+    /* Exchange MTU before GATT writes. Default ATT MTU 23 cannot carry ESL
+     * key material (24 bytes) or OTS image objects. */
+    {
+        uint16_t pref = MYNEWT_VAL(BLE_ATT_PREFERRED_MTU);
+        if (pref < 27) {
+            pref = 247;
+        }
+        int mtu_rc = ble_att_set_preferred_mtu(pref);
+        if (mtu_rc == 0) {
+            mtu_rc = ble_gattc_exchange_mtu(event->connect.conn_handle, NULL, NULL);
+        }
+        if (mtu_rc != 0 && mtu_rc != BLE_HS_EALREADY) {
+            ESP_LOGW(TAG, "MTU exchange start failed conn=%d rc=%d",
+                     event->connect.conn_handle, mtu_rc);
+        }
+    }
+
+    /* Discover GATT only on outgoing (central) links. Incoming phone/NUS
+     * connections share uuid_list; mixing handle ranges from two peers makes
+     * ESL writes hit the wrong characteristic and hang until timeout. */
+    if (outgoing) {
+        esp_ble_conn_disc_ctx_t *disc_ctx = calloc(1, sizeof(esp_ble_conn_disc_ctx_t));
+        if (disc_ctx) {
+            disc_ctx->conn_session = conn_session;
+            disc_ctx->conn_handle = event->connect.conn_handle;
+            esp_ble_conn_disc_svcs(disc_ctx);
+        } else {
+            ESP_LOGE(TAG, "Failed to allocate discovery context for conn_handle=%d", event->connect.conn_handle);
+        }
     } else {
-        ESP_LOGE(TAG, "Failed to allocate discovery context for conn_handle=%d", event->connect.conn_handle);
+        ESP_LOGI(TAG, "Skip GATT client discovery on incoming conn=%d", event->connect.conn_handle);
     }
 #endif
 
@@ -3173,6 +4118,7 @@ static void esp_ble_conn_connect_cb(struct ble_gap_event *event, void *arg)
         blecm_evt_connected_t cev = {0};
         cev.conn_handle = event->connect.conn_handle;
         cev.peer_addr_type = desc.peer_ota_addr.type;
+        cev.attempt_id = attempt_id;
         memcpy(cev.peer_addr, desc.peer_ota_addr.val, sizeof(cev.peer_addr));
         esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_CONNECTED, &cev, sizeof(cev), portMAX_DELAY);
     }
@@ -3213,19 +4159,11 @@ static void esp_ble_conn_disconnect_cb(struct ble_gap_event *event, void *arg)
 
 static void esp_ble_conn_set_mtu_cb(struct ble_gap_event *event, void *arg)
 {
-    esp_ble_conn_link_t *link = esp_ble_conn_link_find_by_handle(event->mtu.conn_handle);
-
-    if (link) {
-        link->gatt_mtu = event->mtu.value;
-        esp_ble_conn_link_unref(link);
-    }
-    {
-        blecm_evt_mtu_update_t mtu_ev = {0};
-        mtu_ev.conn_handle = event->mtu.conn_handle;
-        mtu_ev.channel_id = event->mtu.channel_id;
-        mtu_ev.mtu = event->mtu.value;
-        esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_MTU, &mtu_ev, sizeof(mtu_ev), portMAX_DELAY);
-    }
+    blecm_evt_mtu_update_t mtu_ev = {0};
+    mtu_ev.conn_handle = event->mtu.conn_handle;
+    mtu_ev.channel_id = event->mtu.channel_id;
+    mtu_ev.mtu = event->mtu.value;
+    esp_event_post(BLE_CONN_MGR_EVENTS, ESP_BLE_CONN_EVENT_MTU, &mtu_ev, sizeof(mtu_ev), portMAX_DELAY);
     (void)arg;
 }
 
@@ -3244,9 +4182,16 @@ static void esp_ble_conn_del_svc(esp_ble_conn_svc_t *svc)
     }
 }
 
+#if !defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV)
+static esp_err_t esp_ble_conn_rebuild_auto_adv_data(esp_ble_conn_session_t *conn_session,
+                                                    const char *name_candidate);
+static esp_err_t esp_ble_conn_rebuild_auto_scan_rsp_data(esp_ble_conn_session_t *conn_session,
+                                                         const char *name_candidate);
+#endif
+
 esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
 {
-    if (!config || s_conn_session) {
+    if (!config || s_conn_session || config->auto_connect_timeout_ms < 0) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -3255,6 +4200,8 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
         return ESP_ERR_NO_MEM;
     }
     s_mgr_ctx_ptr = &conn_session->mgr_ctx;
+    conn_session->auto_connect_timeout_ms = config->auto_connect_timeout_ms ?
+                                            config->auto_connect_timeout_ms : BLE_CONN_MGR_AUTO_CONNECT_TIMEOUT_MS;
 
     s_mgr_ctx.scan_cb = NULL;
     s_mgr_ctx.scan_cb_arg = NULL;
@@ -3265,6 +4212,17 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
         goto ble_init_error;
     }
     s_conn_session = conn_session;
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    s_mgr_ctx.connect_lock = xSemaphoreCreateMutex();
+    if (!s_mgr_ctx.connect_lock) {
+        goto ble_init_error;
+    }
+#endif
+    conn_session->gatt_lock = xSemaphoreCreateRecursiveMutex();
+    if (!conn_session->gatt_lock) {
+        ESP_LOGE(TAG, "Allocate GATT cache mutex failed");
+        goto ble_init_error;
+    }
     s_last_disconnect_reason = BLE_CONN_DISCONNECT_REASON_INVALID;
     s_last_disconnect_conn_handle = BLE_CONN_HANDLE_INVALID;
     SLIST_INIT(&s_mgr_ctx.link_list);
@@ -3300,6 +4258,7 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
 
     /* Set default advertising parameters (can be overridden via esp_ble_conn_adv_params_set) */
     esp_ble_conn_set_default_adv_params(conn_session);
+    conn_session->ext_adv_handle = conn_session->adv_params_cfg.adv_handle;
     conn_session->adv_params_set = false;
 
 #if defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV)
@@ -3335,71 +4294,31 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
     }
 #endif
 
-#else
-    uint8_t offset = 0;
-    esp_nimble_maps_t uuid_data = { 0 };
-    /* Store BLE announce data internally */
-    esp_nimble_maps_t announce_data[] = {
-        {
-            .type = BLE_CONN_DATA_NAME_COMPLETE,
-            .length = conn_session->device_name ? strlen((const char *)conn_session->device_name) : 0,
-            .value = conn_session->device_name,
-        }
-    };
-
-    for (uint8_t i = 0; i < (sizeof(announce_data)/sizeof(announce_data[0])); i++) {
-        if (announce_data[i].length > 0 && announce_data[i].value != NULL) {
-            conn_session->adv_data_len += announce_data[i].length + 2;
-        }
-    }
-
-    if (config->include_service_uuid) {
-        /* Default to 16-bit UUID if not specified (for backward compatibility) */
+    /* Custom extended_adv_data already contains the full AD. Otherwise keep
+     * include_service_uuid so ext_advertise can put the UUID in AD fields
+     * (legacy auto-build below is compiled out when EXTENDED_ADV is on). */
+    if (!config->extended_adv_data && config->include_service_uuid) {
+        conn_session->adv_data_auto_include_uuid = true;
         if (config->adv_uuid_type == 0 || config->adv_uuid_type == BLE_CONN_UUID_TYPE_16) {
-            uuid_data.type = BLE_CONN_DATA_UUID16_ALL;
-            uuid_data.length = sizeof(config->adv_uuid16);
-            uuid_data.value = (uint8_t *)(&(config->adv_uuid16));
+            conn_session->adv_data_auto_uuid_type = BLE_CONN_UUID_TYPE_16;
+            conn_session->adv_data_auto_uuid16 = config->adv_uuid16;
         } else if (config->adv_uuid_type == BLE_CONN_UUID_TYPE_128) {
-            uuid_data.type = BLE_CONN_DATA_UUID128_ALL;
-            uuid_data.length = sizeof(config->adv_uuid128);
-            uuid_data.value = (uint8_t *)(config->adv_uuid128);
+            conn_session->adv_data_auto_uuid_type = BLE_CONN_UUID_TYPE_128;
+            memcpy(conn_session->adv_data_auto_uuid128, config->adv_uuid128,
+                   sizeof(conn_session->adv_data_auto_uuid128));
         } else {
             ESP_LOGE(TAG, "Unsupported UUID type: %d", config->adv_uuid_type);
             goto ble_init_error;
         }
-        conn_session->adv_data_len += uuid_data.length + 2;
     }
 
-    if (conn_session->adv_data_len > BLE_ADV_DATA_LEN_MAX) {
-        ESP_LOGE(TAG, "Advertisement data too long = %d bytes", conn_session->adv_data_len);
-        goto ble_init_error;
-    }
+#else
+    memcpy(conn_session->broadcast_data, config->broadcast_data, BROADCAST_PARAM_LEN);
+    conn_session->adv_rsp_auto_built = true;
 
-    /* Allocate memory for the raw advertisement data (skip when Central-only, adv_data_len is 0) */
-    if (conn_session->adv_data_len > 0) {
-        conn_session->adv_data_buf = calloc(1, conn_session->adv_data_len);
-        if (conn_session->adv_data_buf == NULL) {
-            ESP_LOGE(TAG, "Allocate memory for raw advertisement data error!");
-            goto ble_init_error;
-        }
-
-        /* Form the raw advertisement data using above entries */
-        for (uint8_t i = 0, len = 0; i < (sizeof(announce_data)/sizeof(announce_data[0])); i++) {
-            if (announce_data[i].length > 0 && announce_data[i].value != NULL) {
-                conn_session->adv_data_buf[len++] = announce_data[i].length + 1; // + 1 byte for type
-                conn_session->adv_data_buf[len++] = announce_data[i].type;
-                memcpy(&conn_session->adv_data_buf[len], announce_data[i].value, announce_data[i].length);
-                len += announce_data[i].length;
-                offset = len;
-            }
-        }
-
-        if (config->include_service_uuid) {
-            conn_session->adv_data_buf[offset++] = uuid_data.length + 1;
-            conn_session->adv_data_buf[offset++] = uuid_data.type;
-            memcpy(&conn_session->adv_data_buf[offset], uuid_data.value, uuid_data.length);
-            offset += uuid_data.length;
-        }
+    if ((conn_session->device_name && conn_session->device_name[0] != '\0') ||
+            config->include_service_uuid) {
+        esp_err_t adv_err;
 
         conn_session->adv_data_auto_built = true;
         conn_session->adv_data_auto_include_uuid = config->include_service_uuid ? true : false;
@@ -3407,48 +4326,29 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
             if (config->adv_uuid_type == 0 || config->adv_uuid_type == BLE_CONN_UUID_TYPE_16) {
                 conn_session->adv_data_auto_uuid_type = BLE_CONN_UUID_TYPE_16;
                 conn_session->adv_data_auto_uuid16 = config->adv_uuid16;
-            } else {
+            } else if (config->adv_uuid_type == BLE_CONN_UUID_TYPE_128) {
                 conn_session->adv_data_auto_uuid_type = BLE_CONN_UUID_TYPE_128;
                 memcpy(conn_session->adv_data_auto_uuid128, config->adv_uuid128,
                        sizeof(conn_session->adv_data_auto_uuid128));
+            } else {
+                ESP_LOGE(TAG, "Unsupported UUID type: %d", config->adv_uuid_type);
+                goto ble_init_error;
             }
         }
-    }
 
-    /* Store BLE scan response data internally */
-    esp_nimble_maps_t scan_resp_data[] = {
-        {
-            .type   = BLE_CONN_DATA_MANUFACTURER_DATA,
-            .length = sizeof(config->broadcast_data),
-            .value = config->broadcast_data,
+        adv_err = esp_ble_conn_rebuild_auto_adv_data(conn_session, NULL);
+        if (adv_err != ESP_OK) {
+            ESP_LOGE(TAG, "Build legacy advertisement data error: %s", esp_err_to_name(adv_err));
+            goto ble_init_error;
         }
-    };
-
-    /* Get the total raw scan response data length required for above entries */
-    for (int i = 0; i < (sizeof(scan_resp_data)/sizeof(scan_resp_data[0])); i++) {
-        /* Add extra bytes required per entry, i.e.
-         * length (1 byte) + type (1 byte) = 2 bytes */
-        conn_session->adv_rsp_data_len += scan_resp_data[i].length + 2;
     }
 
-    if (conn_session->adv_rsp_data_len > BLE_SCAN_RSP_DATA_LEN_MAX) {
-        ESP_LOGE(TAG, "Scan response data too long = %d bytes", conn_session->adv_rsp_data_len);
-        goto ble_init_error;
-    }
-
-    /* Allocate memory for the raw scan response data */
-    conn_session->adv_rsp_data_buf = calloc(1, conn_session->adv_rsp_data_len);
-    if (conn_session->adv_rsp_data_buf == NULL) {
-        ESP_LOGE(TAG, "Allocate memory for raw response data!");
-        goto ble_init_error;
-    }
-
-    /* Form the raw scan response data using above entries */
-    for (uint8_t i = 0, len = 0; i < (sizeof(scan_resp_data)/sizeof(scan_resp_data[0])); i++) {
-        conn_session->adv_rsp_data_buf[len++] = scan_resp_data[i].length + 1; // + 1 byte for type
-        conn_session->adv_rsp_data_buf[len++] = scan_resp_data[i].type;
-        memcpy(&conn_session->adv_rsp_data_buf[len], scan_resp_data[i].value, scan_resp_data[i].length);
-        len += scan_resp_data[i].length;
+    {
+        esp_err_t rsp_err = esp_ble_conn_rebuild_auto_scan_rsp_data(conn_session, NULL);
+        if (rsp_err != ESP_OK) {
+            ESP_LOGE(TAG, "Build legacy scan response data error: %s", esp_err_to_name(rsp_err));
+            goto ble_init_error;
+        }
     }
 #endif
 
@@ -3458,7 +4358,6 @@ esp_err_t esp_ble_conn_init(esp_ble_conn_config_t *config)
     SLIST_INIT(&conn_session->l2cap_coc_cb_list);
 #endif
 
-    conn_session->connect_cb = esp_ble_conn_connect_cb;
     conn_session->disconnect_cb = esp_ble_conn_disconnect_cb;
     conn_session->set_mtu_cb = esp_ble_conn_set_mtu_cb;
 
@@ -3516,11 +4415,13 @@ esp_err_t esp_ble_conn_deinit(void)
         vQueueDelete(conn_session->queue);
         conn_session->queue = NULL;
     }
-
     if (conn_session->gatt_db) {
         struct ble_gatt_svc_def *gatt_svr_svcs = conn_session->gatt_db;
         size_t idx = 0;
         SLIST_FOREACH(svc_uuid, &conn_session->uuid_list, next) {
+            if (svc_uuid->conn_handle != BLE_CONN_HANDLE_INVALID) {
+                continue;
+            }
             if (gatt_svr_svcs[idx].type == 0) {
                 break;
             }
@@ -3534,6 +4435,8 @@ esp_err_t esp_ble_conn_deinit(void)
     while (!SLIST_EMPTY(&conn_session->uuid_list)) {
         svc_uuid = SLIST_FIRST(&conn_session->uuid_list);
         SLIST_REMOVE_HEAD(&conn_session->uuid_list, next);
+        free(svc_uuid->chr_handles);
+        svc_uuid->chr_handles = NULL;
         esp_ble_conn_del_svc(&svc_uuid->svc);
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
         esp_ble_conn_svc_uuid_del(svc_uuid);
@@ -3566,6 +4469,16 @@ esp_err_t esp_ble_conn_deinit(void)
     s_last_disconnect_reason = BLE_CONN_DISCONNECT_REASON_INVALID;
     s_last_disconnect_conn_handle = BLE_CONN_HANDLE_INVALID;
     esp_ble_conn_cleanup_pending_and_links();
+    if (conn_session->gatt_lock) {
+        vSemaphoreDelete(conn_session->gatt_lock);
+        conn_session->gatt_lock = NULL;
+    }
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    if (s_mgr_ctx.connect_lock) {
+        vSemaphoreDelete(s_mgr_ctx.connect_lock);
+        s_mgr_ctx.connect_lock = NULL;
+    }
+#endif
     if (s_mgr_ctx.list_lock) {
         vSemaphoreDelete(s_mgr_ctx.list_lock);
         s_mgr_ctx.list_lock = NULL;
@@ -3578,6 +4491,15 @@ esp_err_t esp_ble_conn_deinit(void)
 
     return ESP_OK;
 }
+
+#ifdef CONFIG_BLE_CONN_MGR_SM_REJECT_STORE_OVERFLOW
+static int reject_store_overflow(struct ble_store_status_event *event, void *arg)
+{
+    (void)arg;
+    ESP_LOGW(TAG, "NimBLE store full (event=%d); preserving existing peers", event->event_code);
+    return BLE_HS_ESTORE_CAP;
+}
+#endif
 
 esp_err_t esp_ble_conn_start(void)
 {
@@ -3597,12 +4519,17 @@ esp_err_t esp_ble_conn_start(void)
     ESP_ERROR_CHECK(esp_nimble_hci_and_controller_init());
 #endif
     nimble_port_init();
+    conn_session->nimble_initialized = true;
 
     /* Initialize the NimBLE host configuration. */
     ble_hs_cfg.reset_cb = esp_ble_conn_on_reset;
     ble_hs_cfg.sync_cb =  esp_ble_conn_on_sync;
     ble_hs_cfg.gatts_register_cb = esp_ble_conn_on_gatts_register;
+#ifdef CONFIG_BLE_CONN_MGR_SM_REJECT_STORE_OVERFLOW
+    ble_hs_cfg.store_status_cb = reject_store_overflow;
+#else
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+#endif
 
     /* Initialize security manager configuration in NimBLE host  */
 #ifdef CONFIG_BLE_CONN_MGR_SM
@@ -3677,7 +4604,7 @@ esp_err_t esp_ble_conn_stop(void)
         }
 #endif
 #endif
-#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC)
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
         ret = ble_gap_periodic_adv_sync_terminate(conn_session->periodic_sync_handle);
         if (ret) {
             ESP_LOGD(TAG, "Error in terminate synchronization procedure with err code = %d", ret);
@@ -3687,6 +4614,7 @@ esp_err_t esp_ble_conn_stop(void)
         ret = nimble_port_stop();
         if (ret == ESP_OK) {
             nimble_port_deinit();
+            conn_session->nimble_initialized = false;
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 0, 0)
             esp_nimble_hci_and_controller_deinit();
 #endif
@@ -3722,12 +4650,36 @@ esp_err_t esp_ble_conn_adv_params_set(const esp_ble_conn_adv_params_t *params)
         }
 #endif
         s_conn_session->adv_params_cfg = *params;
-        s_conn_session->ext_adv_handle = params->adv_handle;
         s_conn_session->adv_params_set = true;
     } else {
         esp_ble_conn_set_default_adv_params(s_conn_session);
         s_conn_session->adv_params_set = false;
     }
+#if !defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV)
+    if (s_conn_session->adv_data_auto_built) {
+        esp_err_t err = esp_ble_conn_rebuild_auto_adv_data(s_conn_session, NULL);
+        if (err != ESP_OK) {
+            return err;
+        }
+        err = esp_ble_conn_rebuild_auto_scan_rsp_data(s_conn_session, NULL);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+#endif
+    return ESP_OK;
+}
+
+esp_err_t esp_ble_conn_adv_params_get(esp_ble_conn_adv_params_t *out_params)
+{
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!out_params) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *out_params = s_conn_session->adv_params_cfg;
     return ESP_OK;
 }
 
@@ -3741,33 +4693,158 @@ static uint16_t esp_ble_conn_adv_data_max_len(void)
 }
 
 #if !defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV)
-static esp_err_t esp_ble_conn_rebuild_auto_adv_data(esp_ble_conn_session_t *conn_session)
+static uint8_t esp_ble_conn_legacy_adv_disc_flags(const esp_ble_conn_session_t *conn_session)
+{
+    uint8_t disc_mode;
+    uint8_t flags;
+
+    if (!conn_session) {
+        return BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    }
+
+    if (!conn_session->adv_params_set) {
+        disc_mode = ESP_BLE_CONN_ADV_DISC_MODE_GEN;
+    } else {
+        disc_mode = conn_session->adv_params_cfg.disc_mode;
+    }
+
+    flags = BLE_HS_ADV_F_BREDR_UNSUP;
+    if (disc_mode == ESP_BLE_CONN_ADV_DISC_MODE_GEN) {
+        flags |= BLE_HS_ADV_F_DISC_GEN;
+    } else if (disc_mode == ESP_BLE_CONN_ADV_DISC_MODE_LTD) {
+        flags |= BLE_HS_ADV_F_DISC_LTD;
+    }
+
+    return flags;
+}
+
+static void esp_ble_conn_legacy_adv_flags_encode(uint8_t *buf, uint8_t flags)
+{
+    buf[0] = 1 + 1;
+    buf[1] = BLE_CONN_DATA_FLAGS;
+    buf[2] = flags;
+}
+
+static uint16_t esp_ble_conn_legacy_uuid_ad_size(const esp_ble_conn_session_t *conn_session)
+{
+    if (!conn_session || !conn_session->adv_data_auto_include_uuid) {
+        return 0;
+    }
+
+    if (conn_session->adv_data_auto_uuid_type == 0 ||
+            conn_session->adv_data_auto_uuid_type == BLE_CONN_UUID_TYPE_16) {
+        return 4;
+    }
+    if (conn_session->adv_data_auto_uuid_type == BLE_CONN_UUID_TYPE_128) {
+        return 18;
+    }
+
+    return 0;
+}
+
+static uint16_t esp_ble_conn_legacy_encode_name_ad(uint8_t *buf, const char *name, size_t name_len,
+                                                    uint16_t budget)
+{
+    uint16_t max_payload;
+    uint16_t ad_len;
+    uint8_t ad_type;
+
+    if (!name || name_len == 0 || budget < 3) {
+        return 0;
+    }
+
+    max_payload = budget - 2;
+    if (name_len <= max_payload) {
+        ad_type = BLE_CONN_DATA_NAME_COMPLETE;
+        ad_len = (uint16_t)name_len;
+    } else if (max_payload == 0) {
+        return 0;
+    } else {
+        ad_type = BLE_CONN_DATA_NAME_SHORTENED;
+        ad_len = max_payload;
+    }
+
+    if (buf) {
+        buf[0] = (uint8_t)(ad_len + 1);
+        buf[1] = ad_type;
+        memcpy(&buf[2], name, ad_len);
+    }
+
+    return (uint16_t)(2 + ad_len);
+}
+
+static bool esp_ble_conn_legacy_name_use_scan_rsp_only(const esp_ble_conn_session_t *conn_session,
+                                                       size_t name_len)
+{
+    uint16_t adv_budget;
+    uint16_t scan_budget;
+
+    if (!conn_session || name_len == 0) {
+        return false;
+    }
+
+    adv_budget = BLE_ADV_DATA_LEN_MAX - 3 - esp_ble_conn_legacy_uuid_ad_size(conn_session);
+    scan_budget = BLE_SCAN_RSP_DATA_LEN_MAX - (2 + BROADCAST_PARAM_LEN);
+
+    if (adv_budget < 2 || scan_budget < 2) {
+        return false;
+    }
+
+    if (name_len <= adv_budget - 2) {
+        return false;
+    }
+
+    return scan_budget > adv_budget;
+}
+
+static esp_err_t esp_ble_conn_rebuild_auto_adv_data(esp_ble_conn_session_t *conn_session,
+                                                    const char *name_candidate)
 {
     esp_nimble_maps_t uuid_data = { 0 };
-    uint8_t offset = 0;
-    uint16_t new_len = 0;
+    const char *name;
+    size_t name_len;
+    uint16_t budget;
+    uint16_t new_len;
+    uint8_t flags;
+    uint8_t offset;
+    uint8_t *new_buf;
+    bool name_in_scan_rsp_only;
 
     if (!conn_session || !conn_session->adv_data_auto_built) {
         return ESP_OK;
     }
 
-    size_t name_len = conn_session->device_name ? strlen((const char *)conn_session->device_name) : 0;
-    if (name_len > 0) {
-        new_len += (uint16_t)(name_len + 2);
+    name = name_candidate;
+    if (!name && conn_session->device_name) {
+        name = (const char *)conn_session->device_name;
     }
+    name_len = name ? strlen(name) : 0;
+    name_in_scan_rsp_only = esp_ble_conn_legacy_name_use_scan_rsp_only(conn_session, name_len);
+
+    budget = BLE_ADV_DATA_LEN_MAX - 3;
 
     if (conn_session->adv_data_auto_include_uuid) {
-        if (conn_session->adv_data_auto_uuid_type == BLE_CONN_UUID_TYPE_16) {
+        if (conn_session->adv_data_auto_uuid_type == 0 ||
+                conn_session->adv_data_auto_uuid_type == BLE_CONN_UUID_TYPE_16) {
             uuid_data.type = BLE_CONN_DATA_UUID16_ALL;
             uuid_data.length = sizeof(conn_session->adv_data_auto_uuid16);
             uuid_data.value = (uint8_t *)&conn_session->adv_data_auto_uuid16;
-            new_len += uuid_data.length + 2;
         } else if (conn_session->adv_data_auto_uuid_type == BLE_CONN_UUID_TYPE_128) {
             uuid_data.type = BLE_CONN_DATA_UUID128_ALL;
             uuid_data.length = sizeof(conn_session->adv_data_auto_uuid128);
             uuid_data.value = conn_session->adv_data_auto_uuid128;
-            new_len += uuid_data.length + 2;
+        } else {
+            return ESP_ERR_INVALID_ARG;
         }
+        budget -= uuid_data.length + 2;
+    }
+
+    new_len = 3;
+    if (conn_session->adv_data_auto_include_uuid && uuid_data.value) {
+        new_len += uuid_data.length + 2;
+    }
+    if (name_len > 0 && !name_in_scan_rsp_only) {
+        new_len += esp_ble_conn_legacy_encode_name_ad(NULL, name, name_len, budget);
     }
 
     if (new_len > BLE_ADV_DATA_LEN_MAX) {
@@ -3775,42 +4852,105 @@ static esp_err_t esp_ble_conn_rebuild_auto_adv_data(esp_ble_conn_session_t *conn
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (conn_session->adv_data_buf) {
-        free(conn_session->adv_data_buf);
-        conn_session->adv_data_buf = NULL;
-        conn_session->adv_data_len = 0;
+    new_buf = (uint8_t *)calloc(1, new_len);
+    if (!new_buf) {
+        return ESP_ERR_NO_MEM;
     }
 
-    if (new_len == 0) {
+    flags = esp_ble_conn_legacy_adv_disc_flags(conn_session);
+    esp_ble_conn_legacy_adv_flags_encode(new_buf, flags);
+    offset = 3;
+    if (conn_session->adv_data_auto_include_uuid && uuid_data.value) {
+        new_buf[offset++] = uuid_data.length + 1;
+        new_buf[offset++] = uuid_data.type;
+        memcpy(&new_buf[offset], uuid_data.value, uuid_data.length);
+        offset += uuid_data.length;
+    }
+
+    if (name_len > 0 && !name_in_scan_rsp_only) {
+        offset += esp_ble_conn_legacy_encode_name_ad(&new_buf[offset], name, name_len, budget);
+    }
+
+    if (conn_session->adv_data_buf) {
+        free(conn_session->adv_data_buf);
+    }
+    conn_session->adv_data_buf = new_buf;
+    conn_session->adv_data_len = offset;
+
+    return ESP_OK;
+}
+
+static esp_err_t esp_ble_conn_rebuild_auto_scan_rsp_data(esp_ble_conn_session_t *conn_session,
+                                                         const char *name_candidate)
+{
+    const char *name;
+    size_t name_len;
+    uint16_t budget;
+    uint16_t name_ad_len;
+    uint16_t total_len;
+    uint8_t offset;
+    uint8_t *new_buf;
+
+    if (!conn_session || !conn_session->adv_rsp_auto_built) {
         return ESP_OK;
     }
 
-    conn_session->adv_data_buf = calloc(1, new_len);
-    if (!conn_session->adv_data_buf) {
-        ESP_LOGE(TAG, "Allocate memory for auto advertisement data error!");
+    name = name_candidate;
+    if (!name && conn_session->device_name) {
+        name = (const char *)conn_session->device_name;
+    }
+    name_len = name ? strlen(name) : 0;
+
+    total_len = 2 + BROADCAST_PARAM_LEN;
+    budget = BLE_SCAN_RSP_DATA_LEN_MAX - total_len;
+    name_ad_len = 0;
+    if (esp_ble_conn_legacy_name_use_scan_rsp_only(conn_session, name_len)) {
+        name_ad_len = esp_ble_conn_legacy_encode_name_ad(NULL, name, name_len, budget);
+    }
+    total_len += name_ad_len;
+
+    if (total_len > BLE_SCAN_RSP_DATA_LEN_MAX) {
+        ESP_LOGE(TAG, "Auto scan response data too long = %d bytes", total_len);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    new_buf = (uint8_t *)calloc(1, total_len);
+    if (!new_buf) {
         return ESP_ERR_NO_MEM;
     }
-    conn_session->adv_data_len = new_len;
 
-    if (name_len > 0) {
-        conn_session->adv_data_buf[offset++] = (uint8_t)(name_len + 1);
-        conn_session->adv_data_buf[offset++] = BLE_CONN_DATA_NAME_COMPLETE;
-        memcpy(&conn_session->adv_data_buf[offset], conn_session->device_name, name_len);
-        offset += (uint8_t)name_len;
+    offset = 0;
+    new_buf[offset++] = BROADCAST_PARAM_LEN + 1;
+    new_buf[offset++] = BLE_CONN_DATA_MANUFACTURER_DATA;
+    memcpy(&new_buf[offset], conn_session->broadcast_data, BROADCAST_PARAM_LEN);
+    offset += BROADCAST_PARAM_LEN;
+
+    if (name_ad_len > 0) {
+        offset += esp_ble_conn_legacy_encode_name_ad(&new_buf[offset], name, name_len, budget);
     }
 
-    if (conn_session->adv_data_auto_include_uuid && uuid_data.value) {
-        conn_session->adv_data_buf[offset++] = uuid_data.length + 1;
-        conn_session->adv_data_buf[offset++] = uuid_data.type;
-        memcpy(&conn_session->adv_data_buf[offset], uuid_data.value, uuid_data.length);
+    if (conn_session->adv_rsp_data_buf) {
+        free(conn_session->adv_rsp_data_buf);
     }
+    conn_session->adv_rsp_data_buf = new_buf;
+    conn_session->adv_rsp_data_len = offset;
 
     return ESP_OK;
 }
 #else
-static esp_err_t esp_ble_conn_rebuild_auto_adv_data(esp_ble_conn_session_t *conn_session)
+static esp_err_t esp_ble_conn_rebuild_auto_adv_data(esp_ble_conn_session_t *conn_session,
+                                                    const char *name_candidate)
 {
     (void)conn_session;
+    (void)name_candidate;
+    return ESP_OK;
+}
+
+static esp_err_t esp_ble_conn_rebuild_auto_scan_rsp_data(esp_ble_conn_session_t *conn_session,
+                                                         const char *name_candidate)
+{
+    (void)conn_session;
+    (void)name_candidate;
     return ESP_OK;
 }
 #endif
@@ -3832,12 +4972,22 @@ static esp_err_t esp_ble_conn_device_name_apply(esp_ble_conn_session_t *conn_ses
         return ESP_ERR_INVALID_ARG;
     }
 
+    err = esp_ble_conn_rebuild_auto_adv_data(conn_session, name);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = esp_ble_conn_rebuild_auto_scan_rsp_data(conn_session, name);
+    if (err != ESP_OK) {
+        return err;
+    }
+
     new_name = (uint8_t *)strndup(name, name_len);
     if (!new_name) {
         return ESP_ERR_NO_MEM;
     }
 
-    if (update_gap) {
+    if (update_gap && conn_session->nimble_initialized) {
         int rc = ble_svc_gap_device_name_set(name);
         if (rc != 0) {
             free(new_name);
@@ -3849,11 +4999,6 @@ static esp_err_t esp_ble_conn_device_name_apply(esp_ble_conn_session_t *conn_ses
     conn_session->device_name = new_name;
     if (old_name) {
         free(old_name);
-    }
-
-    err = esp_ble_conn_rebuild_auto_adv_data(conn_session);
-    if (err != ESP_OK) {
-        return err;
     }
 
     if (refresh_adv) {
@@ -3898,7 +5043,7 @@ static esp_err_t esp_ble_conn_refresh_adv_if_active(esp_ble_conn_session_t *conn
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
     int rc;
 
-    if (!ble_hs_is_enabled()) {
+    if (!conn_session->nimble_initialized || !ble_hs_is_enabled()) {
         return ESP_OK;
     }
 
@@ -3918,6 +5063,13 @@ static esp_err_t esp_ble_conn_refresh_adv_if_active(esp_ble_conn_session_t *conn
         return ESP_FAIL;
     }
 
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV)
+    /* A data refresh disabled only the extended set, not its periodic train. */
+    if (conn_session->ext_adv_handle == conn_session->adv_params_cfg.adv_handle &&
+            !esp_ble_conn_periodic_sync_held(conn_session)) {
+        return esp_ble_conn_ext_advertise(conn_session, false);
+    }
+#endif
     return esp_ble_conn_advertise(conn_session);
 #else
     (void)conn_session;
@@ -3934,7 +5086,7 @@ static esp_err_t esp_ble_conn_periodic_adv_data_apply_if_active(esp_ble_conn_ses
     if (!conn_session) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!ble_hs_is_enabled()) {
+    if (!conn_session->nimble_initialized || !ble_hs_is_enabled()) {
         return ESP_OK;
     }
     if (!ble_gap_ext_adv_active(conn_session->ext_adv_handle)) {
@@ -4045,6 +5197,7 @@ esp_err_t esp_ble_conn_scan_rsp_data_set(const uint8_t *data, uint16_t len)
         memcpy(conn_session->adv_rsp_data_buf, data, len);
         conn_session->adv_rsp_data_len = len;
     }
+    conn_session->adv_rsp_auto_built = false;
     return esp_ble_conn_refresh_adv_if_active(conn_session);
 }
 
@@ -4088,6 +5241,364 @@ esp_err_t esp_ble_conn_periodic_adv_data_set(const uint8_t *data, uint16_t len)
 #endif
 }
 
+esp_err_t esp_ble_conn_whitelist_sync_bonds(void)
+{
+    ble_addr_t peer_addrs[CONFIG_BT_NIMBLE_MAX_BONDS];
+    int num_peers = 0;
+
+    int rc = ble_store_util_bonded_peers(peer_addrs, &num_peers,
+                                         sizeof(peer_addrs) / sizeof(peer_addrs[0]));
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Failed to read bonded peers; rc=%d", rc);
+        return ESP_FAIL;
+    }
+
+    rc = ble_gap_wl_set(peer_addrs, (uint8_t)num_peers);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_wl_set failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "Whitelist synced from %d bonded peer(s)", num_peers);
+    return ESP_OK;
+}
+
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP)
+esp_err_t esp_ble_conn_pawr_params_set(const esp_ble_conn_pawr_params_t *params)
+{
+#if !MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES) || !defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV)
+    (void)params;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!params) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_conn_session->pawr_params = *params;
+    s_conn_session->pawr_params_set = true;
+    return ESP_OK;
+#endif
+}
+
+esp_err_t esp_ble_conn_pawr_subev_data_set(uint8_t num_subevents, const esp_ble_conn_pawr_subev_data_t *items)
+{
+#if !MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES) || !defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV)
+    (void)num_subevents;
+    (void)items;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    struct ble_gap_set_periodic_adv_subev_data_params *params = NULL;
+    esp_err_t ret = ESP_OK;
+    int rc;
+    uint8_t i;
+
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (num_subevents == 0 || !items || num_subevents > CONFIG_BLE_CONN_MGR_PAWR_MAX_SUBEV_SET) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Compact out idle slots (no payload and no response listen). Submitting
+     * those to HCI is CMD_DISALLOWED on ESP32-C6 and can assert in
+     * pawrBcast_hal_sched_subevent. Controller skips unfilled DATA_REQ slots. */
+    const esp_ble_conn_pawr_subev_data_t *active[CONFIG_BLE_CONN_MGR_PAWR_MAX_SUBEV_SET];
+    uint8_t n_active = 0;
+    for (i = 0; i < num_subevents; i++) {
+        if (items[i].data_len == 0 && items[i].response_slot_count == 0) {
+            continue;
+        }
+        active[n_active++] = &items[i];
+    }
+    if (n_active == 0) {
+        return ESP_OK;
+    }
+
+    params = calloc(n_active, sizeof(*params));
+    if (!params) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    for (i = 0; i < n_active; i++) {
+        params[i].subevent = active[i]->subevent;
+        params[i].response_slot_start = active[i]->response_slot_start;
+        params[i].response_slot_count = active[i]->response_slot_count;
+        /* NimBLE's ble_gap_calc_periodic_adv_data_size() uses OS_MBUF_PKTLEN
+         * unconditionally; a NULL mbuf Load-faults. Always pass a pkthdr. */
+        params[i].data = os_msys_get_pkthdr(active[i]->data_len, 0);
+        if (!params[i].data) {
+            ret = ESP_ERR_NO_MEM;
+            goto cleanup;
+        }
+        if (active[i]->data_len > 0) {
+            if (!active[i]->data) {
+                ret = ESP_ERR_INVALID_ARG;
+                goto cleanup;
+            }
+            rc = os_mbuf_append(params[i].data, active[i]->data, active[i]->data_len);
+            if (rc != 0) {
+                ret = ESP_FAIL;
+                goto cleanup;
+            }
+        }
+    }
+
+    /* NimBLE frees params[i].data on return; do not free the mbufs after this call. */
+    rc = ble_gap_set_periodic_adv_subev_data(s_conn_session->ext_adv_handle, n_active, params);
+    free(params);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "set periodic adv subev data failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+
+cleanup:
+    /* Failures before calling NimBLE still own the mbufs. */
+    for (i = 0; i < n_active; i++) {
+        if (params[i].data) {
+            os_mbuf_free_chain(params[i].data);
+            params[i].data = NULL;
+        }
+    }
+    free(params);
+    return ret;
+#endif
+}
+
+esp_err_t esp_ble_conn_pawr_sync_subev(uint16_t sync_handle, uint8_t include_tx_power,
+                                       uint8_t num_subevents, const uint8_t *subevents)
+{
+#if !MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
+    (void)sync_handle;
+    (void)include_tx_power;
+    (void)num_subevents;
+    (void)subevents;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    int rc;
+
+    if (num_subevents == 0 || !subevents) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    rc = ble_gap_periodic_adv_sync_subev(sync_handle, include_tx_power, num_subevents, (uint8_t *)subevents);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "periodic adv sync subev failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#endif
+}
+
+esp_err_t esp_ble_conn_pawr_response_data_set(uint16_t sync_handle,
+                                              const esp_ble_conn_pawr_response_params_t *params,
+                                              const uint8_t *data, uint16_t len)
+{
+#if !MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
+    (void)sync_handle;
+    (void)params;
+    (void)data;
+    (void)len;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    struct ble_gap_periodic_adv_response_params rsp_params;
+    struct os_mbuf *om = NULL;
+    int rc;
+
+    if (!params) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (len > 0 && !data) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    memset(&rsp_params, 0, sizeof(rsp_params));
+    rsp_params.request_event = params->request_event;
+    rsp_params.request_subevent = params->request_subevent;
+    rsp_params.response_subevent = params->response_subevent;
+    rsp_params.response_slot = params->response_slot;
+
+    if (len > 0) {
+        om = os_msys_get_pkthdr(len, 0);
+        if (!om) {
+            return ESP_ERR_NO_MEM;
+        }
+        rc = os_mbuf_append(om, data, len);
+        if (rc != 0) {
+            os_mbuf_free_chain(om);
+            return ESP_FAIL;
+        }
+    }
+
+    /* Caller frees the mbuf; NimBLE only flattens it into the HCI command. */
+    rc = ble_gap_periodic_adv_set_response_data(sync_handle, &rsp_params, om);
+    if (om) {
+        os_mbuf_free_chain(om);
+    }
+    if (rc != 0) {
+        ESP_LOGE(TAG, "set response data failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#endif
+}
+#endif /* CONFIG_BLE_CONN_MGR_PERIODIC_ADV_WITH_RESP */
+
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC) || defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+esp_err_t esp_ble_conn_periodic_sync_create(const uint8_t addr[6], uint8_t addr_type, uint8_t sid,
+                                            const esp_ble_conn_periodic_sync_params_t *params)
+{
+    ble_addr_t peer;
+    struct ble_gap_periodic_sync_params sync_params;
+    int rc;
+
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!addr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    memset(&peer, 0, sizeof(peer));
+    peer.type = addr_type;
+    memcpy(peer.val, addr, 6);
+
+    memset(&sync_params, 0, sizeof(sync_params));
+    if (params) {
+        sync_params.skip = params->skip;
+        sync_params.sync_timeout = params->sync_timeout;
+        sync_params.reports_disabled = params->reports_disabled ? 1 : 0;
+    } else {
+        sync_params.skip = 0;
+        sync_params.sync_timeout = 4000;
+        sync_params.reports_disabled = 0;
+    }
+
+    rc = ble_gap_periodic_adv_sync_create(&peer, sid, &sync_params, esp_ble_conn_gap_event, s_conn_session);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "periodic sync create failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_ble_conn_periodic_sync_terminate(uint16_t sync_handle)
+{
+    int rc = ble_gap_periodic_adv_sync_terminate(sync_handle);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "periodic sync terminate failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    if (s_conn_session && s_conn_session->periodic_sync_handle == sync_handle) {
+        s_conn_session->periodic_sync_handle = 0;
+        s_conn_session->periodic_sync_active = false;
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_ble_conn_periodic_sync_reporting(uint16_t sync_handle, bool enable)
+{
+#if MYNEWT_VAL(BLE_PERIODIC_ADV)
+#if MYNEWT_VAL(BLE_PERIODIC_ADV_ENH)
+    struct ble_gap_periodic_adv_sync_reporting_params params = {0};
+    int rc = ble_gap_periodic_adv_sync_reporting(sync_handle, enable, &params);
+#else
+    int rc = ble_gap_periodic_adv_sync_reporting(sync_handle, enable);
+#endif
+    if (rc != 0) {
+        ESP_LOGW(TAG, "periodic sync reporting failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#else
+    (void)sync_handle;
+    (void)enable;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+#endif /* PERIODIC_SYNC || PERIODIC_SYNC_TRANSFER */
+
+#if defined(CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER)
+esp_err_t esp_ble_conn_periodic_sync_set_info(uint16_t conn_handle, uint16_t service_data)
+{
+#if !MYNEWT_VAL(BLE_PERIODIC_ADV_SYNC_TRANSFER)
+    (void)conn_handle;
+    (void)service_data;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    int rc;
+
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    rc = ble_gap_periodic_adv_sync_set_info(s_conn_session->ext_adv_handle, conn_handle, service_data);
+    if (rc == BLE_HS_ENOTCONN) {
+        /* The peer closed the link first; the caller decides whether that is
+         * expected, so do not report it as a failure of this device. */
+        ESP_LOGD(TAG, "periodic sync set info: conn=%u is gone", (unsigned)conn_handle);
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (rc != 0) {
+        ESP_LOGE(TAG, "periodic sync set info failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#endif
+}
+
+esp_err_t esp_ble_conn_periodic_sync_transfer(uint16_t sync_handle, uint16_t conn_handle, uint16_t service_data)
+{
+#if !MYNEWT_VAL(BLE_PERIODIC_ADV_SYNC_TRANSFER)
+    (void)sync_handle;
+    (void)conn_handle;
+    (void)service_data;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    int rc = ble_gap_periodic_adv_sync_transfer(sync_handle, conn_handle, service_data);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "periodic sync transfer failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#endif
+}
+
+esp_err_t esp_ble_conn_periodic_sync_receive(uint16_t conn_handle, const esp_ble_conn_periodic_sync_params_t *params)
+{
+#if !MYNEWT_VAL(BLE_PERIODIC_ADV_SYNC_TRANSFER)
+    (void)conn_handle;
+    (void)params;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    struct ble_gap_periodic_sync_params sync_params;
+    int rc;
+
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (!params) {
+        rc = ble_gap_periodic_adv_sync_receive(conn_handle, NULL, esp_ble_conn_gap_event, s_conn_session);
+    } else {
+        memset(&sync_params, 0, sizeof(sync_params));
+        sync_params.skip = params->skip;
+        sync_params.sync_timeout = params->sync_timeout;
+        sync_params.reports_disabled = params->reports_disabled ? 1 : 0;
+        rc = ble_gap_periodic_adv_sync_receive(conn_handle, &sync_params, esp_ble_conn_gap_event, s_conn_session);
+    }
+
+    if (rc != 0) {
+        ESP_LOGE(TAG, "periodic sync receive failed; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#endif
+}
+#endif /* CONFIG_BLE_CONN_MGR_PERIODIC_SYNC_TRANSFER */
+
 esp_err_t esp_ble_conn_adv_start(void)
 {
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
@@ -4117,6 +5628,70 @@ esp_err_t esp_ble_conn_adv_stop(void)
     ESP_LOGW(TAG, "Failed to stop advertising; rc=%d", rc);
     return ESP_FAIL;
 #else
+    return ESP_ERR_INVALID_STATE;
+#endif
+}
+
+esp_err_t esp_ble_conn_ext_adv_resume(void)
+{
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV) && \
+    (defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH))
+    if (!s_conn_session || esp_ble_conn_periodic_sync_held(s_conn_session)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t handle = s_conn_session->ext_adv_handle;
+    if (ble_gap_ext_adv_active(handle)) {
+        return ESP_OK;
+    }
+    /* Only toggle LE Set Extended Advertising Enable. The periodic train and
+     * the advertising set's parameters, address and data remain intact. */
+    int rc = ble_gap_ext_adv_start(handle, 0, 0);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Failed to resume extended advertising; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t esp_ble_conn_periodic_adv_stop(void)
+{
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP && defined(CONFIG_BLE_CONN_MGR_EXTENDED_ADV) && defined(CONFIG_BLE_CONN_MGR_PERIODIC_ADV) && \
+    (defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH))
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    int rc = ble_gap_periodic_adv_stop(s_conn_session->ext_adv_handle);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "Failed to stop periodic advertising; rc=%d", rc);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t esp_ble_conn_adv_is_active(bool *out_active)
+{
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_PERIPHERAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!out_active) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+#if BLE_CONN_MGR_NIMBLE_USE_EXT_GAP
+    *out_active = ble_gap_ext_adv_active(s_conn_session->ext_adv_handle) != 0;
+#else
+    *out_active = ble_gap_adv_active() != 0;
+#endif
+    return ESP_OK;
+#else
+    (void)out_active;
     return ESP_ERR_INVALID_STATE;
 #endif
 }
@@ -4178,6 +5753,12 @@ esp_err_t esp_ble_conn_mtu_update(uint16_t conn_handle, uint16_t mtu)
     }
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
     rc = ble_gattc_exchange_mtu(conn_handle, NULL, NULL);
+    if (rc == BLE_HS_EALREADY) {
+        /* The stack starts one exchange per link on connect, so a caller that
+         * asks again just rides on it and waits for the same MTU event. */
+        ESP_LOGD(TAG, "MTU exchange already running on conn=%u", (unsigned)conn_handle);
+        return ESP_OK;
+    }
     if (rc != 0) {
         ESP_LOGW(TAG, "ble_gattc_exchange_mtu failed; rc=%d", rc);
         return ESP_FAIL;
@@ -4227,16 +5808,19 @@ esp_err_t esp_ble_conn_register_scan_callback(esp_ble_conn_scan_cb_t cb, void *c
     return ESP_OK;
 }
 
-esp_err_t esp_ble_conn_connect(void)
+esp_err_t esp_ble_conn_connect(int32_t duration_ms)
 {
     esp_ble_conn_session_t  *conn_session = s_conn_session;
     esp_ble_conn_event_ctx_t event_ctx = {.event = ESP_BLE_CONN_EVENT_UNKNOWN};
-    TickType_t start = xTaskGetTickCount();
-    const TickType_t timeout = pdMS_TO_TICKS(BLE_CONN_EVENT_WAIT_TIMEOUT_MS);
 
-    if (!conn_session) {
+    if (!conn_session || duration_ms <= 0) {
         return ESP_ERR_INVALID_ARG;
     }
+
+    TickType_t start = xTaskGetTickCount();
+    const TickType_t duration_ticks = pdMS_TO_TICKS(duration_ms);
+    const TickType_t timeout = duration_ticks ? duration_ticks : 1;
+    const TickType_t poll_ticks = pdMS_TO_TICKS(10);
 
     while (1) {
         TickType_t now = xTaskGetTickCount();
@@ -4255,7 +5839,7 @@ esp_err_t esp_ble_conn_connect(void)
             }
             esp_ble_conn_link_unref(link);
         } else {
-            vTaskDelay(pdMS_TO_TICKS(10));
+            vTaskDelay(MIN(remain, poll_ticks ? poll_ticks : 1));
         }
     }
 
@@ -4280,10 +5864,16 @@ esp_err_t esp_ble_conn_disconnect(void)
 
     rc = ble_gap_terminate(link->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
     if (rc != 0) {
+        bool gone = (rc == BLE_HS_ENOTCONN);
+        if (gone) {
+            ESP_LOGD(TAG, "Terminate: conn_handle=%u is already disconnected",
+                     (unsigned)link->conn_handle);
+        } else {
+            ESP_LOGE(TAG, "Failed to terminate connection; conn_handle=%u, rc=%d",
+                     (unsigned)link->conn_handle, rc);
+        }
         esp_ble_conn_link_unref(link);
-        ESP_LOGE(TAG, "Failed to terminate connection; conn_handle=%u, rc=%d",
-                 (unsigned)link->conn_handle, rc);
-        return ESP_FAIL;
+        return gone ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
 
     if (link->queue && xQueueReceive(link->queue, &event_ctx, pdMS_TO_TICKS(BLE_CONN_EVENT_WAIT_TIMEOUT_MS)) == pdTRUE &&
@@ -4297,7 +5887,7 @@ esp_err_t esp_ble_conn_disconnect(void)
 }
 
 #if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
-esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type)
+esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type, int32_t duration_ms)
 {
     ble_addr_t addr = {0};
 
@@ -4307,13 +5897,212 @@ esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_
 
     addr.type = peer_addr_type;
     memcpy(addr.val, peer_addr, sizeof(addr.val));
-    return esp_ble_conn_do_connect(&addr);
+    return esp_ble_conn_do_connect(&addr, duration_ms, 0);
+}
+
+esp_err_t esp_ble_conn_connect_to_addr_tracked(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                              int32_t duration_ms, uint32_t attempt_id)
+{
+    if (!peer_addr || !attempt_id) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ble_addr_t addr = { .type = peer_addr_type };
+    memcpy(addr.val, peer_addr, sizeof(addr.val));
+    return esp_ble_conn_do_connect(&addr, duration_ms, attempt_id);
+}
+
+esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                           uint8_t subevent, int32_t duration_ms)
+{
+#if !MYNEWT_VAL(BLE_PERIODIC_ADV_WITH_RESPONSES)
+    (void)peer_addr;
+    (void)peer_addr_type;
+    (void)subevent;
+    (void)duration_ms;
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    ble_addr_t addr = {0};
+    esp_ble_conn_link_t *exist_link = NULL;
+    int rc;
+
+    if (!peer_addr || !s_conn_session || duration_ms <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    addr.type = peer_addr_type;
+    memcpy(addr.val, peer_addr, sizeof(addr.val));
+
+    if (esp_ble_conn_link_count() >= CONFIG_BLE_CONN_MGR_MAX_CONNECTIONS) {
+        ESP_LOGW(TAG, "Reach max connections=%d, skip PAwR connect", CONFIG_BLE_CONN_MGR_MAX_CONNECTIONS);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    exist_link = esp_ble_conn_link_find_by_peer_addr(addr.val, addr.type);
+    if (exist_link) {
+        esp_ble_conn_link_unref(exist_link);
+        ESP_LOGD(TAG, "Peer already connected, skip PAwR connect");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Same stale-pending reclaim as esp_ble_conn_do_connect(): a lost completion
+     * event otherwise occupies the singleton and blocks this PAwR connect. */
+    (void)esp_ble_conn_pending_remove_stale();
+
+    if (esp_ble_conn_pending_find(&addr, NULL)) {
+        ESP_LOGD(TAG, "Peer already pending, skip PAwR connect");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (esp_ble_conn_mgr_lock()) {
+        if (!SLIST_EMPTY(&s_mgr_ctx.pending_list)) {
+            esp_ble_conn_mgr_unlock();
+            ESP_LOGW(TAG, "Connection attempt already in progress, skip PAwR connect");
+            return ESP_ERR_INVALID_STATE;
+        }
+        esp_ble_conn_mgr_unlock();
+    }
+
+    /* Same as do_connect(): NimBLE returns BLE_HS_EBUSY (15) from
+     * ble_gap_connect_with_synced() while discovery is active. ESL AP
+     * recovery keeps scan running, so image transfer must cancel it first. */
+    rc = ble_gap_disc_cancel();
+    if (rc && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "Failed to cancel scan before PAwR connect; rc=%d", rc);
+    }
+
+    xSemaphoreTake(s_mgr_ctx.connect_lock, portMAX_DELAY);
+    rc = esp_ble_conn_pending_add(&addr, 0);
+    if (rc != ESP_OK) {
+        xSemaphoreGive(s_mgr_ctx.connect_lock);
+        ESP_LOGW(TAG, "Failed to add pending PAwR connect context");
+        return rc;
+    }
+
+    rc = ble_gap_connect_with_synced(s_conn_session->own_addr_type,
+                                     s_conn_session->ext_adv_handle,
+                                     subevent,
+                                     &addr,
+                                     duration_ms,
+                                     BLE_GAP_LE_PHY_1M_MASK,
+                                     NULL, NULL, NULL,
+                                     esp_ble_conn_gap_event, s_conn_session);
+    if (rc) {
+        esp_ble_conn_pending_remove(&addr);
+    }
+    xSemaphoreGive(s_mgr_ctx.connect_lock);
+    if (rc) {
+        ESP_LOGE(TAG, "PAwR connect_with_synced failed; subevent=%u addr=" MACSTR " rc=%d",
+                 (unsigned)subevent, MAC2STR(addr.val), rc);
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "PAwR connect_with_synced started handle=%u subevent=%u dur_ms=%d addr=" MACSTR,
+             (unsigned)s_conn_session->ext_adv_handle, (unsigned)subevent,
+             (int)duration_ms, MAC2STR(addr.val));
+    return ESP_OK;
+#endif
+}
+
+esp_err_t esp_ble_conn_connect_cancel_tracked(uint32_t attempt_id)
+{
+    if (!attempt_id) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* GAP cancellation is global. No new initiation may slip between retiring
+     * the matching pending entry and sending the controller command. */
+    xSemaphoreTake(s_mgr_ctx.connect_lock, portMAX_DELAY);
+    if (!esp_ble_conn_pending_take(attempt_id, NULL)) {
+        xSemaphoreGive(s_mgr_ctx.connect_lock);
+        return ESP_ERR_NOT_FOUND;
+    }
+    int rc = ble_gap_conn_active() ? ble_gap_conn_cancel() : 0;
+    xSemaphoreGive(s_mgr_ctx.connect_lock);
+    return rc == 0 || rc == BLE_HS_EALREADY ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t esp_ble_conn_connect_cancel(void)
+{
+    int rc;
+
+    if (!s_conn_session) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_connect_cancel_sem == NULL) {
+        s_connect_cancel_sem = xSemaphoreCreateBinary();
+        if (s_connect_cancel_sem == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    (void)xSemaphoreTake(s_connect_cancel_sem, 0);
+
+    if (!ble_gap_conn_active()) {
+        /* Procedure may already have ended while BLE_GAP_EVENT_CONNECT is still
+         * queued. Leave pending so a late success still runs GATT discovery;
+         * a failure event removes it. */
+        return ESP_OK;
+    }
+
+    s_connect_cancelling = true;
+    rc = ble_gap_conn_cancel();
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        s_connect_cancelling = false;
+        ESP_LOGW(TAG, "ble_gap_conn_cancel rc=%d; keep pending until CONNECT event", rc);
+        return ESP_FAIL;
+    }
+
+    if (xSemaphoreTake(s_connect_cancel_sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        s_connect_cancelling = false;
+        /* Controller may still complete the ACL. Pending stays until the
+         * CONNECT failure event, or until success so discovery can run. */
+        ESP_LOGW(TAG, "GAP connect cancel timed out; keep pending until CONNECT event");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    ESP_LOGI(TAG, "Cancelled leftover GAP connect");
+    return ESP_OK;
 }
 #else
-esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type)
+esp_err_t esp_ble_conn_connect_to_addr_tracked(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                              int32_t duration_ms, uint32_t attempt_id)
 {
     (void)peer_addr;
     (void)peer_addr_type;
+    (void)duration_ms;
+    (void)attempt_id;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t esp_ble_conn_connect_cancel_tracked(uint32_t attempt_id)
+{
+    (void)attempt_id;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t esp_ble_conn_connect_to_addr(const uint8_t peer_addr[6], uint8_t peer_addr_type, int32_t duration_ms)
+{
+    (void)peer_addr;
+    (void)peer_addr_type;
+    (void)duration_ms;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t esp_ble_conn_connect_with_synced(const uint8_t peer_addr[6], uint8_t peer_addr_type,
+                                           uint8_t subevent, int32_t duration_ms)
+{
+    (void)peer_addr;
+    (void)peer_addr_type;
+    (void)subevent;
+    (void)duration_ms;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t esp_ble_conn_connect_cancel(void)
+{
     return ESP_ERR_NOT_SUPPORTED;
 }
 #endif /* CONFIG_BLE_CONN_MGR_ROLE_CENTRAL || CONFIG_BLE_CONN_MGR_ROLE_BOTH */
@@ -4327,6 +6116,11 @@ esp_err_t esp_ble_conn_disconnect_by_handle(uint16_t conn_handle)
     }
 
     rc = ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc == BLE_HS_ENOTCONN) {
+        /* Already gone, usually because the peer disconnected first. */
+        ESP_LOGD(TAG, "Terminate: conn_handle=%u is already disconnected", (unsigned)conn_handle);
+        return ESP_ERR_NOT_FOUND;
+    }
     if (rc != 0) {
         ESP_LOGE(TAG, "Failed to terminate connection; conn_handle=%u, rc=%d", (unsigned)conn_handle, rc);
         return ESP_FAIL;
@@ -4381,6 +6175,7 @@ esp_err_t esp_ble_conn_get_mtu(uint16_t *out_mtu)
 esp_err_t esp_ble_conn_get_mtu_by_handle(uint16_t conn_handle, uint16_t *out_mtu)
 {
     esp_ble_conn_link_t *link = NULL;
+    uint16_t att_mtu;
 
     if (!out_mtu || conn_handle == BLE_CONN_HANDLE_INVALID || conn_handle > BLE_CONN_HANDLE_MAX) {
         return ESP_ERR_INVALID_ARG;
@@ -4391,8 +6186,13 @@ esp_err_t esp_ble_conn_get_mtu_by_handle(uint16_t conn_handle, uint16_t *out_mtu
         return ESP_ERR_NOT_FOUND;
     }
 
-    *out_mtu = (link->gatt_mtu > 23) ? link->gatt_mtu : 23;
+    /* Read the current ATT bearer state instead of keeping a second MTU copy. */
+    att_mtu = ble_att_mtu(conn_handle);
     esp_ble_conn_link_unref(link);
+    if (att_mtu < BLE_ATT_MTU_DFLT) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    *out_mtu = att_mtu;
     return ESP_OK;
 }
 
@@ -4919,6 +6719,25 @@ esp_err_t esp_ble_conn_security_initiate(uint16_t conn_handle)
     if (conn_handle == BLE_CONN_HANDLE_INVALID || conn_handle > BLE_CONN_HANDLE_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
+    if (!s_pairing_allowed) {
+        /* Allow encryption restore for an existing bond only. */
+        struct ble_gap_conn_desc desc = {0};
+        if (ble_gap_conn_find(conn_handle, &desc) != 0) {
+            return ESP_ERR_INVALID_ARG;
+        }
+#if NIMBLE_BLE_SM
+        struct ble_store_key_sec key_sec = {0};
+        struct ble_store_value_sec value_sec = {0};
+        key_sec.peer_addr = desc.peer_id_addr;
+        if (ble_store_read_peer_sec(&key_sec, &value_sec) != 0 || !value_sec.ltk_present) {
+            ESP_LOGW(TAG, "security_initiate rejected (pairing not allowed)");
+            return ESP_ERR_INVALID_STATE;
+        }
+#else
+        ESP_LOGW(TAG, "security_initiate rejected (pairing not allowed)");
+        return ESP_ERR_INVALID_STATE;
+#endif
+    }
     int rc = ble_gap_security_initiate(conn_handle);
     if (rc == BLE_HS_ENOTCONN) {
         return ESP_ERR_INVALID_ARG;
@@ -4927,6 +6746,83 @@ esp_err_t esp_ble_conn_security_initiate(uint16_t conn_handle)
         return ESP_ERR_NOT_SUPPORTED;
     }
     return (rc == 0) ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t esp_ble_conn_set_pairing_allowed(bool allowed)
+{
+    s_pairing_allowed = allowed;
+#if NIMBLE_BLE_SM
+    if (!allowed) {
+        if (!s_sm_sec_lvl_overridden) {
+            s_saved_sm_sec_lvl = ble_hs_cfg.sm_sec_lvl;
+            s_sm_sec_lvl_overridden = true;
+        }
+        /*
+         * NimBLE rejects Pairing Request when sm_sec_lvl is 1.
+         * Existing LTK encryption restore still works.
+         */
+        ble_hs_cfg.sm_sec_lvl = 1;
+    } else if (s_sm_sec_lvl_overridden) {
+        ble_hs_cfg.sm_sec_lvl = s_saved_sm_sec_lvl;
+        s_sm_sec_lvl_overridden = false;
+    }
+#endif
+    return ESP_OK;
+}
+
+esp_err_t esp_ble_conn_get_sec_state(uint16_t conn_handle, bool *encrypted,
+                                     bool *authenticated, bool *bonded)
+{
+    if (conn_handle == BLE_CONN_HANDLE_INVALID || conn_handle > BLE_CONN_HANDLE_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!encrypted && !authenticated && !bonded) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    struct ble_gap_conn_desc desc = {0};
+    if (ble_gap_conn_find(conn_handle, &desc) != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (encrypted) {
+        *encrypted = desc.sec_state.encrypted != 0;
+    }
+    if (authenticated) {
+        *authenticated = desc.sec_state.authenticated != 0;
+    }
+    if (bonded) {
+        *bonded = desc.sec_state.bonded != 0;
+    }
+    return ESP_OK;
+}
+
+esp_err_t esp_ble_conn_sm_set_bonding(bool enable)
+{
+#if NIMBLE_BLE_SM
+    ble_hs_cfg.sm_bonding = enable ? 1 : 0;
+    return ESP_OK;
+#else
+    (void)enable;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t esp_ble_conn_delete_bond(const uint8_t peer_addr[6], uint8_t peer_addr_type)
+{
+    if (!peer_addr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+#if NIMBLE_BLE_SM
+    ble_addr_t addr = {
+        .type = peer_addr_type,
+    };
+    memcpy(addr.val, peer_addr, sizeof(addr.val));
+    int rc = ble_store_util_delete_peer(&addr);
+    return (rc == 0) ? ESP_OK : ESP_FAIL;
+#else
+    (void)peer_addr_type;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
 }
 
 esp_err_t esp_ble_conn_passkey_reply(uint16_t conn_handle, uint32_t passkey)
@@ -5258,33 +7154,27 @@ esp_err_t esp_ble_conn_l2cap_coc_send(esp_ble_conn_l2cap_coc_chan_t chan,
         return ESP_ERR_NO_MEM;
     }
 
-    /* Send data. Note: On success, mbuf ownership is transferred to NimBLE.
-     * On failure, mbuf ownership remains with caller and must be freed.
-     */
+    /* ble_l2cap_send() rejects an oversized or overlapping SDU before taking
+     * it; in every other outcome the SDU is stored in the channel and NimBLE
+     * owns the buffer, freeing it once the last fragment goes out or on its
+     * own error path. Freeing it here in those cases is a double free. */
     rc = ble_l2cap_send(nimble_chan, sdu_tx);
+    if (rc != 0 && rc != BLE_HS_ESTALLED) {
+        ESP_LOGE(TAG, "L2CAP CoC send rejected, rc=%d len=%u", rc, sdu->len);
+        os_mbuf_free_chain(sdu_tx);
+        return (rc == BLE_HS_EBADDATA) ? ESP_ERR_INVALID_SIZE : ESP_ERR_INVALID_STATE;
+    }
+
+    if (rc == BLE_HS_ESTALLED) {
+        /* Queued and partially sent; the rest follows once the peer grants
+         * credits, ending with ESP_BLE_CONN_L2CAP_COC_EVENT_TX_UNSTALLED. */
+        ESP_LOGD(TAG, "L2CAP CoC stalled, SDU queued until credits arrive");
+        return ESP_ERR_NOT_FINISHED;
+    }
+
     if (rc != 0) {
-        /* Convert NimBLE error codes to ESP error codes */
-        if (rc == BLE_HS_ESTALLED) {
-            ESP_LOGD(TAG, "L2CAP CoC channel stalled, wait for TX_UNSTALLED event");
-            /* Note: When stalled, mbuf ownership may have been transferred.
-             * However, we still need to free it here as the send failed.
-             * The stack will handle retransmission on TX_UNSTALLED event.
-             */
-            os_mbuf_free_chain(sdu_tx);
-            return ESP_ERR_NOT_FINISHED;
-        } else if (rc == BLE_HS_ENOTCONN) {
-            ESP_LOGE(TAG, "L2CAP CoC channel not connected");
-            os_mbuf_free_chain(sdu_tx);
-            return ESP_ERR_INVALID_STATE;
-        } else if (rc == BLE_HS_EAGAIN) {
-            ESP_LOGD(TAG, "L2CAP CoC send would block, rc=%d", rc);
-            os_mbuf_free_chain(sdu_tx);
-            return ESP_ERR_NOT_FINISHED;
-        } else {
-            ESP_LOGE(TAG, "L2CAP CoC send failed, rc=%d", rc);
-            os_mbuf_free_chain(sdu_tx);
-            return ESP_FAIL;
-        }
+        ESP_LOGE(TAG, "L2CAP CoC send failed, rc=%d", rc);
+        return ESP_FAIL;
     }
 
     return ESP_OK;
@@ -5415,7 +7305,8 @@ esp_err_t esp_ble_conn_notify_by_handle(uint16_t conn_handle, const esp_ble_conn
         return ESP_ERR_INVALID_ARG;
     }
 
-    attr_mbuf = esp_ble_conn_find_attr_with_uuid(inbuff->type, inbuff->uuid);
+    /* Notifications are sent from the local GATT database. */
+    attr_mbuf = esp_ble_conn_find_attr_with_uuid(BLE_CONN_ATTR_LOCAL_CONN, inbuff->type, inbuff->uuid);
     if (!attr_mbuf) {
         esp_ble_conn_link_unref(link);
         return ESP_ERR_INVALID_ARG;
@@ -5428,7 +7319,13 @@ esp_err_t esp_ble_conn_notify_by_handle(uint16_t conn_handle, const esp_ble_conn
         return ESP_ERR_NO_MEM;
     }
 
-    rc = ble_gattc_notify_custom(conn_handle, attr_mbuf->attr_handle, om);
+    if (!esp_ble_conn_link_op_begin(link)) {
+        os_mbuf_free_chain(om);
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    rc = ble_gatts_notify_custom(conn_handle, attr_mbuf->attr_handle, om);
     if (!rc) {
         ESP_LOGD(TAG, "Notify sent, attr_handle = %d", attr_mbuf->attr_handle);
         rc = (xSemaphoreTake(link->semaphore, pdMS_TO_TICKS(CONFIG_BLE_CONN_MGR_WAIT_DURATION * 1000)) != pdPASS) ? ESP_ERR_TIMEOUT : ESP_OK;
@@ -5436,8 +7333,73 @@ esp_err_t esp_ble_conn_notify_by_handle(uint16_t conn_handle, const esp_ble_conn
         ESP_LOGE(TAG, "Error in sending notify, rc = %d", rc);
     }
 
+    esp_ble_conn_link_op_end(link);
     esp_ble_conn_link_unref(link);
     return rc;
+}
+
+static esp_err_t esp_ble_conn_tx_by_attr(uint16_t conn_handle, uint16_t attr_handle,
+                                         const uint8_t *data, uint16_t data_len, bool indicate)
+{
+    esp_err_t rc = ESP_OK;
+    struct os_mbuf *om = NULL;
+    esp_ble_conn_link_t *link = NULL;
+    esp_ble_conn_session_t *conn_session = s_conn_session;
+
+    if (!conn_session || attr_handle == 0 ||
+        conn_handle == BLE_CONN_HANDLE_INVALID || conn_handle > BLE_CONN_HANDLE_MAX ||
+        (data_len > 0 && !data)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    link = esp_ble_conn_link_find_by_handle(conn_handle);
+    if (!link) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    while (xSemaphoreTake(link->semaphore, 0) == pdPASS) {}
+    link->last_notify_rc = ESP_OK;
+
+    om = ble_hs_mbuf_from_flat(data, data_len);
+    if (!om) {
+        ESP_LOGE(TAG, "Failed to allocate mbuf for %s", indicate ? "indicate" : "notify");
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (indicate) {
+        rc = ble_gatts_indicate_custom(conn_handle, attr_handle, om);
+    } else {
+        rc = ble_gatts_notify_custom(conn_handle, attr_handle, om);
+    }
+
+    if (!rc) {
+        ESP_LOGD(TAG, "%s sent, attr_handle = %d", indicate ? "Indicate" : "Notify", attr_handle);
+        if (xSemaphoreTake(link->semaphore, pdMS_TO_TICKS(CONFIG_BLE_CONN_MGR_WAIT_DURATION * 1000)) != pdPASS) {
+            rc = ESP_ERR_TIMEOUT;
+        } else if (indicate) {
+            rc = link->last_notify_rc;
+        } else {
+            rc = ESP_OK;
+        }
+    } else {
+        ESP_LOGE(TAG, "Error in sending %s, rc = %d", indicate ? "indicate" : "notify", rc);
+    }
+
+    esp_ble_conn_link_unref(link);
+    return rc;
+}
+
+esp_err_t esp_ble_conn_notify_by_attr_handle(uint16_t conn_handle, uint16_t attr_handle,
+                                      const uint8_t *data, uint16_t data_len)
+{
+    return esp_ble_conn_tx_by_attr(conn_handle, attr_handle, data, data_len, false);
+}
+
+esp_err_t esp_ble_conn_indicate_by_attr_handle(uint16_t conn_handle, uint16_t attr_handle,
+                                        const uint8_t *data, uint16_t data_len)
+{
+    return esp_ble_conn_tx_by_attr(conn_handle, attr_handle, data, data_len, true);
 }
 
 esp_err_t esp_ble_conn_read(esp_ble_conn_data_t *inbuff)
@@ -5459,6 +7421,7 @@ esp_err_t esp_ble_conn_read_by_handle(uint16_t conn_handle, esp_ble_conn_data_t 
     attr_mbuf_t *attr_mbuf = NULL;
     esp_ble_conn_link_t *link = NULL;
     esp_ble_conn_session_t  *conn_session = s_conn_session;
+    uint16_t attr_owner = BLE_CONN_HANDLE_INVALID;
 
     if (!conn_session || !inbuff || conn_handle == BLE_CONN_HANDLE_INVALID || conn_handle > BLE_CONN_HANDLE_MAX) {
         return ESP_ERR_INVALID_ARG;
@@ -5468,9 +7431,6 @@ esp_err_t esp_ble_conn_read_by_handle(uint16_t conn_handle, esp_ble_conn_data_t 
     if (!link) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* Drain any stale signal and reset per-request status before issuing a new read. */
-    while (xSemaphoreTake(link->semaphore, 0) == pdPASS) {}
-    link->last_read_rc = ESP_OK;
 
     switch (inbuff->type) {
         case BLE_CONN_UUID_TYPE_16:
@@ -5491,55 +7451,100 @@ esp_err_t esp_ble_conn_read_by_handle(uint16_t conn_handle, esp_ble_conn_data_t 
             return ESP_ERR_INVALID_ARG;
     }
 
-#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL)
+    if (!esp_ble_conn_link_op_begin(link)) {
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
+    link->last_read_rc = ESP_OK;
+
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
     svc_uuid_t *svc = NULL;
     chr_uuid_t *chr = NULL;
+    uint16_t chr_val_handle = 0;
 
+    if (!esp_ble_conn_gatt_lock()) {
+        esp_ble_conn_link_op_end(link);
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
-        chr = esp_ble_conn_chr_find_uuid(conn_session, &svc->gatt_svc.uuid.u, ble_uuid);
+        if (svc->conn_handle != conn_handle) {
+            continue;
+        }
+        chr = esp_ble_conn_chr_find_uuid(conn_session, conn_handle, &svc->gatt_svc.uuid.u, ble_uuid);
         if (chr) {
+            chr_val_handle = chr->chr.val_handle;
             break;
         }
     }
+    esp_ble_conn_gatt_unlock();
 
-    if (!chr) {
+    if (chr_val_handle == 0) {
         ESP_LOGE(TAG, "Incorrect uuid %s in read", ble_uuid_to_str(ble_uuid, buf));
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return ESP_ERR_INVALID_ARG;
     }
 
-    rc = ble_gattc_read(conn_handle, chr->chr.val_handle, esp_ble_conn_on_read, conn_session);
+    attr_owner = conn_handle;
+    rc = ble_gattc_read(conn_handle, chr_val_handle, esp_ble_conn_on_read, conn_session);
     if (rc) {
         ESP_LOGE(TAG, "Error in reading data, rc = %d", rc);
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return rc;
     }
 
     if (xSemaphoreTake(link->semaphore, pdMS_TO_TICKS(CONFIG_BLE_CONN_MGR_WAIT_DURATION * 1000)) != pdPASS) {
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return ESP_ERR_TIMEOUT;
     }
     if (link->last_read_rc != ESP_OK) {
         esp_err_t read_rc = link->last_read_rc;
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return read_rc;
     }
 #endif
-    attr_mbuf = esp_ble_conn_find_attr_with_uuid(inbuff->type, inbuff->uuid);
+    if (!esp_ble_conn_gatt_lock()) {
+        esp_ble_conn_link_op_end(link);
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    attr_mbuf = esp_ble_conn_find_attr_with_uuid(attr_owner, inbuff->type, inbuff->uuid);
     if (!attr_mbuf) {
-        ESP_LOGE(TAG, "Incorrect uuid %s in read", ble_uuid_to_str(ble_uuid, buf));
+        esp_ble_conn_gatt_unlock();
+        ESP_LOGE(TAG, "No cached value for uuid %s after read", ble_uuid_to_str(ble_uuid, buf));
+        esp_ble_conn_link_op_end(link);
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (attr_mbuf->outlen > 0 && !attr_mbuf->outbuf) {
+        esp_ble_conn_gatt_unlock();
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* data == NULL keeps the historical borrowed-pointer contract: return the
+     * cache entry under the connection lock. Callers must not free() it; the
+     * pointer becomes invalid after disconnect purge, another read that
+     * replaces the cache, or deinit. Caller-owned buffers receive a bounded copy. */
     if (!inbuff->data) {
         inbuff->data = attr_mbuf->outbuf;
         inbuff->data_len = attr_mbuf->outlen;
     } else {
         inbuff->data_len = MIN(attr_mbuf->outlen, inbuff->data_len);
-        memcpy(inbuff->data, attr_mbuf->outbuf, inbuff->data_len);
+        if (inbuff->data_len > 0) {
+            memcpy(inbuff->data, attr_mbuf->outbuf, inbuff->data_len);
+        }
     }
+    esp_ble_conn_gatt_unlock();
 
+    esp_ble_conn_link_op_end(link);
     esp_ble_conn_link_unref(link);
     return rc;
 }
@@ -5599,48 +7604,80 @@ esp_err_t esp_ble_conn_write_by_handle(uint16_t conn_handle, const esp_ble_conn_
         return ESP_ERR_NO_MEM;
     }
 
-#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL)
+    if (!esp_ble_conn_link_op_begin(link)) {
+        os_mbuf_free_chain(om);
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
+    /* Publish this operation's initial result before submission: NimBLE may
+     * invoke esp_ble_conn_on_write() synchronously from ble_gattc_write(). */
+    link->last_write_rc = ESP_OK;
+
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
     svc_uuid_t *svc = NULL;
     chr_uuid_t *chr = NULL;
 
+    if (!esp_ble_conn_gatt_lock()) {
+        os_mbuf_free_chain(om);
+        esp_ble_conn_link_op_end(link);
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
-        chr = esp_ble_conn_chr_find_uuid(conn_session, &svc->gatt_svc.uuid.u, ble_uuid);
+        if (svc->conn_handle != conn_handle) {
+            continue;
+        }
+        chr = esp_ble_conn_chr_find_uuid(conn_session, conn_handle, &svc->gatt_svc.uuid.u, ble_uuid);
         if (chr) {
+            chr_val_handle = chr->chr.val_handle;
             break;
         }
     }
+    esp_ble_conn_gatt_unlock();
 
-    if (!chr) {
+    if (chr_val_handle == 0) {
         ESP_LOGE(TAG, "Incorrect uuid %s in sending", ble_uuid_to_str(ble_uuid, buf));
         if (om) {
             os_mbuf_free_chain(om);
         }
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return ESP_ERR_INVALID_ARG;
     }
-    chr_val_handle = chr->chr.val_handle;
     rc = ble_gattc_write(conn_handle, chr_val_handle, om, esp_ble_conn_on_write, conn_session);
 #else
-    attr_mbuf_t *attr_mbuf = esp_ble_conn_find_attr_with_uuid(inbuff->type, inbuff->uuid);
-    if (!attr_mbuf) {
+    attr_mbuf_t *attr_mbuf = NULL;
+    if (esp_ble_conn_gatt_lock()) {
+        attr_mbuf = esp_ble_conn_find_attr_with_uuid(BLE_CONN_HANDLE_INVALID,
+                                                     inbuff->type, inbuff->uuid);
+        if (attr_mbuf) {
+            chr_val_handle = attr_mbuf->attr_handle;
+        }
+        esp_ble_conn_gatt_unlock();
+    }
+    if (chr_val_handle == 0) {
         ESP_LOGE(TAG, "Incorrect uuid %s in sending", ble_uuid_to_str(ble_uuid, buf));
         if (om) {
             os_mbuf_free_chain(om);
         }
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return ESP_ERR_INVALID_ARG;
     }
-    chr_val_handle = attr_mbuf->attr_handle;
-    rc = ble_gattc_indicate_custom(conn_handle, chr_val_handle, om);
+    rc = ble_gatts_indicate_custom(conn_handle, chr_val_handle, om);
 #endif
 
     if (!rc) {
         ESP_LOGD(TAG, "Sent data, attr_handle = %d", chr_val_handle);
         rc = (xSemaphoreTake(link->semaphore, pdMS_TO_TICKS(CONFIG_BLE_CONN_MGR_WAIT_DURATION * 1000)) != pdPASS) ? ESP_ERR_TIMEOUT : ESP_OK;
+        if (rc == ESP_OK && link->last_write_rc != ESP_OK) {
+            rc = link->last_write_rc;
+        }
     } else {
         ESP_LOGE(TAG, "Error in sending data, rc = %d", rc);
     }
 
+    esp_ble_conn_link_op_end(link);
     esp_ble_conn_link_unref(link);
     return rc;
 }
@@ -5700,51 +7737,216 @@ esp_err_t esp_ble_conn_subscribe_by_handle(uint16_t conn_handle, esp_ble_conn_de
         return ESP_ERR_NO_MEM;
     }
 
-#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL)
+    if (!esp_ble_conn_link_op_begin(link)) {
+        os_mbuf_free_chain(om);
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
+    /* The write callback can run before ble_gattc_write() returns. */
+    link->last_write_rc = ESP_OK;
+
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
     svc_uuid_t *svc = NULL;
     dsc_uuid_t *dsc = NULL;
 
+    if (!esp_ble_conn_gatt_lock()) {
+        os_mbuf_free_chain(om);
+        esp_ble_conn_link_op_end(link);
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
     SLIST_FOREACH(svc, &conn_session->uuid_list, next) {
-        dsc = esp_ble_conn_dsc_find_uuid(conn_session, &svc->gatt_svc.uuid.u, ble_uuid, BLE_UUID16_DECLARE(desc));
+        if (svc->conn_handle != conn_handle) {
+            continue;
+        }
+        dsc = esp_ble_conn_dsc_find_uuid(conn_session, conn_handle, &svc->gatt_svc.uuid.u,
+                                         ble_uuid, BLE_UUID16_DECLARE(desc));
         if (dsc) {
+            handle = dsc->dsc.handle;
             break;
         }
     }
+    esp_ble_conn_gatt_unlock();
 
-    if (!dsc) {
+    if (handle == 0) {
         ESP_LOGE(TAG, "Incorrect uuid %s in descriptors", ble_uuid_to_str(ble_uuid, buf));
         if (om) {
             os_mbuf_free_chain(om);
         }
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return ESP_ERR_INVALID_ARG;
     }
 
-    handle = dsc->dsc.handle;
-    rc = ble_gattc_write(conn_handle, dsc->dsc.handle, om, esp_ble_conn_on_write, conn_session);
+    rc = ble_gattc_write(conn_handle, handle, om, esp_ble_conn_on_write, conn_session);
 #else
-    attr_mbuf_t *attr_mbuf = esp_ble_conn_find_attr_with_uuid(inbuff->type, inbuff->uuid);
-    if (!attr_mbuf) {
+    attr_mbuf_t *attr_mbuf = NULL;
+    if (esp_ble_conn_gatt_lock()) {
+        attr_mbuf = esp_ble_conn_find_attr_with_uuid(BLE_CONN_HANDLE_INVALID,
+                                                     inbuff->type, inbuff->uuid);
+        if (attr_mbuf) {
+            handle = attr_mbuf->attr_handle;
+        }
+        esp_ble_conn_gatt_unlock();
+    }
+    if (handle == 0) {
         ESP_LOGE(TAG, "Incorrect uuid %s in descriptors", ble_uuid_to_str(ble_uuid, buf));
         if (om) {
             os_mbuf_free_chain(om);
         }
+        esp_ble_conn_link_op_end(link);
         esp_ble_conn_link_unref(link);
         return ESP_ERR_INVALID_ARG;
     }
-    handle = attr_mbuf->attr_handle;
-    rc = ble_gattc_indicate_custom(conn_handle, handle, om);
+    rc = ble_gatts_indicate_custom(conn_handle, handle, om);
 #endif
 
     if (!rc) {
         ESP_LOGD(TAG, "Descriptors data, attr_handle = %d", handle);
         rc = (xSemaphoreTake(link->semaphore, pdMS_TO_TICKS(CONFIG_BLE_CONN_MGR_WAIT_DURATION * 1000)) != pdPASS) ? ESP_ERR_TIMEOUT : ESP_OK;
+        if (rc == ESP_OK && link->last_write_rc != ESP_OK) {
+            rc = link->last_write_rc;
+        }
     } else {
         ESP_LOGE(TAG, "Error in descriptors data, rc = %d", rc);
     }
 
+    esp_ble_conn_link_op_end(link);
     esp_ble_conn_link_unref(link);
     return rc;
+}
+
+esp_err_t esp_ble_conn_get_chr_handle(uint8_t svc_type, esp_ble_conn_uuid_t svc_uuid,
+                                      uint8_t chr_type, esp_ble_conn_uuid_t chr_uuid,
+                                      uint8_t inst, uint16_t *out_handle)
+{
+    size_t svc_count;
+    uint8_t seen = 0;
+    esp_err_t ret = ESP_ERR_NOT_FOUND;
+
+    if (!s_conn_session || !out_handle || BLE_UUID_TYPE(svc_type) || BLE_UUID_TYPE(chr_type)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!esp_ble_conn_gatt_lock()) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    svc_count = esp_ble_conn_svc_list_count();
+    for (size_t s = 0; s < svc_count; s++) {
+        svc_uuid_t *svc = esp_ble_conn_svc_at_from_oldest(s);
+
+        if (!svc || svc->svc.type != svc_type) {
+            continue;
+        }
+        if (!(BLE_UUID_CMP(svc_type, svc->svc.uuid, svc_uuid))) {
+            continue;
+        }
+
+        for (int i = 0; i < svc->svc.nu_lookup_count; i++) {
+            esp_ble_conn_character_t *chr = &svc->svc.nu_lookup[i];
+
+            if (chr->type != chr_type) {
+                continue;
+            }
+            if (!(BLE_UUID_CMP(chr_type, chr->uuid, chr_uuid))) {
+                continue;
+            }
+            if (seen == inst) {
+                uint16_t handle = (svc->chr_handles) ? svc->chr_handles[i] : 0;
+                if (handle == 0) {
+                    ret = ESP_ERR_INVALID_STATE;
+                    goto done;
+                }
+                *out_handle = handle;
+                ret = ESP_OK;
+                goto done;
+            }
+            seen++;
+        }
+    }
+
+done:
+    esp_ble_conn_gatt_unlock();
+    return ret;
+}
+
+esp_err_t esp_ble_conn_get_peer_chr_handle(uint16_t conn_handle,
+                                           uint8_t svc_type, esp_ble_conn_uuid_t svc_uuid,
+                                           uint8_t chr_type, esp_ble_conn_uuid_t chr_uuid,
+                                           uint16_t *out_handle)
+{
+    if (!s_conn_session || !out_handle || BLE_UUID_TYPE(svc_type) || BLE_UUID_TYPE(chr_type) ||
+            conn_handle == BLE_CONN_HANDLE_INVALID || conn_handle > BLE_CONN_HANDLE_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+#if defined(CONFIG_BLE_CONN_MGR_ROLE_CENTRAL) || defined(CONFIG_BLE_CONN_MGR_ROLE_BOTH)
+    ble_uuid_any_t svc_any;
+    ble_uuid_any_t chr_any;
+    ble_uuid_t *svc_ble = NULL;
+    ble_uuid_t *chr_ble = NULL;
+    chr_uuid_t *chr = NULL;
+    esp_ble_conn_link_t *link = esp_ble_conn_link_find_by_handle(conn_handle);
+
+    if (!link) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    switch (svc_type) {
+        case BLE_CONN_UUID_TYPE_16:
+            ble_uuid_init_from_buf(&svc_any, &svc_uuid.uuid16, 2);
+            svc_ble = (ble_uuid_t *)&svc_any.u16;
+            break;
+        case BLE_CONN_UUID_TYPE_32:
+            ble_uuid_init_from_buf(&svc_any, &svc_uuid.uuid32, 4);
+            svc_ble = (ble_uuid_t *)&svc_any.u32;
+            break;
+        case BLE_CONN_UUID_TYPE_128:
+            ble_uuid_init_from_buf(&svc_any, svc_uuid.uuid128, BLE_UUID128_VAL_LEN);
+            svc_ble = (ble_uuid_t *)&svc_any.u128;
+            break;
+        default:
+            esp_ble_conn_link_unref(link);
+            return ESP_ERR_INVALID_ARG;
+    }
+
+    switch (chr_type) {
+        case BLE_CONN_UUID_TYPE_16:
+            ble_uuid_init_from_buf(&chr_any, &chr_uuid.uuid16, 2);
+            chr_ble = (ble_uuid_t *)&chr_any.u16;
+            break;
+        case BLE_CONN_UUID_TYPE_32:
+            ble_uuid_init_from_buf(&chr_any, &chr_uuid.uuid32, 4);
+            chr_ble = (ble_uuid_t *)&chr_any.u32;
+            break;
+        case BLE_CONN_UUID_TYPE_128:
+            ble_uuid_init_from_buf(&chr_any, chr_uuid.uuid128, BLE_UUID128_VAL_LEN);
+            chr_ble = (ble_uuid_t *)&chr_any.u128;
+            break;
+        default:
+            esp_ble_conn_link_unref(link);
+            return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!esp_ble_conn_gatt_lock()) {
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_TIMEOUT;
+    }
+    chr = esp_ble_conn_chr_find_uuid(s_conn_session, conn_handle, svc_ble, chr_ble);
+    if (!chr) {
+        esp_ble_conn_gatt_unlock();
+        esp_ble_conn_link_unref(link);
+        return ESP_ERR_NOT_FOUND;
+    }
+    *out_handle = chr->chr.val_handle;
+    esp_ble_conn_gatt_unlock();
+    esp_ble_conn_link_unref(link);
+    return ESP_OK;
+#else
+    (void)svc_uuid;
+    (void)chr_uuid;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
 }
 
 esp_err_t esp_ble_conn_add_svc(const esp_ble_conn_svc_t *svc)
@@ -5766,11 +7968,21 @@ esp_err_t esp_ble_conn_add_svc(const esp_ble_conn_svc_t *svc)
     if (!svc_uuid) {
         return ESP_ERR_NO_MEM;
     }
+    svc_uuid->conn_handle = BLE_CONN_HANDLE_INVALID;
 
     svc_uuid->svc.nu_lookup = calloc(svc->nu_lookup_count, sizeof(esp_ble_conn_character_t));
     if (!svc_uuid->svc.nu_lookup) {
         free(svc_uuid);
         return ESP_ERR_NO_MEM;
+    }
+
+    if (svc->nu_lookup_count > 0) {
+        svc_uuid->chr_handles = calloc(svc->nu_lookup_count, sizeof(uint16_t));
+        if (!svc_uuid->chr_handles) {
+            free(svc_uuid->svc.nu_lookup);
+            free(svc_uuid);
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     svc_uuid->svc.type = svc->type;
@@ -5805,8 +8017,11 @@ esp_err_t esp_ble_conn_remove_svc(const esp_ble_conn_svc_t *svc)
 
     svc_uuid_t *svc_uuid_tmp = NULL;
     SLIST_FOREACH_SAFE(svc_uuid, &conn_session->uuid_list, next, svc_uuid_tmp) {
-        if (BLE_UUID_CMP(svc->type, svc_uuid->svc.uuid, svc->uuid)) {
+        if (svc_uuid->conn_handle == BLE_CONN_HANDLE_INVALID &&
+                (BLE_UUID_CMP(svc->type, svc_uuid->svc.uuid, svc->uuid))) {
             SLIST_REMOVE(&conn_session->uuid_list, svc_uuid, svc_uuid_t, next);
+            free(svc_uuid->chr_handles);
+            svc_uuid->chr_handles = NULL;
             esp_ble_conn_del_svc(&svc_uuid->svc);
             free(svc_uuid);
             break;

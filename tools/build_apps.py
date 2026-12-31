@@ -43,19 +43,20 @@ IGNORE_WARNINGS = [
     r'1/2 app partitions are too small',
     r'The current IDF version does not support using the gptimer API',
     r'DeprecationWarning: pkg_resources is deprecated as an API',
-    r'Warning: The smallest app partition is nearly full',
+    r'(?:Warning|WARNING): The smallest app partition is nearly full',
     r'\'ADC_ATTEN_DB_11\' is deprecated',
     r'warning: unknown kconfig symbol*',
     r'warning High Performance Mode \(QSPI Flash > 80MHz\) is optional feature that depends on flash model. Read Docs First!',
     r'warning HPM-DC, which helps to run some flash > 80MHz by adjusting dummy cycles, is no longer enabled by default.',
     r'warning To enable this feature, your bootloader needs to have the support for it \(by explicitly selecting BOOTLOADER_FLASH_DC_AWARE\)',
     r'warning If your bootloader does not support it, select SPI_FLASH_HPM_DC_DISABLE to suppress the warning. READ DOCS FIRST!',
-    r'warning: casting \'CvRNG\' {aka \'long long unsigned int\'} to \'cv::RNG&\' does not use \'cv::RNG::RNG\(uint64\)\' \[-Wcast-user-defined\]', # OpenCV warning: for examples/robot/ragtime_panther/follower
+    r'warning: casting \'CvRNG\' {aka \'long long unsigned int\'} to \'cv::RNG&\' does not use \'cv::RNG::RNG\(uint64\)\' \[-Wcast-user-defined\]', # OpenCV warning: for examples/robot/ragtime_panthera
     r'WARNING: The following Kconfig variables were used in "if" clauses, but not',  # Due to the introduction of Kconfig and package manager dependencies, compilation warnings are generated
     r'.+MultiCommand.+',
     r'warning: \'ISP_AWB_SAMPLE_POINT_BEFORE_CCM\' is deprecated: Use ISP_AWB_SAMPLE_POINT_0 instead \[-Wdeprecated-declarations\]',
     r'warning: \'ISP_AE_SAMPLE_POINT_AFTER_DEMOSAIC\' is deprecated: Use ISP_AE_SAMPLE_POINT_0 instead \[-Wdeprecated-declarations\]',
     r'warning: \'touch_cst816s_read_id\' declared \'static\' but never defined \[-Wunused-function\]',
+    r'warning: \'(ws2812_set_rgb|led_gpio_set_on)\' defined but not used \[-Wunused-function\]',
     r'warning: \'on_refresh_done\' is deprecated: Deprecated, use on_frame_buf_complete instead \[-Wdeprecated-declarations\]',
     r'WARNING: Component "espressif/esp_gmf_audio" not found',
     r'WARNING: Component "espressif/esp_gmf_io" not found',
@@ -65,6 +66,62 @@ class CustomApp(CMakeApp):
     build_system: t.Literal['custom'] = 'custom'  # Must be unique to identify your custom app type
     MANIFEST_NAMES: ClassVar[t.Tuple[str, ...]] = ('idf_component.yml', 'idf_component.yaml')
     BMGR_KEYS: ClassVar[t.Tuple[str, ...]] = ('espressif/esp_board_manager', 'esp_board_manager')
+    DIFF_OTA_APP_DIR: ClassVar[Path] = (PROJECT_ROOT / 'examples' / 'ota' / 'simple_ota_example').resolve()
+    DIFF_OTA_SIZE_WARNING_RE: ClassVar[t.Pattern[str]] = re.compile(
+        r'Warning:\s*1/3 app partitions are too small for binary simple_ota\.bin size 0x[0-9a-fA-F]+:',
+        re.IGNORECASE,
+    )
+    DIFF_OTA_STAGING_SLOT_RE: ClassVar[t.Pattern[str]] = re.compile(r"^\s*-\s+Part 'ota_2'(?:\s|$)")
+    PARTITION_ENTRY_RE: ClassVar[t.Pattern[str]] = re.compile(r"^\s*-\s+Part '")
+
+    def _is_expected_diff_ota_staging_warning(self, line: str) -> bool:
+        """Allow the 1/3 app-partition size warning only for simple_ota_example's
+        differential OTA config when the sole overflowing slot is the ota_2 staging slot.
+        """
+        if Path(self.app_dir).resolve() != self.DIFF_OTA_APP_DIR:
+            return False
+        if not self.DIFF_OTA_SIZE_WARNING_RE.search(line):
+            return False
+
+        sdkconfig_candidates = (
+            Path(self.build_path) / 'sdkconfig',
+            Path(self.work_dir) / 'sdkconfig',
+        )
+        sdkconfig_path = next((p for p in sdkconfig_candidates if p.is_file()), None)
+        if sdkconfig_path is None:
+            return False
+        try:
+            sdkconfig_lines = sdkconfig_path.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            return False
+        if 'CONFIG_BOOTLOADER_DIFF_DDELTA=y' not in sdkconfig_lines:
+            return False
+
+        if not self.build_log_path or not os.path.isfile(self.build_log_path):
+            return False
+        try:
+            with open(self.build_log_path, encoding='utf-8', errors='replace') as fr:
+                log_lines = [log_line.rstrip() for log_line in fr if log_line.rstrip()]
+        except OSError:
+            return False
+
+        target_line = line.rstrip()
+        matched = False
+        for idx, log_line in enumerate(log_lines):
+            if log_line != target_line:
+                continue
+            matched = True
+            if idx + 1 >= len(log_lines) or not self.DIFF_OTA_STAGING_SLOT_RE.match(log_lines[idx + 1]):
+                return False
+            if idx + 2 < len(log_lines) and self.PARTITION_ENTRY_RE.match(log_lines[idx + 2]):
+                return False
+        return matched
+
+    def is_error_or_warning(self, line: str) -> t.Tuple[bool, bool]:
+        is_err_or_warn, is_ignored = super().is_error_or_warning(line)
+        if is_err_or_warn and not is_ignored and self._is_expected_diff_ota_staging_warning(line):
+            return True, True
+        return is_err_or_warn, is_ignored
 
     def _build(
         self,
@@ -79,21 +136,42 @@ class CustomApp(CMakeApp):
         if os.path.isfile(os.path.join(self.work_dir, 'dependencies.lock')):
             os.remove(os.path.join(self.work_dir, 'dependencies.lock'))
         board_name = BOARD_NAME.strip()
-        if board_name != 'default':
-            if self.is_board_manager_project():
-                self._pre_hook(board_name)
-            else:
-                logger.warning(
-                    "Board '%s' specified but app '%s' has no esp_board_manager dependency; building as normal.",
-                    board_name,
-                    self.name,
-                )
-        super()._build(
-            manifest_rootpath=manifest_rootpath,
-            modified_components=modified_components,
-            modified_files=modified_files,
-            check_app_dependencies=check_app_dependencies,
-        )
+        is_bmgr_project = board_name != 'default' and self.is_board_manager_project()
+        original_extra_actions_path = os.environ.get('IDF_EXTRA_ACTIONS_PATH')
+        try:
+            if board_name != 'default':
+                if is_bmgr_project:
+                    self._pre_hook(board_name)
+                    board_defaults = (
+                        Path(self.work_dir).absolute()
+                        / 'components' / 'gen_bmgr_codes' / 'board_manager.defaults'
+                    )
+                    if not board_defaults.is_file():
+                        raise FileNotFoundError(f'Board Manager defaults were not generated: {board_defaults}')
+                    # idf_build_apps passes -DSDKCONFIG_DEFAULTS on the idf.py command
+                    # line, overriding the environment and Board Manager's idf.py
+                    # hook. Include the generated board config explicitly and last
+                    # so board-specific Kconfig settings take precedence.
+                    if str(board_defaults) not in self._sdkconfig_files:
+                        self._sdkconfig_files.append(str(board_defaults))
+                else:
+                    logger.warning(
+                        "Board '%s' specified but app '%s' has no esp_board_manager dependency; building as normal.",
+                        board_name,
+                        self.name,
+                    )
+            super()._build(
+                manifest_rootpath=manifest_rootpath,
+                modified_components=modified_components,
+                modified_files=modified_files,
+                check_app_dependencies=check_app_dependencies,
+            )
+        finally:
+            if is_bmgr_project:
+                if original_extra_actions_path is None:
+                    os.environ.pop('IDF_EXTRA_ACTIONS_PATH', None)
+                else:
+                    os.environ['IDF_EXTRA_ACTIONS_PATH'] = original_extra_actions_path
 
     def _get_project_manifest_paths(self) -> t.List[Path]:
         proj = Path(self.work_dir).absolute()
@@ -208,9 +286,19 @@ class CustomApp(CMakeApp):
                 logger.error('Failed to download board manager component, cannot generate config')
                 return
 
-        # Set environment variable for IDF_EXTRA_ACTIONS_PATH
+        # Keep the Board Manager extra action available for the generator and build.
+        # The generated board_manager.defaults must additionally be inserted into
+        # idf_build_apps SDKCONFIG_DEFAULTS in _build() to override its explicit
+        # CMake command-line defaults.
+        extra_actions_paths = [
+            path for path in os.environ.get('IDF_EXTRA_ACTIONS_PATH', '').split(';') if path
+        ]
+        # idf.py supports semicolon-separated extension paths. Keep any
+        # existing actions available when the Board Manager hook runs.
+        if os.path.realpath(bmgr_path) not in {os.path.realpath(path) for path in extra_actions_paths}:
+            extra_actions_paths.append(str(bmgr_path))
+        os.environ['IDF_EXTRA_ACTIONS_PATH'] = ';'.join(extra_actions_paths)
         env = os.environ.copy()
-        env['IDF_EXTRA_ACTIONS_PATH'] = str(bmgr_path)
 
         subprocess.run(
             [

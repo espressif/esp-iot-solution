@@ -1,0 +1,10 @@
+dependencies:
+  idf: ">=5.0"
+  esp_flux:
+    version: "^0.2.0~1"
+    override_path: "../../../../components/esp_flux"
+  esp_gmp:
+    override_path: "../../../../components/esp_gmp"
+  ble_conn_mgr:
+    version: "^2.0.0"
+    override_path: "../../../../components/bluetooth/ble_conn_mgr"
