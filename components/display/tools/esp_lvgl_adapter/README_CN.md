@@ -235,6 +235,20 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 - SPI/I2C/I80/QSPI 等接口在适配器中统称为 "OTHER" 接口，支持 `NONE` 和基于 GPIO 的 `TE_SYNC`
 - MONO（单色显示）接口支持 I1 水平平铺 (HTILED) 和垂直平铺 (VTILED) 两种布局，且**支持旋转**
 
+**RGB565 字节序（LVGL 9）**
+
+适配器默认对 SPI、I2C、I80 和 QSPI 屏交换 RGB565 的高低字节。8 位 I80 屏若要求先发高字节，保留默认配置即可。若 16 位 I80 屏直接接收原生 RGB565 数据，或面板 IO 已完成字节交换，请在注册显示设备前设置以下字段。
+
+```c
+disp_cfg.profile.disable_rgb565_swap = true;
+```
+
+仅凭总线位宽无法确定字节序，建议用红、绿、蓝色条核对。LVGL 8 仍使用 `LV_COLOR_16_SWAP`。
+
+升级到 0.8.1 时，请重新编译使用显示配置结构体的组件。建议使用默认配置宏，自定义配置请先清零再逐项赋值。
+
+**没有 TE 引脚时**，请选用上表中不带 TE 的配置宏。将 `gpio_num` 设为 `-1` 不会自动把 TE 模式切换为 `NONE`。
+
 #### 计算帧缓冲数量
 
 在 RGB/MIPI DSI 初始化前，需要计算所需的帧缓冲数量：
@@ -425,6 +439,8 @@ touch_cfg.multi_touch.pointers = 2;
 
 ### 文件系统桥接（可选）
 
+使用原生 FatFs 时，在 `REQUIRES` 中加入 `fatfs`，开启 `CONFIG_LV_USE_FS_FATFS=y`，设置盘符（如 `CONFIG_LV_FS_FATFS_LETTER=65` 表示 A）并挂载卷。
+
 启用 `ESP_LVGL_ADAPTER_ENABLE_FS` 后，可将 `esp_mmap_assets` 生成的资源分区挂载为 LVGL 文件系统：
 
 ```c
@@ -512,7 +528,9 @@ lv_obj_set_style_text_font(label, font30, 0);
 
 #### FPS 统计
 
-需要启用 `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS`。
+启用 `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS` 后，适配器统计软件 FPS。
+
+**CPU 一直显示 100%？** LVGL 9.6.1 使用非 SMP FreeRTOS 时，请在 menuconfig 中检查 `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y`。两个基准示例默认开启此项，统计系统整体 CPU 负载。
 
 ```c
 // 启用 FPS 统计
@@ -755,12 +773,12 @@ static void panel_wake_cb(void *user_data)
 
 ### PPA/DMA2D 加速
 
-- 启用 PPA 加速时，建议设置 `LV_DRAW_SW_DRAW_UNIT_CNT == 1`
-- 旋转操作优先使用 PPA；否则使用 CPU 拷贝路径（带缓存局部性的块拷贝）
-- 绘制与旋转的输出对齐、缓冲区容量或尺寸不满足 PPA 要求时，自动使用软件路径，无需额外配置。
-- **效果与预期**：
-  - PPA 可显著降低 CPU 占用
-  - 通常不会带来明显的 FPS 提升
+| 绘制路径 | 屏幕配置 | sdkconfig |
+|---|---|---|
+| 适配器（LVGL v9） | `profile.enable_ppa_accel = true` | `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1`，关闭原生 PPA |
+| LVGL 9.6.1 原生（`esp_lv_decoder` ≥ 0.5.2） | `profile.enable_ppa_accel = false` | `CONFIG_LV_USE_PPA=y`，将 `CONFIG_LV_DRAW_BUF_ALIGN` 设为数据缓存行大小（如 128 字节） |
+
+适配器按屏幕加速符合条件的 RGB565/RGB888 绘制。绘制到画布时，将 `base.obj` 设为所属对象。不支持的操作回退到软件绘制。屏幕旋转独立选择是否使用 PPA。
 
 ---
 

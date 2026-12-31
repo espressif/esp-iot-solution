@@ -67,6 +67,19 @@ int main(void)
     assert(esp_display_present_pixel_execute_cpu(&request) == ESP_ERR_INVALID_ARG);
     assert(!memcmp(destination, expected, sizeof(expected)));
     request.dst.capacity_bytes++;
+    /* A packed RGB888 span of (2^33 + 1) * 2^31 wraps to 2^31 on
+     * 64-bit hosts. Validate only, without touching the claimed span. */
+    esp_display_present_copy_request_t huge = request;
+    huge.rotation = ESP_DISPLAY_PRESENT_ENGINE_ROTATE_0;
+    huge.src.layout.width = 0xAAAAAAABU;
+    huge.src.layout.height = 0x80000000U;
+    huge.src.layout.stride_bytes = (size_t)huge.src.layout.width * 3U;
+    huge.src.layout.format = ESP_DISPLAY_PRESENT_FORMAT_RGB888;
+    huge.src.capacity_bytes = SIZE_MAX;
+    huge.src.pixels = destination;
+    huge.dst.layout = huge.src.layout;
+    huge.dst.capacity_bytes = SIZE_MAX;
+    assert(esp_display_present_pixel_validate_request(&huge) == ESP_ERR_INVALID_ARG);
     request.rotation = ESP_DISPLAY_PRESENT_ENGINE_ROTATE_0;
     request.src = (esp_display_present_source_t) {
         destination, sizeof(destination), request.dst.layout

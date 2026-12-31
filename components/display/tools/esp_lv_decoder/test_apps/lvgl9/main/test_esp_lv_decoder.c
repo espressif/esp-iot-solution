@@ -53,16 +53,16 @@ static lv_display_t *test_lvgl_init()
     /* LVGL init */
     lv_init();
 
-    /* Initialize LVGL draw buffers */
-    uint32_t buffer_size = TEST_LCD_H_RES * TEST_LCD_V_RES;
-    lv_color_t *buf1 = heap_caps_malloc(buffer_size * sizeof(lv_color_t), MALLOC_CAP_DEFAULT);
+    /* Native PPA requires both the buffer address and byte count to be aligned. */
+    const uint32_t stride = lv_draw_buf_width_to_stride(TEST_LCD_H_RES, LV_COLOR_FORMAT_RGB565);
+    const uint32_t buffer_size = LV_ROUND_UP(stride * TEST_LCD_V_RES, LV_DRAW_BUF_ALIGN);
+    void *buf1 = heap_caps_aligned_alloc(LV_DRAW_BUF_ALIGN, buffer_size, MALLOC_CAP_DEFAULT);
     TEST_ASSERT_NOT_NULL(buf1);
 
     lv_display_t *disp = lv_display_create(TEST_LCD_H_RES, TEST_LCD_V_RES);
-
-    lv_display_set_buffers(disp, buf1, NULL, buffer_size * sizeof(lv_color_t), LV_DISPLAY_RENDER_MODE_PARTIAL);
-
+    TEST_ASSERT_NOT_NULL(disp);
     lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565);
+    lv_display_set_buffers(disp, buf1, NULL, buffer_size, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(disp, test_flush_callback);
 
     // Initialize the semaphores

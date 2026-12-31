@@ -206,7 +206,7 @@ add_present_test(legacy_resources present_legacy_resources test_legacy_resources
 add_present_test(legacy_resources_s3 present_legacy_resources_s3 test_legacy_resources.c)
 add_engine_test(fb_tile_growth test_legacy_resources.c ${PRESENT_RESOURCE_SOURCES})
 target_compile_definitions(test_fb_tile_growth PRIVATE
-    CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES=64 CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES=128)
+    CONFIG_ESP_DISPLAY_PRESENT_DEFAULT_TILE_BYTES=64 CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES=240)
 foreach(variant IN ITEMS legacy_resources legacy_resources_s3 fb_tile_growth)
     target_link_options(test_${variant} PRIVATE
         -Wl,--wrap=present_alloc_pixels_in -Wl,--wrap=present_internal_dma_pool_available)

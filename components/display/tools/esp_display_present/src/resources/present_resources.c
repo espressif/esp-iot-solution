@@ -574,12 +574,19 @@ static size_t preferred_fb_rows(const esp_display_presenter_config_t *input,
     size_t rows = config->presenter.backend.tile_rows;
     size_t count = config->resources.tile_count;
     if (!count || config->presenter.backend_kind != ESP_DISPLAY_PRESENT_ENGINE_FB ||
-            input->target.drawbuf.lines || input->target.drawbuf.in_psram ||
-            input->pixel_format != ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB565) {
+            input->target.drawbuf.lines || input->target.drawbuf.in_psram) {
         return rows;
     }
-    size_t stride = (size_t)input->width * 2;
+    bool rgb888 = input->pixel_format == ESP_DISPLAY_PRESENT_PIXEL_FORMAT_RGB888;
+    size_t stride = (size_t)input->width * (rgb888 ? 3 : 2);
     size_t preferred = CONFIG_ESP_DISPLAY_PRESENT_FB_TILE_PREFERRED_BYTES / stride;
+    if (rgb888) {
+        while (preferred > rows && preferred * stride % 64) {
+            --preferred;
+        }
+    }
+    /* A full-height tile has no next tile in the frame to align.
+     * The pool pads each allocation separately from its pixel payload. */
     if (preferred > input->height) {
         preferred = input->height;
     }

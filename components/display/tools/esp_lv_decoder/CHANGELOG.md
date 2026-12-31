@@ -1,5 +1,9 @@
 # ChangeLog
 
+## v0.5.2 (2026-12-30)
+
+* Fix LVGL 9 builds with native PPA enabled.
+
 ## v0.5.1 (2026-11-10)
 
 * Fix LVGL v9 file-header probing after info queries, restoring PNG/JPEG and PJPG file decoding.

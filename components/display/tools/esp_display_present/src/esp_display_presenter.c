@@ -328,8 +328,13 @@ esp_err_t esp_display_presenter_create(const esp_display_presenter_config_t *cfg
                  cfg->pixel_format, cfg->target.hw.input_pixel_format, (unsigned)cfg->max_damage_areas,
                  cfg->target.fb.mode, (unsigned)cfg->target.drawbuf.lines,
                  (unsigned)cfg->target.drawbuf.buffers, (unsigned)cfg->target.fb.frame_buffer_count);
+        const esp_display_present_panel_t panel = cfg->target.hw.panel_type;
         if (error == ESP_ERR_NOT_SUPPORTED &&
-                cfg->target.hw.panel_type == ESP_DISPLAY_PRESENT_PANEL_RGB && !bounce) {
+                PRESENT_LINKED_KIND(ESP_DISPLAY_PRESENT_ENGINE_FB) != ESP_DISPLAY_PRESENT_ENGINE_FB &&
+                (panel == ESP_DISPLAY_PRESENT_PANEL_RGB || panel == ESP_DISPLAY_PRESENT_PANEL_MIPI_DSI)) {
+            ESP_LOGE("present", "RGB/MIPI DSI requires a framebuffer backend. Check SoC support and "
+                     "select CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_FB or CONFIG_ESP_DISPLAY_PRESENT_BACKENDS_ALL");
+        } else if (error == ESP_ERR_NOT_SUPPORTED && panel == ESP_DISPLAY_PRESENT_PANEL_RGB && !bounce) {
             ESP_LOGE("present",
                      "RGB panel requires bounce buffers or link-switch support; if bounce_buffer_size_px > 0 on an IDF without framebuffer info query, set hw.rgb_bounce_buffer=true or CONFIG_ESP_DISPLAY_PRESENT_RGB_BOUNCE_CONFIRMED=y");
         }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.1
+
+- Honor the preferred tile budget for internal RGB888 partial framebuffers.
+- Skip prefilled spans during bitmap repair, including partial bytes.
+- Reuse rectangle storage and handle disjoint updates directly.
+
 ## 2.1.0
 
 - Fix premature Panel IO completion and distinguish allocation failures from queue pressure.

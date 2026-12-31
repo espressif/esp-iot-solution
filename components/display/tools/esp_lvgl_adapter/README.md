@@ -240,6 +240,20 @@ Choose the configuration macro based on your display interface:
 - SPI/I2C/I80/QSPI are collectively called "OTHER" interfaces in the adapter and support `NONE` and GPIO-based `TE_SYNC`
 - MONO (Monochrome) interface supports I1 horizontal tiled (HTILED) and vertical tiled (VTILED) layouts, and **supports rotation**
 
+**RGB565 byte order (LVGL 9)**
+
+The adapter swaps RGB565 bytes by default on SPI, I2C, I80 and QSPI displays. Keep the default for an 8-bit I80 panel that expects the high byte first. If a 16-bit I80 panel accepts native RGB565 words, or the panel IO already swaps the bytes, set this before registering the display:
+
+```c
+disp_cfg.profile.disable_rgb565_swap = true;
+```
+
+Check the panel's byte order with red, green and blue bars. Bus width alone does not determine byte order. LVGL 8 still uses `LV_COLOR_16_SWAP`.
+
+When upgrading to 0.8.1, rebuild components that use the display profile. Use a default configuration macro or zero-initialize custom profiles before setting their fields.
+
+**No TE pin?** Use a non-TE configuration from the table above. Setting `gpio_num = -1` does not switch a TE configuration to `NONE`.
+
 #### Computing Frame Buffer Count
 
 For RGB/MIPI DSI, compute required frame buffers early before hardware initialization:
@@ -437,6 +451,8 @@ Requires Kconfig option `ESP_LVGL_ADAPTER_ENABLE_BUTTON`. Use `esp_lv_adapter_re
 
 ### Filesystem Bridge (Optional)
 
+Native FatFs requires `CONFIG_LV_USE_FS_FATFS=y`, a drive letter (e.g. `CONFIG_LV_FS_FATFS_LETTER=65` for A) and a mounted volume. Add `fatfs` to `REQUIRES`.
+
 If `ESP_LVGL_ADAPTER_ENABLE_FS` is enabled, mount a memory-mapped asset partition as an LVGL drive. Indexing comes from `esp_mmap_assets`.
 
 ```c
@@ -526,7 +542,9 @@ Enable `ESP_LVGL_ADAPTER_LVGL_THREAD_STACK_IN_PSRAM` only after validating PSRAM
 
 #### FPS Statistics
 
-Requires `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS`.
+The adapter reports software FPS when `ESP_LVGL_ADAPTER_ENABLE_FPS_STATS` is enabled.
+
+**CPU stuck at 100%?** For LVGL 9.6.1 on non-SMP FreeRTOS, check `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y` in menuconfig. Both benchmark examples enable it for system CPU usage.
 
 ```c
 // Enable FPS statistics
@@ -769,16 +787,12 @@ Configure via `idf.py menuconfig`:
 
 ### PPA/DMA2D Acceleration
 
-- `profile.enable_ppa_accel` enables PPA drawing only for that display. Unowned offscreen tasks use software; set the draw descriptor's `base.obj` to its owning object when drawing to a canvas.
-- LVGL v9 accelerates straight ARGB8888 images onto RGB565/RGB888 and large single-color A8 masks. Non-normal blend modes, images with separate masks and premultiplied formats use software.
-- Measured size cutoffs keep small draws and SRAM copies/fills on software; large PSRAM copies remain eligible. LVGL v8 also uses software for byte-swapped RGB565, transparent targets and custom pixel callbacks.
-- Shared drawing clients and previous blend handlers are released or restored when the last accelerated display is removed.
-- LVGL v9 PPA drawing requires `LV_DRAW_SW_DRAW_UNIT_CNT == 1`.
-- Rotation uses PPA when possible; otherwise CPU copy with cache-friendly blocks
-- Drawing and rotation automatically use software when output alignment, buffer capacity or dimensions do not meet PPA requirements; no extra configuration is needed.
-- **Effect**:
-  - PPA reduces CPU load
-  - Usually does not deliver noticeable FPS gains
+| Drawing path | Display profile | sdkconfig |
+|---|---|---|
+| Adapter (LVGL v9) | `profile.enable_ppa_accel = true` | `CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1`, native PPA off |
+| Native LVGL 9.6.1 (`esp_lv_decoder` ≥ 0.5.2) | `profile.enable_ppa_accel = false` | `CONFIG_LV_USE_PPA=y`, set `CONFIG_LV_DRAW_BUF_ALIGN` to the data cache line size (e.g. 128 bytes) |
+
+The adapter accelerates eligible RGB565/RGB888 draws per display. For canvas drawing, set `base.obj` to the owning object. Unsupported operations use software. Rotation selects PPA independently.
 
 ---
 

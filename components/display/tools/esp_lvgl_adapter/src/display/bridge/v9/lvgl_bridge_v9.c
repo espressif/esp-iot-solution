@@ -203,6 +203,13 @@ static inline uint8_t bridge_color_bytes(const esp_lv_adapter_display_bridge_v9_
     return impl->runtime.color_bytes;
 }
 
+static inline bool bridge_should_swap_rgb565(const esp_lv_adapter_display_bridge_v9_t *impl, lv_display_t *disp)
+{
+    const esp_lv_adapter_display_profile_t *profile = &impl->cfg.base.profile;
+    return profile->interface == ESP_LV_ADAPTER_PANEL_IF_OTHER && !profile->disable_rgb565_swap &&
+               lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565;
+}
+
 static uint8_t display_bridge_v9_diff_buffer_index(const esp_lv_adapter_display_bridge_v9_t *impl,
                                                    const void *buffer)
 {
@@ -2435,17 +2442,17 @@ static esp_err_t display_bridge_v9_te_stage_merge_area(esp_lv_adapter_display_br
     ESP_RETURN_ON_FALSE(dst_stride * physical_height <= impl->te_stage_capacity, ESP_ERR_INVALID_SIZE, TAG,
                         "Async full TE area exceeds staging buffer");
 
+    const bool swap_rgb565 = bridge_should_swap_rgb565(impl, disp);
     if (bridge_rotation(impl) != ESP_LV_ADAPTER_ROTATE_0) {
         ESP_RETURN_ON_FALSE(src_stride == logical_width * color_bytes, ESP_ERR_NOT_SUPPORTED, TAG,
                             "Async TE rotation requires a packed full-screen buffer");
         const uint8_t *src = color_map +
                              ((size_t)area->y1 * logical_width + area->x1) * color_bytes;
-        const bool swap_rgb565 = lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565;
-        const bool ppa_swapped = rotate_copy_strided_region(src, impl->te_stage_buf,
-                                                            area->x1, area->y1, area->x2, area->y2,
-                                                            logical_width, swap_rgb565, impl);
+        const bool used_ppa = rotate_copy_strided_region(src, impl->te_stage_buf,
+                                                         area->x1, area->y1, area->x2, area->y2,
+                                                         logical_width, swap_rgb565, impl);
 #if CONFIG_SOC_PPA_SUPPORTED
-        if (swap_rgb565 && !ppa_swapped) {
+        if (!used_ppa) {
             lv_area_t physical;
             display_bridge_v9_diff_area_to_physical(impl, area, &physical);
             size_t physical_row_width = (size_t)lv_area_get_width(&physical);
@@ -2456,7 +2463,7 @@ static esp_err_t display_bridge_v9_te_stage_merge_area(esp_lv_adapter_display_br
             }
         }
 #else
-        (void)ppa_swapped;
+        (void)used_ppa;
 #endif
         return ESP_OK;
     }
@@ -2469,7 +2476,7 @@ static esp_err_t display_bridge_v9_te_stage_merge_area(esp_lv_adapter_display_br
     uint8_t *dst = impl->te_stage_buf + (size_t)area->y1 * dst_stride + (size_t)area->x1 * color_bytes;
     for (size_t row = 0; row < height; row++) {
         uint8_t *dst_row = dst + row * dst_stride;
-        if (lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565) {
+        if (swap_rgb565) {
             display_rgb565_swap_copy((uint16_t *)dst_row,
                                      (const uint16_t *)(src + row * src_stride), width);
         } else {
@@ -2602,8 +2609,7 @@ static void display_bridge_v9_flush_default(esp_lv_adapter_display_bridge_v9_t *
 
     compact_stride_to_packed(color_map, area, disp, bridge_color_bytes(impl));
 
-    if (impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER &&
-            lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565) {
+    if (bridge_should_swap_rgb565(impl, disp)) {
         lv_draw_sw_rgb565_swap(color_map, lv_area_get_size(area));
     }
 
@@ -2651,8 +2657,7 @@ static void display_bridge_v9_flush_gpio_te(esp_lv_adapter_display_bridge_v9_t *
 
     compact_stride_to_packed(color_map, area, disp, bridge_color_bytes(impl));
 
-    if (impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER &&
-            lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565) {
+    if (bridge_should_swap_rgb565(impl, disp)) {
         lv_draw_sw_rgb565_swap(color_map, lv_area_get_size(area));
     }
 
@@ -3106,7 +3111,7 @@ static void display_bridge_v9_flush_partial_rotate(esp_lv_adapter_display_bridge
 /**
  * @brief Rotate and copy region with stride support (uses PPA if available)
  * The CPU fallback also applies the requested byte swap.
- * @return Whether the byte swap was performed by PPA (CPU writes may need writeback).
+ * @return Whether PPA performed the rotation (CPU writes may need writeback).
  */
 static bool IRAM_ATTR rotate_copy_strided_region(const void *src, void *dst_fb,
                                                  uint16_t lv_x_start, uint16_t lv_y_start,
@@ -3193,7 +3198,7 @@ static bool IRAM_ATTR rotate_copy_strided_region(const void *src, void *dst_fb,
                .mode               = PPA_TRANS_MODE_BLOCKING,
         };
         ESP_ERROR_CHECK(ppa_do_scale_rotate_mirror(ppa_handle, &oper_config));
-        return oper_config.byte_swap;
+        return true;
     }
 #endif /* CONFIG_SOC_PPA_SUPPORTED */
 

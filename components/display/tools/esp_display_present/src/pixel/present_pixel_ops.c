@@ -21,6 +21,13 @@ static bool layout_span(esp_display_present_layout_t layout, size_t capacity, si
         return false;
     }
     size_t row = layout.width * bytes;
+#if defined(__GNUC__)
+    /* Packed rows already satisfy pixel alignment. Check the whole span
+     * without a remainder or division on every submitted tile. */
+    if (layout.stride_bytes == row) {
+        return !__builtin_mul_overflow(row, layout.height, span) && *span <= capacity;
+    }
+#endif
     if (layout.stride_bytes < row || layout.stride_bytes % bytes ||
             layout.height - 1 > (SIZE_MAX - row) / layout.stride_bytes) {
         return false;
