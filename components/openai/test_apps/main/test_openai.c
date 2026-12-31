@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "OpenAI.h"
 #include <stdio.h>
 #include <inttypes.h>
 #include <string.h>
@@ -13,13 +14,11 @@
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "OpenAI.h"
 #include "unity.h"
 #include "esp_random.h"
 #include "protocol_examples_common.h"
 #include "nvs_flash.h"
 #include "esp_wifi.h"
-#include "driver/uart.h"
 
 static const char *TAG = "openai_test";
 
