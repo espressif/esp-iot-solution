@@ -11,6 +11,8 @@ extern "C" {
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+#include "sdkconfig.h"
 #include "cJSON.h"
 
 /*<! Enum for image sizes */
