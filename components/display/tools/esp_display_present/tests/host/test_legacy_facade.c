@@ -1736,7 +1736,8 @@ static void rotation_reference(void)
             assert(buffers == (modes[mode] == ESP_DISPLAY_PRESENT_MODE_TRIPLE_PARTIAL ||
                                modes[mode] == ESP_DISPLAY_PRESENT_MODE_TRIPLE_FULL ||
                                modes[mode] == ESP_DISPLAY_PRESENT_MODE_AUTO ? 3 : 2));
-            cfg.pipeline_acquire_timeout_ms = 1;
+            /* The same budget covers the initial boundary timeout and worker scheduling during submit. */
+            cfg.pipeline_acquire_timeout_ms = 50;
             esp_display_presenter_t *presenter;
             bool canvas_psram = !rgb || r != 0;
             psram_available = canvas_psram;

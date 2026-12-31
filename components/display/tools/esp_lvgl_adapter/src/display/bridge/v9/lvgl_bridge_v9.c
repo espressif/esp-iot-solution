@@ -207,7 +207,7 @@ static inline bool bridge_should_swap_rgb565(const esp_lv_adapter_display_bridge
 {
     const esp_lv_adapter_display_profile_t *profile = &impl->cfg.base.profile;
     return profile->interface == ESP_LV_ADAPTER_PANEL_IF_OTHER && !profile->disable_rgb565_swap &&
-           lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565;
+               lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565;
 }
 
 static uint8_t display_bridge_v9_diff_buffer_index(const esp_lv_adapter_display_bridge_v9_t *impl,
